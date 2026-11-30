@@ -58,6 +58,10 @@ export async function GET(
     const coverCharges = Number(meta.coverCharges || 0)
     const nonPaymentPenalty = Number(meta.nonPaymentPenalty || 0)
     const grandTotal = Number(bill.grandTotal || subtotal + taxAmount - discountAmount + tipAmount + coverCharges + nonPaymentPenalty)
+    const amountPaid = Math.min(grandTotal, Math.max(0, Number(bill.amountPaid || 0)))
+    const balanceDue = Math.max(0, Math.round((grandTotal - amountPaid) * 100) / 100)
+    const tableMeta = (bill.table?.metadata as any) || {}
+    const partyGroup = meta.partyGroup || tableMeta.partyGroup || null
 
     const fallbackOrder = bill.orders?.[0] || bill.order
     const resolvedCustomerPhone =
@@ -97,10 +101,14 @@ export async function GET(
         coverCharges,
         nonPaymentPenalty,
         partyThrower: meta.partyThrower || null,
+        partyGroup,
+        memberPayments: Array.isArray(meta.memberPayments) ? meta.memberPayments : [],
         splits: meta.splits || [],
         highwayPaymentVerified: Boolean(meta.highwayPaymentVerified),
         metadata: meta,
         grandTotal,
+        amountPaid,
+        balanceDue,
         paidAt: bill.paidAt ? bill.paidAt.toISOString() : null,
         createdAt: bill.createdAt.toISOString(),
         waiter: bill.waiter

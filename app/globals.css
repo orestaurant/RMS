@@ -268,3 +268,26 @@
   -ms-overflow-style: none;
   scrollbar-width: none;
 }
+
+/* ── Live Orders blinking indicator ─────────────────────── */
+@keyframes liveBlink {
+  0%, 100% {
+    opacity: 1;
+    box-shadow: 0 0 0 0 rgba(226, 55, 68, 0.35);
+  }
+  50% {
+    opacity: 0.58;
+    box-shadow: 0 0 0 4px rgba(226, 55, 68, 0);
+  }
+}
+
+.animate-live-blink {
+  animation: liveBlink 1.25s ease-in-out infinite;
+  will-change: opacity;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-live-blink {
+    animation: none;
+  }
+}

@@ -2,6 +2,215 @@ import { NextRequest, NextResponse } from 'next/server'
 import prisma from '@/lib/prisma'
 import { successResponse, errorResponse } from '@/api/utils/responses'
 import { ValidationError } from '@/api/utils/errors'
+import { invalidatePOSTablesCache } from '@/lib/pos-cache'
+
+export async function GET(
+  _request: NextRequest,
+  { params }: { params: Promise<{ id: string }> }
+) {
+  try {
+    const { id } = await params
+    if (!id) throw new ValidationError('Table ID is required')
+
+    const table = await prisma.restaurantTable.findFirst({
+      where: {
+        OR: [{ id }, { tableNumber: id }],
+        deletedAt: null,
+      },
+      select: {
+        id: true,
+        tableNumber: true,
+        status: true,
+        capacity: true,
+        metadata: true,
+      },
+    })
+
+    if (!table) {
+      return NextResponse.json(errorResponse('Table not found', 'NOT_FOUND'), { status: 404 })
+    }
+
+    const meta = (table.metadata as Record<string, any>) || {}
+    return NextResponse.json(
+      successResponse({
+        id: table.id,
+        tableNumber: table.tableNumber,
+        status: table.status,
+        capacity: table.capacity,
+        partyGroup: meta.partyGroup || null,
+      })
+    )
+  } catch (error: any) {
+    if (error instanceof ValidationError) {
+      return NextResponse.json(errorResponse(error.message, error.code), { status: 400 })
+    }
+    return NextResponse.json(errorResponse(error.message || 'Failed to fetch table', 'TABLE_GET_ERROR'), { status: 500 })
+  }
+}
+
+export async function PATCH(
+  request: NextRequest,
+  { params }: { params: Promise<{ id: string }> }
+) {
+  try {
+    const { id } = await params
+    if (!id) throw new ValidationError('Table ID is required')
+
+    const body = await request.json().catch(() => ({}))
+    const { action } = body
+
+    const table = await prisma.restaurantTable.findFirst({
+      where: {
+        OR: [{ id }, { tableNumber: id }],
+        deletedAt: null,
+      },
+      select: { id: true, tableNumber: true, metadata: true },
+    })
+
+    if (!table) {
+      return NextResponse.json(errorResponse('Table not found', 'NOT_FOUND'), { status: 404 })
+    }
+
+    const prevMeta = (table.metadata as Record<string, any>) || {}
+    const existingGroup = prevMeta.partyGroup || null
+    let nextGroup = existingGroup
+
+    if (action === 'create') {
+      const hostName = String(body.hostName || 'Party Host').trim().slice(0, 80)
+      const hostPhone = String(body.hostPhone || '').trim().slice(0, 20)
+      const perPersonLimit = Math.max(0, Number(body.perPersonLimit) || 0)
+      const limitType = body.limitType === 'hard' ? 'hard' : 'soft'
+      const billingMode =
+        body.billingMode === 'self_pay' || body.billingMode === 'host_all' ? body.billingMode : 'host_limit'
+      const code = String(body.code || Math.floor(1000 + Math.random() * 9000))
+      const hostMemberId = String(body.hostMemberId || `host-${Date.now()}`)
+
+      nextGroup = {
+        id: `pg-${Date.now()}`,
+        code,
+        tableId: table.id,
+        tableNumber: table.tableNumber,
+        hostMemberId,
+        hostName,
+        hostPhone,
+        perPersonLimit,
+        limitType,
+        billingMode,
+        createdAt: new Date().toISOString(),
+        members: [
+          {
+            id: hostMemberId,
+            name: hostName,
+            phone: hostPhone,
+            isHost: true,
+            joinedAt: new Date().toISOString(),
+          },
+        ],
+      }
+    } else if (action === 'join') {
+      if (!existingGroup) {
+        return NextResponse.json(errorResponse('No active party group on this table', 'NO_PARTY_GROUP'), { status: 404 })
+      }
+      const memberName = String(body.memberName || 'Guest').trim().slice(0, 80)
+      const memberPhone = String(body.memberPhone || '').trim().slice(0, 20)
+      const memberId = String(body.memberId || `guest-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`)
+
+      const members = Array.isArray(existingGroup.members) ? [...existingGroup.members] : []
+      const existingIdx = members.findIndex(
+        (m: any) =>
+          m.id === memberId ||
+          (memberPhone && m.phone && m.phone === memberPhone) ||
+          m.name.toLowerCase() === memberName.toLowerCase()
+      )
+      if (existingIdx >= 0) {
+        members[existingIdx] = { ...members[existingIdx], name: memberName, phone: memberPhone || members[existingIdx].phone }
+      } else {
+        members.push({
+          id: memberId,
+          name: memberName,
+          phone: memberPhone,
+          isHost: false,
+          joinedAt: new Date().toISOString(),
+        })
+      }
+      nextGroup = { ...existingGroup, members }
+    } else if (action === 'update_mode') {
+      if (!existingGroup) {
+        return NextResponse.json(errorResponse('No active party group on this table', 'NO_PARTY_GROUP'), { status: 404 })
+      }
+      nextGroup = {
+        ...existingGroup,
+        ...(body.billingMode ? { billingMode: body.billingMode } : {}),
+        ...(body.perPersonLimit !== undefined ? { perPersonLimit: Math.max(0, Number(body.perPersonLimit) || 0) } : {}),
+        ...(body.limitType ? { limitType: body.limitType === 'hard' ? 'hard' : 'soft' } : {}),
+      }
+    } else if (action === 'leave') {
+      if (!existingGroup) {
+        return NextResponse.json(errorResponse('No active party group on this table', 'NO_PARTY_GROUP'), { status: 404 })
+      }
+      const memberId = String(body.memberId || '')
+      const members = Array.isArray(existingGroup.members)
+        ? existingGroup.members.filter((m: any) => m.id !== memberId)
+        : []
+      nextGroup = { ...existingGroup, members }
+    } else if (action === 'end') {
+      nextGroup = null
+    } else {
+      return NextResponse.json(errorResponse('Invalid party group action', 'INVALID_ACTION'), { status: 400 })
+    }
+
+    await prisma.restaurantTable.update({
+      where: { id: table.id },
+      data: {
+        metadata: {
+          ...prevMeta,
+          partyGroup: nextGroup,
+        },
+      },
+    })
+
+    // Sync to any active open bill for this table if present
+    const openBill = await prisma.bill.findFirst({
+      where: {
+        tableId: table.id,
+        status: { notIn: ['PAID', 'CANCELLED'] },
+        deletedAt: null,
+      },
+      select: { id: true, metadata: true },
+      orderBy: { createdAt: 'desc' },
+    })
+    if (openBill) {
+      const billMeta = (openBill.metadata as Record<string, any>) || {}
+      await prisma.bill.update({
+        where: { id: openBill.id },
+        data: {
+          metadata: {
+            ...billMeta,
+            partyGroup: nextGroup,
+            ...(nextGroup
+              ? { partyThrower: { name: nextGroup.hostName, phone: nextGroup.hostPhone || undefined } }
+              : { partyThrower: null }),
+          },
+        },
+      })
+    }
+
+    invalidatePOSTablesCache()
+
+    return NextResponse.json(
+      successResponse({
+        tableId: table.id,
+        tableNumber: table.tableNumber,
+        partyGroup: nextGroup,
+      })
+    )
+  } catch (error: any) {
+    if (error instanceof ValidationError) {
+      return NextResponse.json(errorResponse(error.message, error.code), { status: 400 })
+    }
+    return NextResponse.json(errorResponse(error.message || 'Failed to update table party group', 'TABLE_PATCH_ERROR'), { status: 500 })
+  }
+}
 
 export async function DELETE(
   request: NextRequest,

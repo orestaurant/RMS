@@ -31,6 +31,9 @@ export async function POST(
       highwayPaymentVerified,
       partyThrower,
       splits,
+      partialAmount,
+      memberId,
+      memberName,
     } = body
 
     const existing = await prisma.bill.findUnique({
@@ -105,7 +108,92 @@ export async function POST(
     else if (methodStr === 'CARD') mappedMethodEnum = 'card'
     else if (methodStr === 'WALLET') mappedMethodEnum = 'wallet'
 
-    // Execute atomic transaction
+    const prevPaid = Math.max(0, Number(existing.amountPaid || 0))
+    const reqPartial = partialAmount !== undefined ? Math.max(0, Number(partialAmount) || 0) : 0
+    const prevMemberPayments = Array.isArray(prevMeta.memberPayments) ? prevMeta.memberPayments : []
+
+    // If this is a partial / member share payment and does NOT yet cover the full remaining balance
+    if (reqPartial > 0 && prevPaid + reqPartial < grandTotal - 0.01) {
+      const nextPaid = Math.round((prevPaid + reqPartial) * 100) / 100
+      const nextBalance = Math.max(0, Math.round((grandTotal - nextPaid) * 100) / 100)
+      const paymentEntry = {
+        id: `mp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        memberId: memberId || null,
+        memberName: memberName || customerName || 'Party Guest',
+        amount: reqPartial,
+        method: methodStr,
+        paidAt: now.toISOString(),
+      }
+      const nextMemberPayments = [...prevMemberPayments, paymentEntry]
+
+      const [partialBill] = await prisma.$transaction([
+        prisma.bill.update({
+          where: { id: existing.id },
+          data: {
+            status: 'PARTIAL',
+            billStatus: 'partial',
+            paymentStatus: 'pending',
+            amountPaid: nextPaid,
+            balanceDue: nextBalance,
+            grandTotal,
+            totalAmount: grandTotal,
+            metadata: {
+              ...prevMeta,
+              memberPayments: nextMemberPayments,
+            },
+          },
+          include: {
+            table: true,
+            waiter: true,
+            tip: true,
+            items: true,
+          },
+        }),
+        prisma.payment.create({
+          data: {
+            billId: existing.id,
+            organizationId: existing.organizationId,
+            paymentMethod: mappedMethodEnum,
+            amount: reqPartial,
+            notes: `Partial split payment by ${paymentEntry.memberName}`,
+          },
+        }),
+      ])
+
+      return NextResponse.json({
+        success: true,
+        isPartial: true,
+        message: `₹${reqPartial.toFixed(2)} paid by ${paymentEntry.memberName}. Remaining balance: ₹${nextBalance.toFixed(2)}`,
+        data: {
+          ...partialBill,
+          subtotal: Number(partialBill.subtotal),
+          taxAmount: Number(partialBill.taxAmount),
+          discountAmount: Number(partialBill.discountAmount),
+          tipAmount: Number(partialBill.tipAmount),
+          grandTotal,
+          amountPaid: nextPaid,
+          balanceDue: nextBalance,
+          memberPayments: nextMemberPayments,
+        },
+      })
+    }
+
+    const finalMemberPayments =
+      reqPartial > 0 || memberName
+        ? [
+            ...prevMemberPayments,
+            {
+              id: `mp-${Date.now()}`,
+              memberId: memberId || null,
+              memberName: memberName || customerName || 'Host / Final Settlement',
+              amount: Math.max(0, Math.round((grandTotal - prevPaid) * 100) / 100),
+              method: methodStr,
+              paidAt: now.toISOString(),
+            },
+          ]
+        : prevMemberPayments
+
+    // Execute atomic transaction for full settlement
     const [updatedBill] = await prisma.$transaction([
       // 1. Mark Bill as PAID
       prisma.bill.update({
@@ -132,6 +220,7 @@ export async function POST(
             highwayPaymentVerified: finalHighwayVerified,
             partyThrower: partyThrower || prevMeta.partyThrower || null,
             splits: splits || prevMeta.splits || [],
+            memberPayments: finalMemberPayments,
           },
           ...(finalWaiterId ? { waiterId: finalWaiterId } : {}),
         },

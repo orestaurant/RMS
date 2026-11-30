@@ -107,6 +107,53 @@ export function getLiveBatches(): { serverTime: number; batches: LiveBatch[] } {
   }
 }
 
+export interface LiveBatchOrderSummary {
+  id: string
+  status: BatchStatus
+  startedAt: number
+  timerExpiresAt: number
+  dishName: string
+  totalQuantity: number
+}
+
+/**
+ * Builds an O(1) lookup index from orderId / orderNumber / leadTicketId -> active LiveBatchSummary.
+ */
+export function buildLiveBatchOrderIndex(): {
+  serverTime: number
+  byOrderKey: Map<string, LiveBatchOrderSummary>
+} {
+  const { serverTime, batches } = getLiveBatches()
+  const byOrderKey = new Map<string, LiveBatchOrderSummary>()
+
+  for (const b of batches) {
+    const summary: LiveBatchOrderSummary = {
+      id: b.id,
+      status: b.status,
+      startedAt: b.startedAt,
+      timerExpiresAt: b.timerExpiresAt,
+      dishName: b.dishName,
+      totalQuantity: b.totalQuantity,
+    }
+    const registerKey = (key?: string | null) => {
+      if (!key) return
+      const existing = byOrderKey.get(key)
+      // Prefer active 20s lock window if an order spans multiple batches
+      if (!existing || (summary.status === 'PREPARING_LOCK_WINDOW' && existing.status !== 'PREPARING_LOCK_WINDOW')) {
+        byOrderKey.set(key, summary)
+      }
+    }
+    registerKey(b.leadOrderNumber)
+    registerKey(b.leadTicketId)
+    for (const alloc of b.allocations) {
+      registerKey(alloc.orderId)
+      registerKey(alloc.orderNumber)
+    }
+  }
+
+  return { serverTime, byOrderKey }
+}
+
 /**
  * Start or join a 20-second live batch for an order / dish on Chef KDS
  */
@@ -126,6 +173,20 @@ export async function startLiveBatch(params: {
   const now = Date.now()
   const qty = Math.max(1, params.quantity || 1)
   const dishKey = params.dishName.trim().toLowerCase()
+
+  // 0. Idempotency guard: if this exact order already started/joined a batch for this dish, return it
+  for (const b of liveBatches.values()) {
+    if (b.dishName.trim().toLowerCase() !== dishKey) continue
+    if (b.status !== 'PREPARING_LOCK_WINDOW' && b.status !== 'IN_KITCHEN_LOCKED') continue
+    const alreadyInBatch = b.allocations.some(
+      (a) =>
+        (params.orderId && a.orderId === params.orderId) ||
+        (params.orderNumber && a.orderNumber === params.orderNumber)
+    )
+    if (alreadyInBatch) {
+      return b
+    }
+  }
 
   // 1. Check if there is an existing batch for this dish currently in active 20s grace window
   let existingBatch: LiveBatch | null = null

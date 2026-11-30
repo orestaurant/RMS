@@ -98,6 +98,10 @@ export function CustomerBillModal({
   const [pendingBillAlertDone, setPendingBillAlertDone] = useState(false)
   const [askBillLoading, setAskBillLoading] = useState(false)
 
+  // Partial / Party Member Payment state
+  const [partialPayInput, setPartialPayInput] = useState<string>('')
+  const [partialPayNotice, setPartialPayNotice] = useState<string | null>(null)
+
   // Check if at least one order has been served to unlock tipping
   const hasServedOrder = tableOrders.some((ord) => {
     const s = String(ord.status || '').toLowerCase()
@@ -367,6 +371,11 @@ export function CustomerBillModal({
     try {
       setPayLoading(true)
       setError(null)
+      setPartialPayNotice(null)
+
+      const parsedPartial = partialPayInput ? Math.max(0, Number(partialPayInput) || 0) : 0
+      const savedMemberId = typeof window !== 'undefined' ? localStorage.getItem('rms_party_member_id') : null
+      const savedMemberName = typeof window !== 'undefined' ? localStorage.getItem('rms_party_member_name') : null
 
       const res = await fetch(`/api/bills/${bill.id}/pay`, {
         method: 'POST',
@@ -375,6 +384,11 @@ export function CustomerBillModal({
           paymentMethod: method,
           customerName: customerName.trim() || bill.customerName || undefined,
           customerPhone: customerPhone.trim() || bill.customerPhone || undefined,
+          ...(parsedPartial > 0 ? { partialAmount: parsedPartial } : {}),
+          ...(savedMemberId ? { memberId: savedMemberId } : {}),
+          ...(savedMemberName || customerName.trim()
+            ? { memberName: savedMemberName || customerName.trim() }
+            : {}),
         }),
       })
 
@@ -383,7 +397,16 @@ export function CustomerBillModal({
         throw new Error(json.message || 'Payment settlement failed')
       }
 
-      setBill(json.data.bill)
+      if (json.isPartial) {
+        setBill(json.data)
+        setPartialPayInput('')
+        setShowUpiQr(false)
+        setPartialPayNotice(json.message || 'Partial payment recorded!')
+        onSuccess?.()
+        return
+      }
+
+      setBill(json.data.bill || json.data)
       setPaidMethod(method)
       setPaySuccess(true)
       onSuccess?.()
@@ -551,9 +574,15 @@ export function CustomerBillModal({
       ? bill.grandTotal
       : subtotal + taxAmount - discountAmount + tipAmount
   )
+  const amountPaid = Math.min(grandTotal, Math.max(0, Number(bill?.amountPaid || 0)))
+  const balanceDue = Math.max(0, Math.round((grandTotal - amountPaid) * 100) / 100)
+  const payTargetAmount =
+    partialPayInput && Number(partialPayInput) > 0 && Number(partialPayInput) < balanceDue
+      ? Number(partialPayInput)
+      : balanceDue
 
   // Generate dynamic UPI QR string for instant payment
-  const upiPayload = `upi://pay?pa=spicegarden@okhdfcbank&pn=Spice%20Garden%20Restaurant&am=${grandTotal.toFixed(2)}&cu=INR&tn=${encodeURIComponent(bill?.billNumber || 'Dine-In')}`
+  const upiPayload = `upi://pay?pa=spicegarden@okhdfcbank&pn=Spice%20Garden%20Restaurant&am=${payTargetAmount.toFixed(2)}&cu=INR&tn=${encodeURIComponent(bill?.billNumber || 'Dine-In')}`
   const qrCodeUrl = `https://api.qrserver.com/v1/create-qr-code/?size=200x200&data=${encodeURIComponent(upiPayload)}`
 
   return (
@@ -1035,7 +1064,55 @@ export function CustomerBillModal({
                 <span>Grand Total</span>
                 <span className="text-primary font-mono text-base">₹{grandTotal.toFixed(2)}</span>
               </div>
+              {amountPaid > 0 && (
+                <>
+                  <div className="flex justify-between text-xs font-bold text-emerald-600 dark:text-emerald-400">
+                    <span>Already Paid (Friends / Contri)</span>
+                    <span className="font-mono">-₹{amountPaid.toFixed(2)}</span>
+                  </div>
+                  <div className="flex justify-between text-sm font-black text-amber-600 dark:text-amber-400">
+                    <span>Remaining Balance Due</span>
+                    <span className="font-mono text-base">₹{balanceDue.toFixed(2)}</span>
+                  </div>
+                </>
+              )}
             </div>
+
+            {partialPayNotice && (
+              <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-xs font-bold text-emerald-700 dark:text-emerald-300">
+                {partialPayNotice}
+              </div>
+            )}
+
+            {/* Quick Partial / My Share Payment Box */}
+            {!paySuccess && balanceDue > 0 && (
+              <div className="p-3 rounded-2xl bg-muted/30 border border-border/80 space-y-2">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-bold text-foreground">Pay Partial / My Share (Optional)</span>
+                  <span className="text-[11px] text-muted-foreground">Deducts live from remaining bill</span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <Input
+                    type="number"
+                    placeholder={`Full due: ₹${balanceDue.toFixed(0)}`}
+                    value={partialPayInput}
+                    onChange={(e) => setPartialPayInput(e.target.value)}
+                    className="h-8 text-xs rounded-xl"
+                  />
+                  {bill?.partyGroup?.perPersonLimit > 0 && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setPartialPayInput(String(bill.partyGroup.perPersonLimit))}
+                      className="h-8 text-[11px] font-bold rounded-xl shrink-0 cursor-pointer"
+                    >
+                      ₹{bill.partyGroup.perPersonLimit}
+                    </Button>
+                  )}
+                </div>
+              </div>
+            )}
 
             {/* UPI QR Display Accordion if chosen */}
             {showUpiQr && (
@@ -1048,7 +1125,7 @@ export function CustomerBillModal({
                   className="size-40 mx-auto rounded-xl border border-border shadow-md bg-white p-2"
                 />
                 <p className="text-[11px] text-muted-foreground font-mono">
-                  spicegarden@okhdfcbank · ₹{grandTotal.toFixed(2)}
+                  spicegarden@okhdfcbank · ₹{payTargetAmount.toFixed(2)}
                 </p>
                 <Button
                   className="w-full h-9 rounded-xl font-bold text-xs"

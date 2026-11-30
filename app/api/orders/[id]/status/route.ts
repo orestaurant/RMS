@@ -16,6 +16,7 @@ import {
 } from '@/lib/kds-utils'
 import { invalidatePOSTablesCache } from '@/lib/pos-cache'
 import { deductStockForPreparedOrder } from '@/lib/inventory-deduction'
+import { startLiveBatch } from '@/lib/live-batch-manager'
 import { syncCustomerOrderStats } from '@/lib/customer-stats'
 import { removeOrderNotifications } from '@/lib/notifications-store'
 import { verifyJWT, SESSION_COOKIE_NAME } from '@/lib/auth'
@@ -138,6 +139,7 @@ export async function PATCH(
       include: {
         kitchenTickets: true,
         table: { select: { tableNumber: true } },
+        items: { select: { itemName: true, quantity: true } },
       },
     })
 
@@ -190,7 +192,17 @@ export async function PATCH(
       updatedAt: new Date(),
     }
 
-    if (normalizedTarget === 'ready' || normalizedTarget === 'READY') {
+    if (normalizedTarget === 'cooking' || normalizedTarget === 'preparing') {
+      const prevMeta = (existing.metadata && typeof existing.metadata === 'object'
+        ? existing.metadata
+        : {}) as Record<string, any>
+      if (!prevMeta.cookingStartedAt) {
+        updateData.metadata = {
+          ...prevMeta,
+          cookingStartedAt: new Date().toISOString(),
+        }
+      }
+    } else if (normalizedTarget === 'ready' || normalizedTarget === 'READY') {
       updateData.preparedAt = new Date()
     } else if (normalizedTarget === 'served' || normalizedTarget === 'SERVED' || normalizedTarget === 'completed') {
       updateData.servedAt = new Date()
@@ -210,6 +222,27 @@ export async function PATCH(
       where: { id: existing.id },
       data: updateData,
     })
+
+    if (normalizedTarget === 'cooking' || normalizedTarget === 'preparing') {
+      const leadItem = existing.items?.[0]
+      const totalQty = (existing.items || []).reduce(
+        (sum: number, it: any) => sum + Math.max(1, Number(it.quantity) || 1),
+        0
+      )
+      const metaObj = (existing.metadata && typeof existing.metadata === 'object'
+        ? existing.metadata
+        : {}) as Record<string, any>
+      startLiveBatch({
+        ticketId: existing.orderNumber || existing.id,
+        orderId: existing.id,
+        orderNumber: existing.orderNumber,
+        tableNumber: existing.table?.tableNumber || metaObj.tableNumber || '1',
+        customerName: metaObj.customerName || 'Guest',
+        customerId: existing.customerId || undefined,
+        dishName: leadItem?.itemName || 'Chef Special',
+        quantity: totalQty || 1,
+      }).catch(() => {})
+    }
 
     // Awaited automatic inventory recipe deduction on Ready / Prepared
     let inventoryDeduction: any = null

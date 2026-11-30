@@ -9,41 +9,36 @@ import prisma from '@/lib/prisma'
 import { extractAuthContext } from '@/api/middleware/auth'
 import { successResponse, errorResponse } from '@/api/utils/responses'
 import { invalidatePOSTablesCache } from '@/lib/pos-cache'
-import { checkPermission } from '@/lib/rolesAndPermission'
+
+const ADMIN_ASSIGN_ROLES = [
+  'SUPER_ADMIN',
+  'SUPERADMIN',
+  'ADMIN',
+  'MANAGER',
+  'RESTAURANT_OWNER',
+  'BRANCH_MANAGER',
+]
 
 export async function POST(request: NextRequest) {
   const startTime = Date.now()
   try {
     const authContext = extractAuthContext(request)
+    if (!authContext.userId) {
+      return NextResponse.json(errorResponse('Authentication required', 'UNAUTHORIZED'), { status: 401 })
+    }
+
     const body = await request.json().catch(() => ({}))
-    const { tableId, waiterId, waiterName: reqWaiterName, branchId: reqBranchId } = body
+    const { tableId, waiterId, waiterName: reqWaiterName } = body
 
     if (!tableId) {
       return NextResponse.json(errorResponse('Table ID is required', 'MISSING_PARAM'), { status: 400 })
     }
 
-    // Role check: Admin, Manager, Cashier, Waiter, Staff can assign waiters to tables on the floor
+    // Role check: Only Admin / Manager / Owner roles can assign waiters to tables
     const userRole = (authContext.role || 'STAFF').toUpperCase()
-    const allowedRoles = [
-      'SUPER_ADMIN',
-      'SUPERADMIN',
-      'ADMIN',
-      'MANAGER',
-      'RESTAURANT_OWNER',
-      'BRANCH_MANAGER',
-      'CASHIER',
-      'COUNTER_MANAGER',
-      'WAITER',
-      'STAFF',
-    ]
-    const isAllowed =
-      allowedRoles.includes(userRole) ||
-      checkPermission(userRole, 'canBypassManager', { branchId: reqBranchId || authContext.branchId }) ||
-      !authContext.userId
-
-    if (!isAllowed) {
+    if (!ADMIN_ASSIGN_ROLES.includes(userRole)) {
       return NextResponse.json(
-        errorResponse('Access denied. Insufficient permissions to assign waiter.', 'FORBIDDEN'),
+        errorResponse('Access denied. Only Admin or Manager can assign waiters to tables.', 'FORBIDDEN'),
         { status: 403 }
       )
     }

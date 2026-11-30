@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect, useCallback, useRef } from 'react'
+import { useState, useEffect, useCallback, useRef, useMemo } from 'react'
 import {
   Search,
   Plus,
@@ -21,6 +21,7 @@ import {
   Image as ImageIcon,
   Upload,
   X,
+  Store,
 } from 'lucide-react'
 import { TableQRGenerator } from '@/components/tables/table-qr-generator'
 import { Card, CardContent } from '@/components/ui/card'
@@ -40,11 +41,30 @@ import {
 } from '@/components/ui/dialog'
 import { cn } from '@/lib/utils'
 
+export interface RecipeRow {
+  ingredientName: string
+  quantity: string
+  unit: string
+  inventoryItemId?: string
+  rawMaterialId?: string
+  sku?: string
+}
+
+export interface RecipeIngredientPayload {
+  ingredientName: string
+  quantity: number
+  unit: string
+  inventoryItemId?: string
+  rawMaterialId?: string
+  sku?: string
+}
+
 export interface MenuItem {
   id: string
   name: string
   description: string
   categoryId: string
+  restaurantId?: string
   category: string
   price: number
   costPrice?: number
@@ -54,9 +74,12 @@ export interface MenuItem {
   isSpicy?: boolean
   spiceLevel?: number
   isAvailable: boolean
+  missingIngredients?: string[]
+  maxServings?: number | null
   prepTime: number
   rating?: number
   tags?: string[]
+  recipe?: RecipeIngredientPayload[]
 }
 
 export interface MenuCategory {
@@ -102,13 +125,22 @@ const CURATED_FOOD_PHOTOS = [
 export function MenuManagement() {
   const [items, setItems] = useState<MenuItem[]>([])
   const [categories, setCategories] = useState<MenuCategory[]>([])
+  const [restaurants, setRestaurants] = useState<Array<{ id: string; name: string; cuisineType?: string | null }>>([])
   const [loading, setLoading] = useState(true)
   const [search, setSearch] = useState('')
   const [selectedCategory, setSelectedCategory] = useState('all')
+  const [selectedRestaurantFilter, setSelectedRestaurantFilter] = useState('all')
+  const [editRestaurantId, setEditRestaurantId] = useState('')
 
   // Modals state
   const [addItemOpen, setAddItemOpen] = useState(false)
   const [addCatOpen, setAddCatOpen] = useState(false)
+  const [addRestOpen, setAddRestOpen] = useState(false)
+  const [restNameInput, setRestNameInput] = useState('')
+  const [restCuisineInput, setRestCuisineInput] = useState('')
+  const [restAddressInput, setRestAddressInput] = useState('')
+  const [restSaving, setRestSaving] = useState(false)
+  const [restError, setRestError] = useState<string | null>(null)
   const [editItemOpen, setEditItemOpen] = useState(false)
   const [editingItem, setEditingItem] = useState<MenuItem | null>(null)
   const [saving, setSaving] = useState(false)
@@ -117,6 +149,8 @@ export function MenuManagement() {
   // Add Item form state
   const [name, setName] = useState('')
   const [categoryId, setCategoryId] = useState('')
+  const [selectedRestaurantId, setSelectedRestaurantId] = useState('')
+  const [newRestaurantName, setNewRestaurantName] = useState('')
   const [price, setPrice] = useState('')
   const [costPrice, setCostPrice] = useState('')
   const [description, setDescription] = useState('')
@@ -128,17 +162,12 @@ export function MenuManagement() {
   const [uploadingImage, setUploadingImage] = useState(false)
   const [imageLoadError, setImageLoadError] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
-  const [newItemRecipe, setNewItemRecipe] = useState<
-    Array<{
-      ingredientName: string
-      quantity: string
-      unit: string
-      inventoryItemId?: string
-      rawMaterialId?: string
-      sku?: string
-    }>
-  >([])
+  const [newItemRecipe, setNewItemRecipe] = useState<RecipeRow[]>([])
+  const [editItemRecipe, setEditItemRecipe] = useState<RecipeRow[]>([])
+  const [editRecipeLoading, setEditRecipeLoading] = useState(false)
+  const [recipeError, setRecipeError] = useState<string | null>(null)
   const editFileInputRef = useRef<HTMLInputElement>(null)
+  const lastInventoryFetchRef = useRef<number>(0)
   const [qrGeneratorOpen, setQrGeneratorOpen] = useState(false)
 
   // Handle direct file upload from device / camera
@@ -184,16 +213,7 @@ export function MenuManagement() {
   // Recipe / Bill of Materials (BOM) state
   const [recipeOpen, setRecipeOpen] = useState(false)
   const [recipeItem, setRecipeItem] = useState<MenuItem | null>(null)
-  const [recipeIngredients, setRecipeIngredients] = useState<
-    Array<{
-      ingredientName: string
-      quantity: string
-      unit: string
-      inventoryItemId?: string
-      rawMaterialId?: string
-      sku?: string
-    }>
-  >([])
+  const [recipeIngredients, setRecipeIngredients] = useState<RecipeRow[]>([])
   const [inventoryOptions, setInventoryOptions] = useState<
     Array<{
       key: string
@@ -222,18 +242,43 @@ export function MenuManagement() {
   const [reassignTargetCatId, setReassignTargetCatId] = useState<string>('')
   const [catError, setCatError] = useState<string | null>(null)
 
-  // Fetch live categories and items in parallel from fast cached backend APIs
+  const fetchRestaurants = useCallback(async () => {
+    try {
+      const res = await fetch('/api/restaurants', { cache: 'no-store' })
+      const json = await res.json()
+      if (json.success && Array.isArray(json.data)) {
+        setRestaurants(json.data)
+        setSelectedRestaurantId((prev) => {
+          if (prev && (prev === '__new__' || json.data.some((r: any) => r.id === prev))) {
+            return prev
+          }
+          return json.data[0]?.id || '__new__'
+        })
+      }
+    } catch (err) {
+      console.error('Failed to fetch restaurants:', err)
+    }
+  }, [])
+
+  // Fetch live categories, restaurants and items (including recipes for instant 0ms Edit modal opening)
   const loadMenuData = useCallback(async (showLoading = true) => {
     try {
       if (showLoading) setLoading(true)
-      const [catRes, itemsRes] = await Promise.all([
+      const [catRes, itemsRes, restRes] = await Promise.all([
         fetch('/api/menu/categories', { cache: 'no-store' }),
-        fetch('/api/menu/items', { cache: 'no-store' }),
+        fetch('/api/menu/items?includeRecipe=true', { cache: 'no-store' }),
+        fetch('/api/restaurants', { cache: 'no-store' }),
       ])
-      const [catJson, itemsJson] = await Promise.all([
+      const [catJson, itemsJson, restJson] = await Promise.all([
         catRes.json(),
         itemsRes.json(),
+        restRes.json(),
       ])
+
+      if (restJson.success && Array.isArray(restJson.data)) {
+        setRestaurants(restJson.data)
+        setSelectedRestaurantId((prev) => prev || restJson.data[0]?.id || '__new__')
+      }
 
       if (catJson.success && Array.isArray(catJson.data)) {
         const cleanCats = catJson.data.filter((c: any) => (c.name || '').toLowerCase().trim() !== 'inventory')
@@ -274,11 +319,16 @@ export function MenuManagement() {
     await loadMenuData(false)
   }, [loadMenuData])
 
-  const fetchInventoryOptions = useCallback(async () => {
+  const fetchInventoryOptions = useCallback(async (force = false) => {
+    const now = Date.now()
+    if (!force && lastInventoryFetchRef.current > 0 && now - lastInventoryFetchRef.current < 5000) {
+      return
+    }
     try {
       const res = await fetch('/api/inventory/recipes?optionsOnly=true', { cache: 'no-store' })
       const json = await res.json()
       if (json.success && Array.isArray(json.data?.inventoryOptions)) {
+        lastInventoryFetchRef.current = Date.now()
         setInventoryOptions(json.data.inventoryOptions)
       }
     } catch (err) {
@@ -288,15 +338,15 @@ export function MenuManagement() {
 
   useEffect(() => {
     loadMenuData(true)
-    fetchInventoryOptions()
+    fetchInventoryOptions(true)
   }, [loadMenuData, fetchInventoryOptions])
 
-  // Refresh inventory stock options whenever Add Item modal opens
+  // Refresh inventory stock options in background whenever Add or Edit Item modal opens
   useEffect(() => {
-    if (addItemOpen) {
-      fetchInventoryOptions()
+    if (addItemOpen || editItemOpen) {
+      fetchInventoryOptions(false)
     }
-  }, [addItemOpen, fetchInventoryOptions])
+  }, [addItemOpen, editItemOpen, fetchInventoryOptions])
 
   // Toggle item availability
   const handleToggleAvailability = async (item: MenuItem) => {
@@ -378,28 +428,85 @@ export function MenuManagement() {
     }
   }
 
+  const mapRecipeToRows = useCallback(
+    (recipe: any[]): RecipeRow[] =>
+      recipe.map((r: any) => ({
+        inventoryItemId: r.inventoryItemId,
+        rawMaterialId: r.rawMaterialId,
+        sku: r.sku,
+        ingredientName: r.ingredientName || '',
+        quantity: String(r.quantity ?? '0.1'),
+        unit: r.unit || 'kg',
+      })),
+    []
+  )
+
+  const createDefaultRecipeRow = useCallback(
+    (): RecipeRow => ({
+      ingredientName: inventoryOptions[0]?.name || '',
+      quantity: '0.1',
+      unit: inventoryOptions[0]?.unit || 'kg',
+      inventoryItemId: inventoryOptions[0]?.inventoryItemId,
+      rawMaterialId: inventoryOptions[0]?.rawMaterialId,
+      sku: inventoryOptions[0]?.sku,
+    }),
+    [inventoryOptions]
+  )
+
+  const validateAndNormalizeRecipe = useCallback((rows: RecipeRow[]) => {
+    if (!rows || rows.length === 0) {
+      return {
+        valid: false as const,
+        error: 'Please link at least one raw material / ingredient (required).',
+      }
+    }
+
+    const normalized: RecipeIngredientPayload[] = []
+    for (const r of rows) {
+      const ingredientName = r.ingredientName.trim()
+      if (!ingredientName) {
+        return {
+          valid: false as const,
+          error: 'Please select an inventory item or enter an ingredient name for every row.',
+        }
+      }
+      const parsedQty = parseFloat(r.quantity)
+      if (!Number.isFinite(parsedQty) || parsedQty <= 0) {
+        return {
+          valid: false as const,
+          error: `Please enter a valid quantity (> 0) for "${ingredientName}".`,
+        }
+      }
+      normalized.push({
+        inventoryItemId: r.inventoryItemId,
+        rawMaterialId: r.rawMaterialId,
+        sku: r.sku,
+        ingredientName,
+        quantity: parsedQty,
+        unit: r.unit.trim() || 'kg',
+      })
+    }
+
+    return { valid: true as const, recipe: normalized }
+  }, [])
+
   // Save Recipe / BOM configuration
   const handleSaveRecipe = async () => {
     if (!recipeItem) return
+    const validation = validateAndNormalizeRecipe(recipeIngredients)
+    if (!validation.valid) {
+      alert(validation.error)
+      return
+    }
+
     try {
       setRecipeSaving(true)
-      const validIngredients = recipeIngredients
-        .filter((r) => r.ingredientName.trim())
-        .map((r) => ({
-          inventoryItemId: r.inventoryItemId,
-          rawMaterialId: r.rawMaterialId,
-          sku: r.sku,
-          ingredientName: r.ingredientName.trim(),
-          quantity: parseFloat(r.quantity) || 0.1,
-          unit: r.unit.trim() || 'kg',
-        }))
-
       const res = await fetch('/api/inventory/recipes', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           menuItemId: recipeItem.id,
-          recipe: validIngredients,
+          recipe: validation.recipe,
         }),
       })
 
@@ -422,45 +529,75 @@ export function MenuManagement() {
     }
   }
 
-  // Resolve matching inventory option for a recipe ingredient row
-  const findMatchedInventory = (ing: {
-    inventoryItemId?: string
-    rawMaterialId?: string
-    sku?: string
-    ingredientName: string
-  }) => {
-    const norm = ing.ingredientName.toLowerCase().trim()
-    return inventoryOptions.find(
-      (opt) =>
-        (ing.inventoryItemId && opt.inventoryItemId === ing.inventoryItemId) ||
-        (ing.rawMaterialId && opt.rawMaterialId === ing.rawMaterialId) ||
-        (ing.sku && opt.sku.toLowerCase() === ing.sku.toLowerCase()) ||
-        (norm && (opt.name.toLowerCase().trim() === norm || opt.name.toLowerCase().includes(norm)))
-    )
-  }
+  // Pre-indexed O(1) lookup maps for inventory options
+  const inventoryLookup = useMemo(() => {
+    const byInvId = new Map<string, (typeof inventoryOptions)[number]>()
+    const byRawId = new Map<string, (typeof inventoryOptions)[number]>()
+    const bySku = new Map<string, (typeof inventoryOptions)[number]>()
+    const byName = new Map<string, (typeof inventoryOptions)[number]>()
+    const byKey = new Map<string, (typeof inventoryOptions)[number]>()
 
-  // Shared helper to render inventory-linked recipe rows in Add Item and Recipe dialogs
-  const renderRecipeRows = (
-    rows: Array<{
-      ingredientName: string
-      quantity: string
-      unit: string
+    for (const opt of inventoryOptions) {
+      byKey.set(opt.key, opt)
+      if (opt.inventoryItemId) byInvId.set(opt.inventoryItemId, opt)
+      if (opt.rawMaterialId) byRawId.set(opt.rawMaterialId, opt)
+      if (opt.sku) bySku.set(opt.sku.toLowerCase(), opt)
+      if (opt.name) byName.set(opt.name.toLowerCase().trim(), opt)
+    }
+
+    return { byInvId, byRawId, bySku, byName, byKey }
+  }, [inventoryOptions])
+
+  const inventorySelectOptions = useMemo(
+    () =>
+      inventoryOptions.map((opt) => (
+        <option key={opt.key} value={opt.key}>
+          {opt.name} ({opt.quantity} {opt.unit}{' '}
+          {opt.status === 'out-of-stock'
+            ? '• OUT OF STOCK'
+            : opt.status === 'low-stock'
+            ? '• Low'
+            : '• In Stock'}
+          )
+        </option>
+      )),
+    [inventoryOptions]
+  )
+
+  // Resolve matching inventory option for a recipe ingredient row in O(1) for exact matches
+  const findMatchedInventory = useCallback(
+    (ing: {
       inventoryItemId?: string
       rawMaterialId?: string
       sku?: string
-    }>,
-    setRows: React.Dispatch<
-      React.SetStateAction<
-        Array<{
-          ingredientName: string
-          quantity: string
-          unit: string
-          inventoryItemId?: string
-          rawMaterialId?: string
-          sku?: string
-        }>
-      >
-    >
+      ingredientName: string
+    }) => {
+      if (ing.inventoryItemId) {
+        const hit = inventoryLookup.byInvId.get(ing.inventoryItemId)
+        if (hit) return hit
+      }
+      if (ing.rawMaterialId) {
+        const hit = inventoryLookup.byRawId.get(ing.rawMaterialId)
+        if (hit) return hit
+      }
+      if (ing.sku) {
+        const hit = inventoryLookup.bySku.get(ing.sku.toLowerCase())
+        if (hit) return hit
+      }
+      const norm = ing.ingredientName.toLowerCase().trim()
+      if (!norm) return undefined
+      const exactHit = inventoryLookup.byName.get(norm)
+      if (exactHit) return exactHit
+      return inventoryOptions.find((opt) => opt.name.toLowerCase().includes(norm))
+    },
+    [inventoryLookup, inventoryOptions]
+  )
+
+  // Shared helper to render inventory-linked recipe rows in Add Item, Edit Item, and Recipe dialogs
+  const renderRecipeRows = (
+    rows: RecipeRow[],
+    setRows: React.Dispatch<React.SetStateAction<RecipeRow[]>>,
+    onClearError?: () => void
   ) => (
     <div className="space-y-2">
       {rows.map((ing, idx) => {
@@ -472,6 +609,7 @@ export function MenuManagement() {
                 <select
                   value={matched?.key || '__custom__'}
                   onChange={(e) => {
+                    onClearError?.()
                     const val = e.target.value
                     if (val === '__custom__') {
                       setRows((prev) =>
@@ -488,7 +626,7 @@ export function MenuManagement() {
                       )
                       return
                     }
-                    const picked = inventoryOptions.find((o) => o.key === val)
+                    const picked = inventoryLookup.byKey.get(val)
                     if (picked) {
                       setRows((prev) =>
                         prev.map((item, i) =>
@@ -509,17 +647,7 @@ export function MenuManagement() {
                   className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs font-medium"
                 >
                   <option value="__custom__">-- Custom / Type Name --</option>
-                  {inventoryOptions.map((opt) => (
-                    <option key={opt.key} value={opt.key}>
-                      {opt.name} ({opt.quantity} {opt.unit}{' '}
-                      {opt.status === 'out-of-stock'
-                        ? '• OUT OF STOCK'
-                        : opt.status === 'low-stock'
-                        ? '• Low'
-                        : '• In Stock'}
-                      )
-                    </option>
-                  ))}
+                  {inventorySelectOptions}
                 </select>
               </div>
               <div className="w-20">
@@ -527,9 +655,11 @@ export function MenuManagement() {
                   type="number"
                   step="0.001"
                   min="0.001"
+                  required
                   placeholder="Qty"
                   value={ing.quantity}
                   onChange={(e) => {
+                    onClearError?.()
                     const val = e.target.value
                     setRows((prev) =>
                       prev.map((item, i) => (i === idx ? { ...item, quantity: val } : item))
@@ -542,6 +672,7 @@ export function MenuManagement() {
                 <select
                   value={ing.unit}
                   onChange={(e) => {
+                    onClearError?.()
                     const val = e.target.value
                     setRows((prev) =>
                       prev.map((item, i) => (i === idx ? { ...item, unit: val } : item))
@@ -561,7 +692,10 @@ export function MenuManagement() {
                 variant="ghost"
                 size="icon"
                 className="size-8 text-muted-foreground hover:text-destructive shrink-0"
-                onClick={() => setRows((prev) => prev.filter((_, i) => i !== idx))}
+                onClick={() => {
+                  onClearError?.()
+                  setRows((prev) => prev.filter((_, i) => i !== idx))
+                }}
                 title="Remove Ingredient"
               >
                 <Trash2 className="size-3.5" />
@@ -570,9 +704,11 @@ export function MenuManagement() {
 
             {!matched && (
               <Input
+                required
                 placeholder="Ingredient Name (e.g. Paneer, Onion, Oil)"
                 value={ing.ingredientName}
                 onChange={(e) => {
+                  onClearError?.()
                   const val = e.target.value
                   setRows((prev) =>
                     prev.map((item, i) =>
@@ -620,33 +756,134 @@ export function MenuManagement() {
     </div>
   )
 
+  // Shared required Raw Materials / Inventory Link card for Add & Edit Item dialogs
+  const renderInventoryLinkSection = (params: {
+    rows: RecipeRow[]
+    setRows: React.Dispatch<React.SetStateAction<RecipeRow[]>>
+    loading?: boolean
+    error?: string | null
+    onClearError?: () => void
+  }) => {
+    const { rows, setRows, loading: isLoadingRows, error, onClearError } = params
+    return (
+      <div
+        className={cn(
+          'p-3 rounded-xl border space-y-2.5 transition-colors',
+          error ? 'border-destructive/60 bg-destructive/5' : 'border-border bg-muted/20'
+        )}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <Label className="text-xs font-bold flex items-center gap-1.5">
+              <ChefHat className="size-3.5 text-amber-500" />
+              Raw Materials / Inventory Link *
+            </Label>
+            <p className="text-[10px] text-muted-foreground">
+              Required: Link ingredients to Inventory; stock auto-deducts when Chef marks Ready.
+            </p>
+          </div>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="h-7 text-[11px] px-2 gap-1 shrink-0 cursor-pointer"
+            onClick={() => {
+              onClearError?.()
+              setRows((prev) => [...prev, createDefaultRecipeRow()])
+            }}
+          >
+            <Plus className="size-3" /> Add Ingredient
+          </Button>
+        </div>
+
+        {error && (
+          <div className="flex items-center gap-1.5 rounded-md border border-destructive/30 bg-destructive/10 px-2.5 py-1.5 text-[11px] font-medium text-destructive">
+            <AlertCircle className="size-3.5 shrink-0" />
+            <span>{error}</span>
+          </div>
+        )}
+
+        {isLoadingRows ? (
+          <div className="py-3 flex items-center justify-center gap-2 text-xs text-muted-foreground">
+            <Loader2 className="size-3.5 animate-spin text-primary" />
+            <span>Loading linked raw materials...</span>
+          </div>
+        ) : rows.length > 0 ? (
+          renderRecipeRows(rows, setRows, onClearError)
+        ) : (
+          <div className="rounded-lg border border-dashed border-amber-500/40 bg-amber-500/5 px-3 py-2.5 text-[11px] text-amber-700 dark:text-amber-400">
+            No raw materials linked yet. Click <strong>+ Add Ingredient</strong> to link at least one ingredient.
+          </div>
+        )}
+      </div>
+    )
+  }
+
+  // Open Add Item Modal with clean reset state
+  const openAddModal = () => {
+    if (categories.length === 0) {
+      alert('Please create at least one category before adding menu items.')
+      setAddCatOpen(true)
+      return
+    }
+    setEditingItem(null)
+    setName('')
+    setCategoryId((prev) =>
+      categories.some((c) => c.id === prev) ? prev : categories[0]?.id || ''
+    )
+    setSelectedRestaurantId((prev) =>
+      prev && restaurants.some((r) => r.id === prev)
+        ? prev
+        : restaurants[0]?.id || '__new__'
+    )
+    setNewRestaurantName('')
+    setPrice('')
+    setCostPrice('')
+    setDescription('')
+    setIsVeg(true)
+    setIsSpicy(false)
+    setPrepTime('15')
+    setIsAvailable(true)
+    setImage('')
+    setImageLoadError(false)
+    setNewItemRecipe([])
+    setRecipeError(null)
+    setAddItemOpen(true)
+  }
+
   // Handle Add Item Submit
   const handleCreateItem = async (e: React.FormEvent) => {
     e.preventDefault()
+    const isCreatingNewRestaurant = selectedRestaurantId === '__new__' || restaurants.length === 0
+    if (isCreatingNewRestaurant && !newRestaurantName.trim()) {
+      alert('Please enter a restaurant name or select an existing restaurant.')
+      return
+    }
     if (!name.trim() || !categoryId || !price) {
       alert('Item name, category, and price are required.')
       return
     }
 
-    setSaving(true)
-    try {
-      const validRecipe = newItemRecipe
-        .filter((r) => r.ingredientName.trim())
-        .map((r) => ({
-          inventoryItemId: r.inventoryItemId,
-          rawMaterialId: r.rawMaterialId,
-          sku: r.sku,
-          ingredientName: r.ingredientName.trim(),
-          quantity: parseFloat(r.quantity) || 0.1,
-          unit: r.unit.trim() || 'kg',
-        }))
+    const recipeCheck = validateAndNormalizeRecipe(newItemRecipe)
+    if (!recipeCheck.valid) {
+      setRecipeError(recipeCheck.error)
+      return
+    }
 
+    setSaving(true)
+    setRecipeError(null)
+    try {
       const res = await fetch('/api/menu/items', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           name: name.trim(),
           categoryId,
+          ...(isCreatingNewRestaurant
+            ? { restaurantName: newRestaurantName.trim() }
+            : selectedRestaurantId
+            ? { restaurantId: selectedRestaurantId }
+            : {}),
           price: parseFloat(price),
           costPrice: costPrice ? parseFloat(costPrice) : undefined,
           description: description.trim(),
@@ -656,7 +893,7 @@ export function MenuManagement() {
           isAvailable,
           imageUrl: image.trim(),
           image: image.trim(),
-          ...(validRecipe.length > 0 ? { recipe: validRecipe } : {}),
+          recipe: recipeCheck.recipe,
         }),
       })
 
@@ -668,6 +905,13 @@ export function MenuManagement() {
       // Prepend newly created item
       setItems((prev) => [json.data, ...prev])
       fetchCategories()
+      if (isCreatingNewRestaurant) {
+        await fetchRestaurants()
+        if (json.data?.restaurantId) {
+          setSelectedRestaurantId(json.data.restaurantId)
+        }
+        setNewRestaurantName('')
+      }
       setAddItemOpen(false)
 
       // Reset form
@@ -682,6 +926,7 @@ export function MenuManagement() {
       setImage('')
       setImageLoadError(false)
       setNewItemRecipe([])
+      setRecipeError(null)
 
       setFeedback({ type: 'success', message: `Item "${json.data.name}" added to menu!` })
       setTimeout(() => setFeedback(null), 3500)
@@ -692,11 +937,34 @@ export function MenuManagement() {
     }
   }
 
-  // Open Edit Item Modal
+  const loadEditItemRecipe = useCallback(
+    async (itemId: string) => {
+      setEditRecipeLoading(true)
+      try {
+        const res = await fetch(`/api/inventory/recipes?menuItemId=${itemId}`, { cache: 'no-store' })
+        const json = await res.json()
+        if (json.success && Array.isArray(json.data?.inventoryOptions)) {
+          lastInventoryFetchRef.current = Date.now()
+          setInventoryOptions(json.data.inventoryOptions)
+        }
+        if (json.success && Array.isArray(json.data?.recipe)) {
+          setEditItemRecipe(mapRecipeToRows(json.data.recipe))
+        }
+      } catch (err) {
+        console.error('Failed to load edit item recipe:', err)
+      } finally {
+        setEditRecipeLoading(false)
+      }
+    },
+    [mapRecipeToRows]
+  )
+
+  // Open Edit Item Modal (0ms instant when recipe is already hydrated)
   const openEditModal = (item: MenuItem) => {
     setEditingItem(item)
     setName(item.name)
     setCategoryId(item.categoryId)
+    setEditRestaurantId(item.restaurantId || restaurants[0]?.id || '')
     setPrice(String(item.price))
     setCostPrice(item.costPrice ? String(item.costPrice) : '')
     setDescription(item.description || '')
@@ -706,13 +974,79 @@ export function MenuManagement() {
     setIsAvailable(item.isAvailable)
     setImage(item.image || (item as any).imageUrl || '')
     setImageLoadError(false)
+    setRecipeError(null)
+
+    if (Array.isArray(item.recipe) && item.recipe.length > 0) {
+      setEditItemRecipe(mapRecipeToRows(item.recipe))
+      setEditRecipeLoading(false)
+    } else if (Array.isArray(item.recipe)) {
+      setEditItemRecipe([])
+      setEditRecipeLoading(false)
+    } else {
+      setEditItemRecipe([])
+      loadEditItemRecipe(item.id)
+    }
+
     setEditItemOpen(true)
   }
 
-  // Handle Edit Item Submit (0ms optimistic save with automatic rollback on failure)
+  const handleCreateRestaurant = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!restNameInput.trim()) {
+      setRestError('Restaurant name is required.')
+      return
+    }
+    setRestSaving(true)
+    setRestError(null)
+    try {
+      const res = await fetch('/api/restaurants', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: restNameInput.trim(),
+          cuisineType: restCuisineInput.trim() || undefined,
+          address: restAddressInput.trim() || undefined,
+        }),
+      })
+      const json = await res.json()
+      if (!res.ok || !json.success) {
+        throw new Error(json.message || 'Failed to create restaurant')
+      }
+      await fetchRestaurants()
+      if (json.data?.id) {
+        setSelectedRestaurantId(json.data.id)
+      }
+      setRestNameInput('')
+      setRestCuisineInput('')
+      setRestAddressInput('')
+      setAddRestOpen(false)
+      setFeedback({
+        type: 'success',
+        message: json.message || `Restaurant "${json.data?.name || restNameInput.trim()}" saved!`,
+      })
+      setTimeout(() => setFeedback(null), 3500)
+    } catch (err: any) {
+      setRestError(err?.message || 'Failed to create restaurant')
+    } finally {
+      setRestSaving(false)
+    }
+  }
+
+  // Handle Edit Item Submit (0ms optimistic save with required recipe validation & rollback on failure)
   const handleUpdateItem = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!editingItem) return
+
+    if (!name.trim() || !categoryId || !price) {
+      alert('Item name, category, and price are required.')
+      return
+    }
+
+    const recipeCheck = validateAndNormalizeRecipe(editItemRecipe)
+    if (!recipeCheck.valid) {
+      setRecipeError(recipeCheck.error)
+      return
+    }
 
     const targetItem = editingItem
     const nextName = name.trim()
@@ -727,6 +1061,7 @@ export function MenuManagement() {
       ...targetItem,
       name: nextName,
       categoryId,
+      restaurantId: editRestaurantId || targetItem.restaurantId,
       category: matchedCat?.name || targetItem.category,
       price: !isNaN(nextPrice) ? nextPrice : targetItem.price,
       costPrice: nextCostPrice,
@@ -736,6 +1071,7 @@ export function MenuManagement() {
       prepTime: nextPrepTime,
       isAvailable,
       image: nextImage,
+      recipe: recipeCheck.recipe,
     }
 
     const previousItems = items
@@ -744,6 +1080,8 @@ export function MenuManagement() {
     setEditingItem(null)
     setImage('')
     setImageLoadError(false)
+    setEditItemRecipe([])
+    setRecipeError(null)
     setFeedback({ type: 'success', message: `Item "${nextName}" updated!` })
     setTimeout(() => setFeedback(null), 3000)
 
@@ -754,6 +1092,7 @@ export function MenuManagement() {
         body: JSON.stringify({
           name: nextName,
           categoryId,
+          ...(editRestaurantId ? { restaurantId: editRestaurantId } : {}),
           price: nextPrice,
           costPrice: nextCostPrice,
           description: nextDescription,
@@ -763,6 +1102,7 @@ export function MenuManagement() {
           isAvailable,
           imageUrl: nextImage,
           image: nextImage,
+          recipe: recipeCheck.recipe,
         }),
       })
 
@@ -773,6 +1113,9 @@ export function MenuManagement() {
 
       if (json.data) {
         setItems((prev) => prev.map((i) => (i.id === targetItem.id ? json.data : i)))
+      }
+      if (editRestaurantId && editRestaurantId !== targetItem.restaurantId) {
+        fetchCategories()
       }
     } catch (err: any) {
       setItems(previousItems)
@@ -975,22 +1318,85 @@ export function MenuManagement() {
     }
   }
 
-  // Filtered items based on search and selected category tab
-  const filteredItems = items.filter((item) => {
-    const matchCat =
-      selectedCategory === 'all' ||
-      item.categoryId === selectedCategory ||
-      item.category.toLowerCase() === selectedCategory.toLowerCase()
+  // Memoized summary stats & category counts (single-pass O(N) only when items/categories change)
+  const { summaryStats, categoryCounts } = useMemo(() => {
+    let availableCount = 0
+    let vegCount = 0
+    const countsByCatId = new Map<string, number>()
+    const countsByCatName = new Map<string, number>()
 
+    for (const item of items) {
+      if (item.isAvailable) availableCount++
+      if (item.isVeg) vegCount++
+      if (item.categoryId) {
+        countsByCatId.set(item.categoryId, (countsByCatId.get(item.categoryId) || 0) + 1)
+      }
+      const catNameKey = (item.category || '').toLowerCase()
+      if (catNameKey) {
+        countsByCatName.set(catNameKey, (countsByCatName.get(catNameKey) || 0) + 1)
+      }
+    }
+
+    const counts = new Map<string, number>()
+    for (const cat of categories) {
+      const byId = countsByCatId.get(cat.id) || 0
+      const byName = countsByCatName.get(cat.name.toLowerCase()) || 0
+      counts.set(cat.id, Math.max(byId, byName))
+    }
+
+    return {
+      summaryStats: [
+        { label: 'Total Items', value: items.length },
+        { label: 'Available', value: availableCount },
+        { label: 'Veg Items', value: vegCount },
+        { label: 'Categories', value: categories.length },
+      ],
+      categoryCounts: counts,
+    }
+  }, [items, categories])
+
+  // O(1) lookup map for restaurant names
+  const restaurantNameById = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const r of restaurants) {
+      map.set(r.id, r.name)
+    }
+    return map
+  }, [restaurants])
+
+  // Filtered items based on search, restaurant filter, and selected category tab
+  const filteredItems = useMemo(() => {
     const q = search.trim().toLowerCase()
-    const matchSearch =
-      !q ||
-      item.name.toLowerCase().includes(q) ||
-      item.description.toLowerCase().includes(q) ||
-      item.category.toLowerCase().includes(q)
+    const selectedLower = selectedCategory.toLowerCase()
 
-    return matchCat && matchSearch
-  })
+    return items.filter((item) => {
+      if (
+        selectedRestaurantFilter !== 'all' &&
+        item.restaurantId !== selectedRestaurantFilter
+      ) {
+        return false
+      }
+
+      const matchCat =
+        selectedCategory === 'all' ||
+        item.categoryId === selectedCategory ||
+        item.category.toLowerCase() === selectedLower
+
+      if (!matchCat) return false
+      if (!q) return true
+
+      const restName = item.restaurantId
+        ? (restaurantNameById.get(item.restaurantId) || '').toLowerCase()
+        : ''
+
+      return (
+        item.name.toLowerCase().includes(q) ||
+        item.description.toLowerCase().includes(q) ||
+        item.category.toLowerCase().includes(q) ||
+        restName.includes(q)
+      )
+    })
+  }, [items, selectedCategory, selectedRestaurantFilter, search, restaurantNameById])
 
   return (
     <main className="flex flex-col gap-6 p-6">
@@ -1018,12 +1424,7 @@ export function MenuManagement() {
 
       {/* Summary stats from live PostgreSQL data */}
       <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
-        {[
-          { label: 'Total Items', value: items.length },
-          { label: 'Available', value: items.filter((i) => i.isAvailable).length },
-          { label: 'Veg Items', value: items.filter((i) => i.isVeg).length },
-          { label: 'Categories', value: categories.length },
-        ].map((s) => (
+        {summaryStats.map((s) => (
           <Card key={s.label} className="border-border/60 shadow-sm">
             <CardContent className="p-4">
               <p className="text-xs text-muted-foreground">{s.label}</p>
@@ -1035,14 +1436,31 @@ export function MenuManagement() {
 
       {/* Toolbar */}
       <div className="flex items-center justify-between gap-4 flex-wrap">
-        <div className="relative flex-1 max-w-sm">
-          <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 size-4 text-muted-foreground" />
-          <Input
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search menu items..."
-            className="pl-9 h-9 bg-background/50 text-sm"
-          />
+        <div className="flex items-center gap-2 flex-1 min-w-[240px] max-w-xl">
+          <div className="relative flex-1">
+            <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 size-4 text-muted-foreground" />
+            <Input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search menu items..."
+              className="pl-9 h-9 bg-background/50 text-sm"
+            />
+          </div>
+          {restaurants.length > 0 && (
+            <select
+              value={selectedRestaurantFilter}
+              onChange={(e) => setSelectedRestaurantFilter(e.target.value)}
+              aria-label="Filter by restaurant"
+              className="h-9 rounded-md border border-input bg-background px-2.5 py-1 text-xs font-medium shadow-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring max-w-[180px]"
+            >
+              <option value="all">All Restaurants</option>
+              {restaurants.map((r) => (
+                <option key={r.id} value={r.id}>
+                  {r.name}
+                </option>
+              ))}
+            </select>
+          )}
         </div>
 
         <div className="flex items-center gap-2">
@@ -1069,6 +1487,20 @@ export function MenuManagement() {
             Customer View
           </Button>
 
+          {/* Add Restaurant Button */}
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              setRestError(null)
+              setAddRestOpen(true)
+            }}
+            className="gap-1.5 h-9 text-xs font-semibold cursor-pointer"
+          >
+            <Store className="size-4" />
+            Add Restaurant
+          </Button>
+
           {/* Add Category Button */}
           <Button
             variant="outline"
@@ -1083,14 +1515,7 @@ export function MenuManagement() {
           {/* Add Item Button */}
           <Button
             size="sm"
-            onClick={() => {
-              if (categories.length === 0) {
-                alert('Please create at least one category before adding menu items.')
-                setAddCatOpen(true)
-                return
-              }
-              setAddItemOpen(true)
-            }}
+            onClick={openAddModal}
             className="gap-1.5 h-9 text-xs font-semibold cursor-pointer shadow-sm"
           >
             <Plus className="size-4" />
@@ -1111,9 +1536,7 @@ export function MenuManagement() {
           </TabsTrigger>
 
           {categories.map((cat) => {
-            const count = items.filter(
-              (i) => i.categoryId === cat.id || i.category.toLowerCase() === cat.name.toLowerCase()
-            ).length
+            const count = categoryCounts.get(cat.id) || 0
 
             return (
               <TabsTrigger
@@ -1157,13 +1580,7 @@ export function MenuManagement() {
             ) : (
               <Button
                 size="sm"
-                onClick={() => {
-                  if (categories.length === 0) {
-                    setAddCatOpen(true)
-                  } else {
-                    setAddItemOpen(true)
-                  }
-                }}
+                onClick={openAddModal}
                 className="gap-1.5"
               >
                 <Plus className="size-4" />
@@ -1225,10 +1642,20 @@ export function MenuManagement() {
                       </Badge>
                     )}
                     {!item.isAvailable && (
-                      <Badge variant="secondary" className="text-[10px] h-4 px-1.5 py-0 text-muted-foreground">
-                        Out of stock
+                      <Badge variant="secondary" className="text-[10px] h-4 px-1.5 py-0 text-destructive bg-destructive/10 border border-destructive/20">
+                        {item.missingIngredients && item.missingIngredients.length > 0
+                          ? `Out of stock (${item.missingIngredients.slice(0, 2).join(', ')} missing)`
+                          : 'Out of stock'}
                       </Badge>
                     )}
+                    {item.isAvailable &&
+                      item.maxServings !== null &&
+                      item.maxServings !== undefined &&
+                      item.maxServings <= 5 && (
+                        <Badge variant="outline" className="text-[10px] h-4 px-1.5 py-0 text-amber-600 dark:text-amber-400 border-amber-500/30 bg-amber-500/10">
+                          Only {item.maxServings} left
+                        </Badge>
+                      )}
                   </div>
                   {item.description && (
                     <p className="text-xs text-muted-foreground truncate mt-0.5">
@@ -1237,10 +1664,22 @@ export function MenuManagement() {
                   )}
                 </div>
 
-                {/* Category badge */}
-                <Badge variant="outline" className="hidden sm:flex text-xs capitalize shrink-0">
-                  {item.category}
-                </Badge>
+                {/* Restaurant & Category badges */}
+                <div className="hidden sm:flex items-center gap-1.5 shrink-0">
+                  {item.restaurantId && restaurantNameById.get(item.restaurantId) && (
+                    <Badge
+                      variant="secondary"
+                      className="text-[11px] font-medium bg-primary/10 text-primary border border-primary/20 max-w-[140px] truncate"
+                      title={restaurantNameById.get(item.restaurantId)}
+                    >
+                      <Store className="size-3 mr-1 shrink-0" />
+                      <span className="truncate">{restaurantNameById.get(item.restaurantId)}</span>
+                    </Badge>
+                  )}
+                  <Badge variant="outline" className="text-xs capitalize">
+                    {item.category}
+                  </Badge>
+                </div>
 
                 {/* Prep time */}
                 <div className="hidden md:flex items-center gap-1 text-xs text-muted-foreground shrink-0">
@@ -1320,6 +1759,42 @@ export function MenuManagement() {
           </DialogHeader>
 
           <form onSubmit={handleCreateItem} className="space-y-4 py-2">
+            {/* Restaurant Name (syncs to Customer Dashboard Search) */}
+            <div className="space-y-1.5">
+              <Label htmlFor="item-restaurant" className="text-xs font-medium">
+                Restaurant Name *
+              </Label>
+              <select
+                id="item-restaurant"
+                value={selectedRestaurantId}
+                onChange={(e) => setSelectedRestaurantId(e.target.value)}
+                required
+                className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-sm transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              >
+                {restaurants.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {r.name}
+                    {r.cuisineType ? ` (${r.cuisineType})` : ''}
+                  </option>
+                ))}
+                <option value="__new__">+ Add New Restaurant...</option>
+              </select>
+
+              {(selectedRestaurantId === '__new__' || restaurants.length === 0) && (
+                <Input
+                  id="new-restaurant-name"
+                  value={newRestaurantName}
+                  onChange={(e) => setNewRestaurantName(e.target.value)}
+                  placeholder="Enter restaurant name (e.g. Spice Garden)"
+                  required
+                  className="h-9 text-sm mt-1.5"
+                />
+              )}
+              <p className="text-[11px] text-muted-foreground">
+                This restaurant name will appear in the Customer Dashboard search bar.
+              </p>
+            </div>
+
             {/* Item Name */}
             <div className="space-y-1.5">
               <Label htmlFor="item-name" className="text-xs font-medium">
@@ -1592,43 +2067,13 @@ export function MenuManagement() {
               </label>
             </div>
 
-            {/* ── Inventory / Raw Materials Mapping (Auto-Deduct on Prepare) ── */}
-            <div className="p-3 rounded-xl border border-border bg-muted/20 space-y-2.5">
-              <div className="flex items-center justify-between">
-                <div>
-                  <Label className="text-xs font-bold flex items-center gap-1.5">
-                    <ChefHat className="size-3.5 text-amber-500" />
-                    Raw Materials / Inventory Link (Optional)
-                  </Label>
-                  <p className="text-[10px] text-muted-foreground">
-                    Check if ingredients exist in Inventory; stock auto-deducts when Chef marks Ready.
-                  </p>
-                </div>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  className="h-7 text-[11px] px-2 gap-1"
-                  onClick={() =>
-                    setNewItemRecipe((prev) => [
-                      ...prev,
-                      {
-                        ingredientName: inventoryOptions[0]?.name || '',
-                        quantity: '0.1',
-                        unit: inventoryOptions[0]?.unit || 'kg',
-                        inventoryItemId: inventoryOptions[0]?.inventoryItemId,
-                        rawMaterialId: inventoryOptions[0]?.rawMaterialId,
-                        sku: inventoryOptions[0]?.sku,
-                      },
-                    ])
-                  }
-                >
-                  <Plus className="size-3" /> Add Ingredient
-                </Button>
-              </div>
-
-              {newItemRecipe.length > 0 && renderRecipeRows(newItemRecipe, setNewItemRecipe)}
-            </div>
+            {/* ── Required Inventory / Raw Materials Mapping (Auto-Deduct on Prepare) ── */}
+            {renderInventoryLinkSection({
+              rows: newItemRecipe,
+              setRows: setNewItemRecipe,
+              error: recipeError,
+              onClearError: () => setRecipeError(null),
+            })}
 
             <DialogFooter className="pt-2">
               <Button
@@ -1666,6 +2111,30 @@ export function MenuManagement() {
           </DialogHeader>
 
           <form onSubmit={handleUpdateItem} className="space-y-4 py-2">
+            {/* Restaurant Assignment */}
+            <div className="space-y-1.5">
+              <Label htmlFor="edit-restaurant" className="text-xs font-medium">
+                Restaurant Name *
+              </Label>
+              <select
+                id="edit-restaurant"
+                value={editRestaurantId}
+                onChange={(e) => setEditRestaurantId(e.target.value)}
+                required
+                className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-sm transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              >
+                {restaurants.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {r.name}
+                    {r.cuisineType ? ` (${r.cuisineType})` : ''}
+                  </option>
+                ))}
+              </select>
+              <p className="text-[11px] text-muted-foreground">
+                Links this dish to the selected restaurant on the Customer Dashboard &amp; menu.
+              </p>
+            </div>
+
             <div className="space-y-1.5">
               <Label htmlFor="edit-name" className="text-xs font-medium">
                 Item Name *
@@ -1927,6 +2396,15 @@ export function MenuManagement() {
               </label>
             </div>
 
+            {/* ── Required Inventory / Raw Materials Mapping (Auto-Deduct on Prepare) ── */}
+            {renderInventoryLinkSection({
+              rows: editItemRecipe,
+              setRows: setEditItemRecipe,
+              loading: editRecipeLoading,
+              error: recipeError,
+              onClearError: () => setRecipeError(null),
+            })}
+
             <DialogFooter className="pt-2">
               <Button
                 type="button"
@@ -1937,7 +2415,7 @@ export function MenuManagement() {
               >
                 Cancel
               </Button>
-              <Button type="submit" size="sm" disabled={saving}>
+              <Button type="submit" size="sm" disabled={saving || editRecipeLoading}>
                 {saving ? (
                   <>
                     <Loader2 className="size-3.5 animate-spin mr-1.5" />
@@ -1945,6 +2423,95 @@ export function MenuManagement() {
                   </>
                 ) : (
                   'Save Changes'
+                )}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* ─── ADD RESTAURANT DIALOG ──────────────────────────────── */}
+      <Dialog
+        open={addRestOpen}
+        onOpenChange={(open) => {
+          setAddRestOpen(open)
+          if (!open) setRestError(null)
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Add Restaurant</DialogTitle>
+            <DialogDescription>
+              Add a restaurant name so it appears in the Customer Dashboard and search bar.
+            </DialogDescription>
+          </DialogHeader>
+
+          <form onSubmit={handleCreateRestaurant} className="space-y-4 py-2">
+            {restError && (
+              <div className="flex items-start gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+                <AlertCircle className="size-4 shrink-0 mt-0.5" />
+                <span>{restError}</span>
+              </div>
+            )}
+
+            <div className="space-y-1.5">
+              <Label htmlFor="rest-name" className="text-xs font-medium">
+                Restaurant Name *
+              </Label>
+              <Input
+                id="rest-name"
+                value={restNameInput}
+                onChange={(e) => setRestNameInput(e.target.value)}
+                placeholder="e.g. Spice Garden"
+                required
+                className="h-9 text-sm"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <Label htmlFor="rest-cuisine" className="text-xs font-medium">
+                Cuisine Type <span className="text-muted-foreground font-normal">(Optional)</span>
+              </Label>
+              <Input
+                id="rest-cuisine"
+                value={restCuisineInput}
+                onChange={(e) => setRestCuisineInput(e.target.value)}
+                placeholder="e.g. North Indian, Chinese"
+                className="h-9 text-sm"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <Label htmlFor="rest-address" className="text-xs font-medium">
+                Address / Location <span className="text-muted-foreground font-normal">(Optional)</span>
+              </Label>
+              <Input
+                id="rest-address"
+                value={restAddressInput}
+                onChange={(e) => setRestAddressInput(e.target.value)}
+                placeholder="e.g. MG Road, Bengaluru"
+                className="h-9 text-sm"
+              />
+            </div>
+
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setAddRestOpen(false)}
+                disabled={restSaving}
+              >
+                Cancel
+              </Button>
+              <Button type="submit" size="sm" disabled={restSaving}>
+                {restSaving ? (
+                  <>
+                    <Loader2 className="size-3.5 animate-spin mr-1.5" />
+                    Saving...
+                  </>
+                ) : (
+                  'Save Restaurant'
                 )}
               </Button>
             </DialogFooter>
@@ -2335,17 +2902,7 @@ export function MenuManagement() {
                 size="sm"
                 className="w-full text-xs h-8 border-dashed gap-1.5"
                 onClick={() => {
-                  setRecipeIngredients((prev) => [
-                    ...prev,
-                    {
-                      ingredientName: inventoryOptions[0]?.name || '',
-                      quantity: '0.1',
-                      unit: inventoryOptions[0]?.unit || 'kg',
-                      inventoryItemId: inventoryOptions[0]?.inventoryItemId,
-                      rawMaterialId: inventoryOptions[0]?.rawMaterialId,
-                      sku: inventoryOptions[0]?.sku,
-                    },
-                  ])
+                  setRecipeIngredients((prev) => [...prev, createDefaultRecipeRow()])
                 }}
               >
                 <Plus className="size-3.5" /> Add Ingredient

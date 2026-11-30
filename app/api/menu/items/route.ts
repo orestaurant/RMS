@@ -8,7 +8,13 @@ import {
   CachedMenuItem,
 } from '@/lib/menu-cache'
 import { getCachedBranchMeta, setCachedBranchMeta } from '@/lib/dashboard-cache'
-import { syncMenuAvailabilityFromInventory } from '@/lib/inventory-deduction'
+import {
+  annotateMenuItemsWithStockStatus,
+  evaluateSingleMenuItemStock,
+  getRecipeForDish,
+  normalizeRecipeIngredients,
+  type RecipeIngredient,
+} from '@/lib/inventory-deduction'
 
 export const dynamic = 'force-dynamic'
 export const revalidate = 0
@@ -22,6 +28,7 @@ export async function GET(request: NextRequest) {
     const onlyAvailable = searchParams.get('available') === 'true'
     const branchId = searchParams.get('branchId')
     const explicitRestId = searchParams.get('restaurantId')
+    const includeRecipe = searchParams.get('includeRecipe') === 'true'
     const pageParam = searchParams.get('page')
     const limitParam = searchParams.get('limit')
     let restaurantId = explicitRestId
@@ -66,6 +73,7 @@ export async function GET(request: NextRequest) {
           isAvailable: true,
           preparationTimeMinutes: true,
           displayOrder: true,
+          metadata: true,
           category: {
             select: {
               id: true,
@@ -108,6 +116,9 @@ export async function GET(request: NextRequest) {
           prepTime: item.preparationTimeMinutes || 15,
           rating: 4.8,
           tags: item.isSpicy ? ['spicy'] : [],
+          recipe: Array.isArray((item.metadata as any)?.recipe)
+            ? ((item.metadata as any).recipe as RecipeIngredient[])
+            : undefined,
           variants:
             item.variants?.map((v) => ({
               id: v.id,
@@ -120,10 +131,12 @@ export async function GET(request: NextRequest) {
     }
 
     // Resolve branch to restaurantId if branchId provided (using cache if available)
+    let organizationId: string | null = null
     if (branchId && !restaurantId) {
       const cachedBranch = getCachedBranchMeta(branchId)
       if (cachedBranch) {
         restaurantId = cachedBranch.restaurantId
+        organizationId = cachedBranch.organizationId || null
       } else {
         const branch = await prisma.branch.findUnique({
           where: { id: branchId },
@@ -131,13 +144,22 @@ export async function GET(request: NextRequest) {
         })
         if (branch) {
           restaurantId = branch.restaurantId
+          organizationId = branch.organizationId
           setCachedBranchMeta(branch)
         }
       }
     }
 
-    // 3. In-memory filtering (instantaneous sub-millisecond)
-    let filtered = allItems
+    // 3. In-memory live inventory annotation (<1ms on cached snapshot) & filtering
+    const annotatedItems = await annotateMenuItemsWithStockStatus(allItems, organizationId)
+    let filtered = annotatedItems.map(({ recipe, ...publicItem }) =>
+      includeRecipe
+        ? {
+            ...publicItem,
+            recipe: recipe && recipe.length > 0 ? recipe : getRecipeForDish(publicItem.name, null),
+          }
+        : publicItem
+    )
 
     if (restaurantId && (explicitRestId || branchId)) {
       filtered = filtered.filter((i) => i.restaurantId === restaurantId)
@@ -235,6 +257,8 @@ export async function POST(request: NextRequest) {
       name,
       categoryId,
       category,
+      restaurantId: requestedRestaurantId,
+      restaurantName: requestedRestaurantName,
       price,
       basePrice,
       costPrice,
@@ -267,12 +291,84 @@ export async function POST(request: NextRequest) {
       )
     }
 
+    // Resolve target restaurant if restaurantId or restaurantName is provided
+    let targetRestaurant: { id: string; organizationId: string; name: string } | null = null
+    if (requestedRestaurantName && typeof requestedRestaurantName === 'string' && requestedRestaurantName.trim()) {
+      const cleanRestName = requestedRestaurantName.trim()
+      targetRestaurant = await prisma.restaurant.findFirst({
+        where: {
+          name: { equals: cleanRestName, mode: 'insensitive' },
+          deletedAt: null,
+        },
+        select: { id: true, organizationId: true, name: true },
+      })
+
+      if (!targetRestaurant) {
+        let org = await prisma.organization.findFirst({
+          where: { deletedAt: null },
+          select: { id: true },
+        })
+        if (!org) {
+          const existingAnyOrg = await prisma.organization.findFirst({
+            select: { id: true },
+          })
+          if (existingAnyOrg) {
+            org = await prisma.organization.update({
+              where: { id: existingAnyOrg.id },
+              data: { deletedAt: null, status: 'active' },
+              select: { id: true },
+            })
+          } else {
+            const suffix = Date.now().toString(36).slice(-5)
+            org = await prisma.organization.create({
+              data: {
+                name: 'RestoSphere Organization',
+                slug: `restosphere-org-${suffix}`,
+                email: `admin+${suffix}@restosphere.local`,
+                status: 'active',
+              },
+              select: { id: true },
+            })
+          }
+        }
+        if (org) {
+          const baseSlug =
+            cleanRestName
+              .toLowerCase()
+              .replace(/[^a-z0-9]+/g, '-')
+              .replace(/^-+|-+$/g, '') || 'restaurant'
+          const slugConflict = await prisma.restaurant.findFirst({
+            where: { organizationId: org.id, slug: baseSlug },
+            select: { id: true },
+          })
+          const uniqueSlug = slugConflict
+            ? `${baseSlug}-${Date.now().toString(36).slice(-4)}`
+            : baseSlug
+
+          targetRestaurant = await prisma.restaurant.create({
+            data: {
+              organizationId: org.id,
+              name: cleanRestName,
+              slug: uniqueSlug,
+              status: 'active',
+            },
+            select: { id: true, organizationId: true, name: true },
+          })
+        }
+      }
+    } else if (requestedRestaurantId && typeof requestedRestaurantId === 'string' && requestedRestaurantId.trim()) {
+      targetRestaurant = await prisma.restaurant.findUnique({
+        where: { id: requestedRestaurantId.trim() },
+        select: { id: true, organizationId: true, name: true },
+      })
+    }
+
     // Resolve category by categoryId or category name
-    let targetCat: { id: string; restaurantId: string; organizationId: string } | null = null
+    let targetCat: { id: string; name: string; restaurantId: string; organizationId: string } | null = null
     if (categoryId && typeof categoryId === 'string') {
       targetCat = await prisma.menuCategory.findUnique({
         where: { id: categoryId },
-        select: { id: true, restaurantId: true, organizationId: true },
+        select: { id: true, name: true, restaurantId: true, organizationId: true },
       })
     }
 
@@ -281,31 +377,62 @@ export async function POST(request: NextRequest) {
       targetCat = await prisma.menuCategory.findFirst({
         where: {
           name: { equals: searchCatName, mode: 'insensitive' },
+          ...(targetRestaurant ? { restaurantId: targetRestaurant.id } : {}),
           deletedAt: null,
         },
-        select: { id: true, restaurantId: true, organizationId: true },
+        select: { id: true, name: true, restaurantId: true, organizationId: true },
       })
+    }
+
+    // If a specific restaurant was selected and the resolved category belongs to another restaurant,
+    // find or create the same category name under targetRestaurant so MenuItem stays scoped to it.
+    if (targetRestaurant && targetCat && targetCat.restaurantId !== targetRestaurant.id) {
+      const existingRestCat = await prisma.menuCategory.findFirst({
+        where: {
+          restaurantId: targetRestaurant.id,
+          name: { equals: targetCat.name, mode: 'insensitive' },
+          deletedAt: null,
+        },
+        select: { id: true, name: true, restaurantId: true, organizationId: true },
+      })
+      if (existingRestCat) {
+        targetCat = existingRestCat
+      } else {
+        targetCat = await prisma.menuCategory.create({
+          data: {
+            name: targetCat.name,
+            restaurantId: targetRestaurant.id,
+            organizationId: targetRestaurant.organizationId,
+          },
+          select: { id: true, name: true, restaurantId: true, organizationId: true },
+        })
+      }
     }
 
     if (!targetCat) {
       // Find default active category
       targetCat = await prisma.menuCategory.findFirst({
-        where: { deletedAt: null },
-        select: { id: true, restaurantId: true, organizationId: true },
+        where: {
+          deletedAt: null,
+          ...(targetRestaurant ? { restaurantId: targetRestaurant.id } : {}),
+        },
+        select: { id: true, name: true, restaurantId: true, organizationId: true },
       })
     }
 
     if (!targetCat) {
-      // Create a default category under the first active restaurant
-      const firstRest = await prisma.restaurant.findFirst()
-      if (firstRest) {
+      // Create a default category under targetRestaurant or the first active restaurant
+      const fallbackRest = targetRestaurant || (await prisma.restaurant.findFirst({
+        select: { id: true, organizationId: true, name: true },
+      }))
+      if (fallbackRest) {
         targetCat = await prisma.menuCategory.create({
           data: {
             name: String(category || 'Main Course').trim(),
-            restaurantId: firstRest.id,
-            organizationId: firstRest.organizationId,
+            restaurantId: fallbackRest.id,
+            organizationId: fallbackRest.organizationId,
           },
-          select: { id: true, restaurantId: true, organizationId: true },
+          select: { id: true, name: true, restaurantId: true, organizationId: true },
         })
       }
     }
@@ -319,18 +446,25 @@ export async function POST(request: NextRequest) {
 
     const finalImageUrl = (imageUrl || image) ? String(imageUrl || image).trim() : null
 
-    const normalizedRecipe = Array.isArray(recipe)
-      ? recipe
-          .filter((r: any) => r && String(r.ingredientName || r.name || '').trim())
-          .map((r: any) => ({
-            inventoryItemId: r.inventoryItemId || undefined,
-            rawMaterialId: r.rawMaterialId || undefined,
-            sku: r.sku || undefined,
-            ingredientName: String(r.ingredientName || r.name).trim(),
-            quantity: Math.max(0.001, parseFloat(r.quantity) || 0.1),
-            unit: String(r.unit || 'kg').trim(),
-          }))
-      : []
+    const normalizedRecipe = normalizeRecipeIngredients(recipe)
+    if (normalizedRecipe.length === 0) {
+      return NextResponse.json(
+        {
+          success: false,
+          message: 'At least one raw material / inventory ingredient with a valid quantity is required.',
+        },
+        { status: 400 }
+      )
+    }
+
+    const requestedAvailable = isAvailable !== undefined ? Boolean(isAvailable) : true
+    const stockEval = await evaluateSingleMenuItemStock({
+      organizationId: targetCat.organizationId,
+      dishName: name.trim(),
+      currentIsAvailable: requestedAvailable,
+      metadata: {},
+      recipe: normalizedRecipe,
+    })
 
     const newItem = await prisma.menuItem.create({
       data: {
@@ -347,52 +481,33 @@ export async function POST(request: NextRequest) {
         spiceLevel: spiceLevel ? Number(spiceLevel) : 0,
         preparationTimeMinutes: prepTime || preparationTimeMinutes ? Number(prepTime || preparationTimeMinutes) : 15,
         imageUrl: finalImageUrl,
-        isAvailable: isAvailable !== undefined ? Boolean(isAvailable) : true,
-        ...(normalizedRecipe.length > 0
-          ? {
-              metadata: {
-                recipe: normalizedRecipe,
-                recipeUpdatedAt: new Date().toISOString(),
-              },
-            }
-          : {}),
+        isAvailable: stockEval.isAvailable,
+        metadata: stockEval.metadata,
       },
       include: {
         category: true,
       },
     })
 
-    if (normalizedRecipe.length > 0) {
-      await syncMenuAvailabilityFromInventory(targetCat.organizationId).catch(() => {})
-    }
-
-    const refreshedItem =
-      normalizedRecipe.length > 0
-        ? await prisma.menuItem.findUnique({
-            where: { id: newItem.id },
-            include: { category: true },
-          })
-        : newItem
-    const effectiveItem = refreshedItem || newItem
-
     const formattedItem: CachedMenuItem = {
-      id: effectiveItem.id,
-      name: effectiveItem.name,
-      description: effectiveItem.description || '',
-      categoryId: effectiveItem.categoryId,
-      restaurantId: effectiveItem.restaurantId,
-      category: effectiveItem.category?.name || 'Uncategorized',
-      price: Number(effectiveItem.basePrice),
-      costPrice: effectiveItem.costPrice ? Number(effectiveItem.costPrice) : undefined,
-      image: effectiveItem.imageUrl || '',
-      isVeg: effectiveItem.isVegetarian,
-      isVegan: effectiveItem.isVegan,
-      isSpicy: effectiveItem.isSpicy,
-      spiceLevel: effectiveItem.spiceLevel || 0,
-      isAvailable: effectiveItem.isAvailable,
-      prepTime: effectiveItem.preparationTimeMinutes || 15,
+      id: newItem.id,
+      name: newItem.name,
+      description: newItem.description || '',
+      categoryId: newItem.categoryId,
+      restaurantId: newItem.restaurantId,
+      category: newItem.category?.name || 'Uncategorized',
+      price: Number(newItem.basePrice),
+      costPrice: newItem.costPrice ? Number(newItem.costPrice) : undefined,
+      image: newItem.imageUrl || '',
+      isVeg: newItem.isVegetarian,
+      isVegan: newItem.isVegan,
+      isSpicy: newItem.isSpicy,
+      spiceLevel: newItem.spiceLevel || 0,
+      isAvailable: newItem.isAvailable,
+      prepTime: newItem.preparationTimeMinutes || 15,
       rating: 4.8,
-      tags: effectiveItem.isSpicy ? ['spicy'] : [],
+      tags: newItem.isSpicy ? ['spicy'] : [],
+      recipe: normalizedRecipe,
       variants: [],
     }
 
@@ -402,7 +517,11 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({
       success: true,
       message: 'Menu item created successfully',
-      data: formattedItem,
+      data: {
+        ...formattedItem,
+        missingIngredients: stockEval.missingIngredients,
+        maxServings: stockEval.maxServings,
+      },
     })
   } catch (error: any) {
     console.error('Error creating menu item:', error)

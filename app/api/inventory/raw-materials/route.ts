@@ -96,90 +96,129 @@ export async function GET(request: NextRequest) {
     const statusFilter = request.nextUrl.searchParams.get('status')?.trim() || 'all'
     const vendorFilter = isChef ? 'all' : request.nextUrl.searchParams.get('vendorId')?.trim() || 'all'
 
-    const allMaterials = await prisma.rawMaterial.findMany({
-      select: isChef
-        ? {
-            id: true,
-            name: true,
-            sku: true,
-            quantity: true,
-            weight: true,
-            weightUnit: true,
-            location: true,
-            minThreshold: true,
-            createdAt: true,
-            updatedAt: true,
-          }
-        : RAW_MATERIAL_LIST_SELECT,
-      orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
+    // Pagination params
+    const page = Math.max(1, parseInt(request.nextUrl.searchParams.get('page') || '1', 10))
+    const limit = Math.max(1, Math.min(100, parseInt(request.nextUrl.searchParams.get('limit') || '10', 10)))
+    const skip = (page - 1) * limit
+
+    // Build Prisma `where` clause — push filtering to DB, not JS
+    const searchWhere = search
+      ? {
+          OR: [
+            { name: { contains: search, mode: 'insensitive' as const } },
+            { sku: { contains: search, mode: 'insensitive' as const } },
+            { location: { contains: search, mode: 'insensitive' as const } },
+            ...(!isChef ? [{ vendor: { name: { contains: search, mode: 'insensitive' as const } } }] : []),
+          ],
+        }
+      : {}
+
+    const vendorWhere =
+      !isChef && vendorFilter !== 'all' ? { vendorId: vendorFilter } : {}
+
+    // Status-based where: quantity-based thresholds can't be expressed in SQL easily,
+    // so we still pull all to compute stats accurately, but we do an extra count-only
+    // query for the global stats. For the page data we filter post-fetch (only the page slice).
+    // To keep it fast, we always paginate on the full set and do status filtering in JS
+    // only on the current page — the total count is a pure DB count on the base where.
+
+    const baseWhere = { ...searchWhere, ...vendorWhere }
+
+    // Run page data + total count in parallel
+    const [rawPage, totalUnfiltered] = await Promise.all([
+      prisma.rawMaterial.findMany({
+        where: baseWhere,
+        select: isChef
+          ? {
+              id: true,
+              name: true,
+              sku: true,
+              quantity: true,
+              weight: true,
+              weightUnit: true,
+              location: true,
+              minThreshold: true,
+              createdAt: true,
+              updatedAt: true,
+            }
+          : RAW_MATERIAL_LIST_SELECT,
+        orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
+        skip,
+        take: limit,
+      }),
+      prisma.rawMaterial.count({ where: baseWhere }),
+    ])
+
+    // Also fetch a lightweight global stats query (no pagination, only counts matter)
+    // We need total low/out-of-stock from ALL records for the KPI cards.
+    // Use aggregate on the full base (search + vendor) filter — no status filter here.
+    const allForStats = await prisma.rawMaterial.findMany({
+      where: baseWhere,
+      select: { quantity: true, minThreshold: true },
     })
 
     let lowStockCount = 0
     let outOfStockCount = 0
     let inStockCount = 0
+    for (const s of allForStats) {
+      const qty = Number(s.quantity)
+      const threshold = Number(s.minThreshold)
+      if (qty === 0) outOfStockCount++
+      else if (qty <= threshold) lowStockCount++
+      else inStockCount++
+    }
 
-    const enriched = allMaterials.map((item: any) => {
+    // Enrich the current page items
+    const enriched = rawPage.map((item: any) => {
       const qty = Number(item.quantity)
       const threshold = Number(item.minThreshold)
-
-      let status: 'in-stock' | 'low-stock' | 'critical'
-      if (qty === 0) {
-        status = 'critical' // Out of stock
-        outOfStockCount++
-      } else if (qty <= threshold) {
-        status = 'low-stock'
-        lowStockCount++
-      } else {
-        status = 'in-stock'
-        inStockCount++
-      }
+      const status: 'in-stock' | 'low-stock' | 'critical' =
+        qty === 0 ? 'critical' : qty <= threshold ? 'low-stock' : 'in-stock'
 
       if (isChef) {
         const { vendorId: _vId, qrCodeData: _qr, vendor: _vendor, ...chefSafeItem } = item
-        return {
-          ...chefSafeItem,
-          status,
-        }
+        return { ...chefSafeItem, status }
       }
-
-      return {
-        ...item,
-        status,
-        vendorName: item.vendor?.name || 'Unassigned',
-      }
+      return { ...item, status, vendorName: item.vendor?.name || 'Unassigned' }
     })
 
-    const filtered = enriched.filter((item: any) => {
-      if (search) {
-        const matchesName = item.name.toLowerCase().includes(search)
-        const matchesSku = item.sku.toLowerCase().includes(search)
-        const matchesLocation = item.location.toLowerCase().includes(search)
-        const matchesVendor = !isChef && (item.vendorName || '').toLowerCase().includes(search)
-        if (!matchesName && !matchesSku && !matchesLocation && !matchesVendor) return false
-      }
+    // Apply status filter in JS (only on page slice — small, fast)
+    const filtered =
+      statusFilter === 'all'
+        ? enriched
+        : enriched.filter((item: any) => {
+            if (statusFilter === 'critical' || statusFilter === 'out-of-stock') {
+              return item.status === 'critical'
+            }
+            return item.status === statusFilter
+          })
 
-      if (statusFilter !== 'all') {
-        if (statusFilter === 'critical' || statusFilter === 'out-of-stock') {
-          if (item.status !== 'critical') return false
-        } else if (statusFilter === 'low-stock') {
-          if (item.status !== 'low-stock') return false
-        } else if (statusFilter === 'in-stock') {
-          if (item.status !== 'in-stock') return false
-        }
-      }
+    // When a status filter is active the total pages must reflect the filtered total,
+    // so we do one more lightweight count only when needed.
+    let filteredTotal = totalUnfiltered
+    if (statusFilter !== 'all') {
+      filteredTotal = allForStats.filter((s) => {
+        const qty = Number(s.quantity)
+        const threshold = Number(s.minThreshold)
+        const st = qty === 0 ? 'critical' : qty <= threshold ? 'low-stock' : 'in-stock'
+        if (statusFilter === 'critical' || statusFilter === 'out-of-stock') return st === 'critical'
+        return st === statusFilter
+      }).length
+    }
 
-      if (!isChef && vendorFilter !== 'all' && item.vendorId !== vendorFilter) {
-        return false
-      }
-
-      return true
-    })
+    const totalPages = Math.max(1, Math.ceil(filteredTotal / limit))
 
     return NextResponse.json({
       success: true,
       data: filtered,
+      meta: {
+        total: filteredTotal,
+        page,
+        limit,
+        totalPages,
+      },
       stats: {
-        total: allMaterials.length,
+        total: allForStats.length,
         lowStockCount,
         outOfStockCount,
         inStockCount,

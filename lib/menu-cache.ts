@@ -5,6 +5,15 @@
 
 import { invalidatePOSMenuCache } from './pos-cache'
 
+export interface CachedRecipeIngredient {
+  inventoryItemId?: string
+  rawMaterialId?: string
+  sku?: string
+  ingredientName: string
+  quantity: number
+  unit: string
+}
+
 export interface CachedMenuItem {
   id: string
   name: string
@@ -23,6 +32,7 @@ export interface CachedMenuItem {
   prepTime: number
   rating: number
   tags: string[]
+  recipe?: CachedRecipeIngredient[]
   variants: Array<{
     id: string
     name: string
@@ -42,6 +52,11 @@ export interface CachedCategory {
 
 // 60-second default TTL (mutations instantly invalidate or update the cache)
 const MENU_CACHE_TTL = 60_000
+let menuCacheVersion = 1
+
+export function getMenuCacheVersion(): number {
+  return menuCacheVersion
+}
 
 let menuItemsCache: {
   data: CachedMenuItem[]
@@ -113,6 +128,7 @@ export function setCachedCategories(restaurantId: string = 'all', data: CachedCa
  * Instantly update item availability in memory cache (zero-latency toggle)
  */
 export function updateCachedItemAvailability(itemId: string, isAvailable: boolean): void {
+  menuCacheVersion++
   if (menuItemsCache?.data) {
     menuItemsCache.data = menuItemsCache.data.map((item) =>
       item.id === itemId ? { ...item, isAvailable } : item
@@ -126,6 +142,7 @@ export function updateCachedItemAvailability(itemId: string, isAvailable: boolea
  * Optimistically prepend a newly created menu item to cache for instant sub-millisecond retrieval
  */
 export function addCachedMenuItem(item: CachedMenuItem): void {
+  menuCacheVersion++
   if (menuItemsCache?.data) {
     menuItemsCache.data = [item, ...menuItemsCache.data.filter((i) => i.id !== item.id)]
     menuItemsCache.timestamp = Date.now()
@@ -141,6 +158,7 @@ export function addCachedMenuItem(item: CachedMenuItem): void {
  * Optimistically update a single menu item in cache without forcing a cold DB reload
  */
 export function updateCachedMenuItem(updated: Partial<CachedMenuItem> & { id: string }): void {
+  menuCacheVersion++
   if (menuItemsCache?.data) {
     menuItemsCache.data = menuItemsCache.data.map((item) =>
       item.id === updated.id ? { ...item, ...updated } : item
@@ -203,6 +221,7 @@ export function addCachedCategory(cat: CachedCategory): void {
  * Optimistically remove a deleted menu item from cache
  */
 export function removeCachedMenuItem(itemId: string): void {
+  menuCacheVersion++
   if (menuItemsCache?.data) {
     menuItemsCache.data = menuItemsCache.data.filter((i) => i.id !== itemId)
     menuItemsCache.timestamp = Date.now()
@@ -216,6 +235,7 @@ export function removeCachedMenuItem(itemId: string): void {
  * Invalidate all menu-related caches on create/update/delete mutations
  */
 export function invalidateAllMenuCaches(): void {
+  menuCacheVersion++
   menuItemsCache = null
   categoriesCacheMap.clear()
   invalidatePOSMenuCache()

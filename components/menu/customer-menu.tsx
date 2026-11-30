@@ -42,6 +42,9 @@ import {
   BellRing,
   Gift,
   Tag,
+  Users,
+  IndianRupee,
+  Copy,
 } from 'lucide-react'
 import {
   Dialog,
@@ -84,6 +87,8 @@ export interface CustomerMenuItem {
   isSpicy?: boolean
   spiceLevel?: number
   isAvailable: boolean
+  missingIngredients?: string[]
+  maxServings?: number | null
   prepTime?: number
   rating?: number
 }
@@ -215,6 +220,7 @@ export function CustomerMenu() {
   const urlDishId = searchParams?.get('dishId') || ''
   const urlCategory = searchParams?.get('category') || 'all'
   const urlDietary = normalizeDietaryParam(searchParams?.get('dietary') ?? null)
+  const urlRestaurantId = searchParams?.get('restaurantId') || ''
 
   // 1. Table Number State & Persistence
   const [tableNumber, setTableNumber] = useState<string>('')
@@ -252,6 +258,13 @@ export function CustomerMenu() {
   // 2. Data State
   const [menuItems, setMenuItems] = useState<CustomerMenuItem[]>([])
   const [categories, setCategories] = useState<Array<{ id: string; name: string }>>([])
+  const [activeRestaurant, setActiveRestaurant] = useState<{
+    id: string
+    name: string
+    cuisineType?: string | null
+    address?: string | null
+    logoUrl?: string | null
+  } | null>(null)
   const [loading, setLoading] = useState<boolean>(true)
   const [fetchError, setFetchError] = useState<string | null>(null)
 
@@ -261,6 +274,26 @@ export function CustomerMenu() {
   const [showBillModal, setShowBillModal] = useState<boolean>(false)
   const [selectedOrderIdForBill, setSelectedOrderIdForBill] = useState<string | null>(null)
   const [showSongModal, setShowSongModal] = useState<boolean>(false)
+
+  // 3b. Party Group (Host Limit & QR Split) State
+  const [partyGroup, setPartyGroup] = useState<any>(null)
+  const [partyMemberId, setPartyMemberId] = useState<string>('')
+  const [partyMemberName, setPartyMemberName] = useState<string>('')
+  const [showPartyModal, setShowPartyModal] = useState<boolean>(false)
+  const [partyModalTab, setPartyModalTab] = useState<'host' | 'join' | 'qr'>('host')
+  const [partyHostName, setPartyHostName] = useState<string>('')
+  const [partyHostPhone, setPartyHostPhone] = useState<string>('')
+  const [partyLimitInput, setPartyLimitInput] = useState<string>('200')
+  const [partyLimitType, setPartyLimitType] = useState<'soft' | 'hard'>('soft')
+  const [partyBillingMode, setPartyBillingMode] = useState<'host_limit' | 'self_pay'>('host_limit')
+  const [partyJoinName, setPartyJoinName] = useState<string>('')
+  const [partyJoinPhone, setPartyJoinPhone] = useState<string>('')
+  const [partyActionLoading, setPartyActionLoading] = useState<boolean>(false)
+  const [partyError, setPartyError] = useState<string | null>(null)
+  const [partyLinkCopied, setPartyLinkCopied] = useState<boolean>(false)
+  const [isEditingPartyLimit, setIsEditingPartyLimit] = useState<boolean>(false)
+  const [editPartyLimitInput, setEditPartyLimitInput] = useState<string>('200')
+  const [editPartyLimitType, setEditPartyLimitType] = useState<'soft' | 'hard'>('soft')
 
   // Append Mode State (Attach dishes to active running live order)
   const [isAppendMode, setIsAppendMode] = useState<boolean>(false)
@@ -344,6 +377,13 @@ export function CustomerMenu() {
     setDietaryFilter('all')
     clearUrlFilters(true)
   }, [clearUrlFilters])
+
+  const handleClearRestaurantFilter = useCallback(() => {
+    const nextParams = new URLSearchParams(searchParams?.toString() || '')
+    nextParams.delete('restaurantId')
+    const nextQuery = nextParams.toString()
+    router.replace(nextQuery ? `${pathname}?${nextQuery}` : pathname, { scroll: false })
+  }, [pathname, router, searchParams])
 
   // 5. Cart & Drawer State
   const [cart, setCart] = useState<{ [cartKey: string]: CartItem }>({})
@@ -532,30 +572,52 @@ export function CustomerMenu() {
     }
   }, [searchParams])
 
-  // Fetch Menu Items & Categories
+  // Fetch Menu Items & Categories (scoped to urlRestaurantId when present)
   const loadMenu = useCallback(async () => {
     try {
       setLoading(true)
       setFetchError(null)
 
-      const [itemsRes, catRes] = await Promise.all([
-        fetch('/api/menu/items', { cache: 'no-store' }),
-        fetch('/api/menu/categories', { cache: 'no-store' }),
-      ])
+      const restQuery = urlRestaurantId
+        ? `?restaurantId=${encodeURIComponent(urlRestaurantId)}`
+        : ''
+
+      const requests: Promise<Response>[] = [
+        fetch(`/api/menu/items${restQuery}`, { cache: 'no-store' }),
+        fetch(`/api/menu/categories${restQuery}`, { cache: 'no-store' }),
+      ]
+      if (urlRestaurantId) {
+        requests.push(
+          fetch(`/api/restaurants?id=${encodeURIComponent(urlRestaurantId)}`, {
+            cache: 'no-store',
+          })
+        )
+      }
+
+      const [itemsRes, catRes, restRes] = await Promise.all(requests)
 
       const itemsJson = await itemsRes.json()
       const catJson = await catRes.json()
+      if (restRes) {
+        const restJson = await restRes.json().catch(() => null)
+        if (restJson?.success && restJson.data) {
+          setActiveRestaurant(restJson.data)
+        } else {
+          setActiveRestaurant(null)
+        }
+      } else {
+        setActiveRestaurant(null)
+      }
 
       if (itemsJson.success && Array.isArray(itemsJson.data)) {
-        // Display all available menu items (strictly excluding raw warehouse inventory items)
-        const availableOnly = itemsJson.data.filter(
+        // Display all restaurant menu items (including out-of-stock dishes so customers see ingredient availability)
+        const restaurantItems = itemsJson.data.filter(
           (item: CustomerMenuItem) =>
-            item.isAvailable !== false &&
             (item.category || '').toLowerCase().trim() !== 'inventory' &&
             !/^sku:\s*[^\s|]+\s*\|/i.test(item.description || '') &&
             (item as any).source !== 'inventory'
         )
-        setMenuItems(availableOnly)
+        setMenuItems(restaurantItems)
       } else {
         throw new Error(itemsJson.message || 'Failed to load menu items')
       }
@@ -572,7 +634,7 @@ export function CustomerMenu() {
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [urlRestaurantId])
 
   // Fetch real-time restaurant table statuses so customers only book available tables
   const loadLiveTables = useCallback(async () => {
@@ -635,6 +697,247 @@ export function CustomerMenu() {
       setSelectedTableId(matchedSelectedTable.id)
     }
   }, [orderMode, isAppendMode, tableNumber, matchedSelectedTable, selectedTableId])
+
+  // Restore saved party member identity & sync active partyGroup for the selected table
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const savedId = localStorage.getItem('rms_party_member_id') || ''
+    const savedName = localStorage.getItem('rms_party_member_name') || ''
+    if (savedId) setPartyMemberId(savedId)
+    if (savedName) setPartyMemberName(savedName)
+  }, [])
+
+  const fetchPartyGroup = useCallback(async () => {
+    const targetId = selectedTableId || tableNumber
+    if (orderMode !== 'dine_in' || !targetId) {
+      setPartyGroup(null)
+      return
+    }
+    try {
+      const res = await fetch(`/api/tables/${encodeURIComponent(targetId)}`)
+      const json = await res.json()
+      if (json?.success && json.data?.partyGroup) {
+        setPartyGroup(json.data.partyGroup)
+        const urlPartyCode = searchParams?.get('party')
+        const savedId = typeof window !== 'undefined' ? localStorage.getItem('rms_party_member_id') : ''
+        const alreadyMember =
+          savedId &&
+          Array.isArray(json.data.partyGroup.members) &&
+          json.data.partyGroup.members.some((m: any) => m.id === savedId)
+        if (urlPartyCode && urlPartyCode === json.data.partyGroup.code && !alreadyMember) {
+          setPartyModalTab('join')
+          setShowPartyModal(true)
+        }
+      } else {
+        setPartyGroup(null)
+      }
+    } catch {
+      // silent
+    }
+  }, [orderMode, selectedTableId, tableNumber, searchParams])
+
+  useEffect(() => {
+    fetchPartyGroup()
+  }, [fetchPartyGroup])
+
+  const myPartySpend = useMemo(() => {
+    if (!partyMemberId) return 0
+    return tableOrders
+      .filter((o: any) => o.partyMemberId === partyMemberId && o.status !== 'cancelled')
+      .reduce((sum: number, o: any) => sum + Number(o.totalAmount || o.total || 0), 0)
+  }, [tableOrders, partyMemberId])
+
+  const isPartyHost = Boolean(partyGroup && partyMemberId && partyGroup.hostMemberId === partyMemberId)
+
+  const handleCreatePartyGroup = async () => {
+    const targetId = selectedTableId || tableNumber
+    if (!targetId) {
+      setPartyError('Please select a table first')
+      return
+    }
+    if (!partyHostName.trim()) {
+      setPartyError('Enter your name as Party Host')
+      return
+    }
+    setPartyActionLoading(true)
+    setPartyError(null)
+    try {
+      const hostMemberId = `host-${Date.now()}`
+      const res = await fetch(`/api/tables/${encodeURIComponent(targetId)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'create',
+          hostMemberId,
+          hostName: partyHostName.trim(),
+          hostPhone: partyHostPhone.trim(),
+          perPersonLimit: Number(partyLimitInput) || 200,
+          limitType: partyLimitType,
+          billingMode: partyBillingMode,
+        }),
+      })
+      const json = await res.json()
+      if (!res.ok || !json.success) throw new Error(json.message || 'Failed to create party group')
+      const created = json.data.partyGroup
+      setPartyGroup(created)
+      setPartyMemberId(hostMemberId)
+      setPartyMemberName(partyHostName.trim())
+      if (typeof window !== 'undefined') {
+        localStorage.setItem('rms_party_member_id', hostMemberId)
+        localStorage.setItem('rms_party_member_name', partyHostName.trim())
+      }
+      setPartyModalTab('qr')
+    } catch (err: any) {
+      setPartyError(err.message || 'Could not start party group')
+    } finally {
+      setPartyActionLoading(false)
+    }
+  }
+
+  const handleJoinPartyGroup = async () => {
+    const targetId = selectedTableId || tableNumber
+    if (!targetId) return
+    if (!partyJoinName.trim()) {
+      setPartyError('Please enter your name to join the party')
+      return
+    }
+    setPartyActionLoading(true)
+    setPartyError(null)
+    try {
+      const newMemberId = partyMemberId || `guest-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`
+      const res = await fetch(`/api/tables/${encodeURIComponent(targetId)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'join',
+          memberId: newMemberId,
+          memberName: partyJoinName.trim(),
+          memberPhone: partyJoinPhone.trim(),
+        }),
+      })
+      const json = await res.json()
+      if (!res.ok || !json.success) throw new Error(json.message || 'Failed to join party')
+      setPartyGroup(json.data.partyGroup)
+      setPartyMemberId(newMemberId)
+      setPartyMemberName(partyJoinName.trim())
+      if (typeof window !== 'undefined') {
+        localStorage.setItem('rms_party_member_id', newMemberId)
+        localStorage.setItem('rms_party_member_name', partyJoinName.trim())
+      }
+      setShowPartyModal(false)
+    } catch (err: any) {
+      setPartyError(err.message || 'Could not join party')
+    } finally {
+      setPartyActionLoading(false)
+    }
+  }
+
+  const handleSwitchPartyMode = async (nextMode: 'host_limit' | 'self_pay') => {
+    const targetId = selectedTableId || tableNumber
+    if (!targetId) return
+    setPartyActionLoading(true)
+    setPartyError(null)
+    try {
+      const res = await fetch(`/api/tables/${encodeURIComponent(targetId)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'update_mode', billingMode: nextMode }),
+      })
+      const json = await res.json()
+      if (!res.ok || !json.success) throw new Error(json.message || 'Failed to update mode')
+      setPartyGroup(json.data.partyGroup)
+    } catch (err: any) {
+      setPartyError(err.message || 'Could not update party mode')
+    } finally {
+      setPartyActionLoading(false)
+    }
+  }
+
+  const handleUpdatePartyLimit = async () => {
+    const targetId = selectedTableId || tableNumber
+    if (!targetId) return
+    const nextLimit = Math.max(0, Number(editPartyLimitInput) || 0)
+    setPartyActionLoading(true)
+    setPartyError(null)
+    try {
+      const res = await fetch(`/api/tables/${encodeURIComponent(targetId)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'update_mode',
+          perPersonLimit: nextLimit,
+          limitType: editPartyLimitType,
+        }),
+      })
+      const json = await res.json()
+      if (!res.ok || !json.success) throw new Error(json.message || 'Failed to update party limit')
+      setPartyGroup(json.data.partyGroup)
+      setIsEditingPartyLimit(false)
+    } catch (err: any) {
+      setPartyError(err.message || 'Could not update party limit')
+    } finally {
+      setPartyActionLoading(false)
+    }
+  }
+
+  const handleEndPartyGroup = async () => {
+    const targetId = selectedTableId || tableNumber
+    if (!targetId) return
+    setPartyActionLoading(true)
+    setPartyError(null)
+    try {
+      const res = await fetch(`/api/tables/${encodeURIComponent(targetId)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'end' }),
+      })
+      const json = await res.json()
+      if (!res.ok || !json.success) throw new Error(json.message || 'Failed to remove party')
+      setPartyGroup(null)
+      setPartyMemberId('')
+      setPartyMemberName('')
+      setIsEditingPartyLimit(false)
+      if (typeof window !== 'undefined') {
+        localStorage.removeItem('rms_party_member_id')
+        localStorage.removeItem('rms_party_member_name')
+      }
+      setShowPartyModal(false)
+    } catch (err: any) {
+      setPartyError(err.message || 'Could not remove party')
+    } finally {
+      setPartyActionLoading(false)
+    }
+  }
+
+  const handleLeavePartyGroup = async () => {
+    const targetId = selectedTableId || tableNumber
+    setPartyActionLoading(true)
+    setPartyError(null)
+    try {
+      if (targetId && partyMemberId) {
+        const res = await fetch(`/api/tables/${encodeURIComponent(targetId)}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'leave', memberId: partyMemberId }),
+        })
+        const json = await res.json()
+        if (res.ok && json.success) {
+          setPartyGroup(json.data.partyGroup)
+        }
+      }
+      setPartyMemberId('')
+      setPartyMemberName('')
+      if (typeof window !== 'undefined') {
+        localStorage.removeItem('rms_party_member_id')
+        localStorage.removeItem('rms_party_member_name')
+      }
+      setShowPartyModal(false)
+    } catch (err: any) {
+      setPartyError(err.message || 'Could not leave party')
+    } finally {
+      setPartyActionLoading(false)
+    }
+  }
 
   // Active table / car delivery key for live orders polling
   const activeTableKey = useMemo(() => {
@@ -879,6 +1182,14 @@ export function CustomerMenu() {
 
   // Quick 1-click add from menu item cards
   const addToCart = (item: CustomerMenuItem) => {
+    if (item.isAvailable === false || item.maxServings === 0) {
+      const missingText =
+        item.missingIngredients && item.missingIngredients.length > 0
+          ? ` (${item.missingIngredients.join(', ')} not in inventory)`
+          : ''
+      setOrderError(`"${item.name}" is currently out of stock${missingText}.`)
+      return
+    }
     const matchingKey = Object.keys(cart).find((k) => cart[k].menuItem.id === item.id)
     if (matchingKey) {
       setCart((prev) => ({
@@ -1116,9 +1427,6 @@ export function CustomerMenu() {
     const selectedCatLower = selectedCategory.toLowerCase()
 
     const matched = menuItems.filter((item) => {
-      // Must be available
-      if (item.isAvailable === false) return false
-
       // Exact dish selection from top search dropdown
       if (selectedDishId) {
         if (item.id !== selectedDishId) return false
@@ -1273,6 +1581,9 @@ export function CustomerMenu() {
 
         const json = await res.json()
         if (!res.ok || !json.success) {
+          if (json.code === 'INSUFFICIENT_INVENTORY' || json.code === 'ITEM_OUT_OF_STOCK') {
+            loadMenu()
+          }
           throw new Error(json.message || 'Failed to attach items to live order.')
         }
 
@@ -1322,12 +1633,20 @@ export function CustomerMenu() {
       const res = await fetch('/api/orders', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
+        body: JSON.stringify({
+          ...payload,
+          ...(partyGroup?.id ? { partyGroupId: partyGroup.id } : {}),
+          ...(partyMemberId ? { partyMemberId } : {}),
+          ...(partyMemberName ? { partyMemberName } : {}),
+        }),
       })
 
       const json = await res.json()
 
       if (!res.ok || !json.success) {
+        if (json.code === 'INSUFFICIENT_INVENTORY' || json.code === 'ITEM_OUT_OF_STOCK') {
+          loadMenu()
+        }
         if (
           res.status === 409 ||
           json.code === 'TABLE_OCCUPIED' ||
@@ -1514,11 +1833,15 @@ export function CustomerMenu() {
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
                   <h1 className="text-base font-black tracking-tight leading-none text-foreground truncate">
-                    RestoSphere
+                    {activeRestaurant?.name || 'RestoSphere'}
                   </h1>
                 </div>
                 <p className="text-[11px] text-muted-foreground font-medium mt-0.5 truncate">
-                  {orderMode === 'drive_in' ? 'Highway Food Cart / Car Ordering' : 'Table Self-Ordering Menu'}
+                  {activeRestaurant?.cuisineType
+                    ? `${activeRestaurant.cuisineType} · ${orderMode === 'drive_in' ? 'Drive-In' : 'Dine-In Menu'}`
+                    : orderMode === 'drive_in'
+                    ? 'Highway Food Cart / Car Ordering'
+                    : 'Table Self-Ordering Menu'}
                 </p>
               </div>
             </Link>
@@ -1564,11 +1887,11 @@ export function CustomerMenu() {
               )}
             </Button>
 
-            {/* 2. Drive-In Option (Editable Spot Details) */}
+            {/* 2. Drive-In Option (Compact Car Icon Button) */}
             <Button
               type="button"
               variant={orderMode === 'drive_in' ? 'default' : 'outline'}
-              size="sm"
+              size="icon"
               onClick={() => {
                 setOrderMode('drive_in')
                 if (typeof window !== 'undefined') {
@@ -1577,29 +1900,59 @@ export function CustomerMenu() {
                 setIsDriveInModalOpen(true)
               }}
               className={cn(
-                'h-9 px-2.5 sm:px-3 rounded-xl text-xs font-bold gap-1.5 shadow-2xs cursor-pointer transition-all',
+                'h-9 w-9 shrink-0 rounded-xl shadow-2xs cursor-pointer transition-all',
                 orderMode === 'drive_in'
                   ? 'bg-amber-600 hover:bg-amber-700 text-white border-amber-600 shadow-amber-600/20'
                   : 'border-border/80 text-muted-foreground hover:text-foreground hover:bg-muted/50'
               )}
-              title="Drive-In - Click to edit vehicle / spot delivery details"
+              aria-label="Drive-In (Car Spot)"
+              title={
+                locationData.vehicleNumber || locationData.vehicleName
+                  ? `Drive-In (${locationData.vehicleNumber || locationData.vehicleName}) - Click to edit`
+                  : 'Drive-In - Click to set vehicle / car spot'
+              }
             >
-              <Car className="size-3.5" />
-              <span>Drive-In</span>
-              {locationData.vehicleNumber || locationData.vehicleName ? (
-                <span className={cn(
-                  'text-[10px] px-1.5 py-0.5 rounded-md font-extrabold flex items-center gap-0.5 max-w-[96px] truncate',
-                  orderMode === 'drive_in'
-                    ? 'bg-white/20 text-white'
-                    : 'bg-muted text-foreground'
-                )}>
-                  {locationData.vehicleNumber || locationData.vehicleName}
-                  <Edit3 className="size-2.5 opacity-80" />
-                </span>
-              ) : (
-                <span className="text-[10px] opacity-75 font-normal hidden sm:inline">(Car Spot)</span>
-              )}
+              <Car className="size-4" />
             </Button>
+
+            {/* Party Group / Host Limit Button (Dine-In) */}
+            {orderMode === 'dine_in' && tableNumber && (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  setPartyError(null)
+                  setIsEditingPartyLimit(false)
+                  if (partyGroup) {
+                    setEditPartyLimitInput(String(partyGroup.perPersonLimit ?? 200))
+                    setEditPartyLimitType(partyGroup.limitType === 'hard' ? 'hard' : 'soft')
+                    setPartyModalTab(partyMemberId ? 'qr' : 'join')
+                  } else {
+                    setPartyModalTab('host')
+                  }
+                  setShowPartyModal(true)
+                }}
+                className={cn(
+                  'h-9 px-2.5 sm:px-3 rounded-xl font-extrabold gap-1.5 shadow-xs cursor-pointer',
+                  partyGroup
+                    ? 'border-amber-500/50 bg-amber-500/10 text-amber-700 dark:text-amber-300 hover:bg-amber-500/20'
+                    : 'border-border/80 text-muted-foreground hover:text-foreground'
+                )}
+                title="Party Host Limit & Group QR"
+              >
+                <Users className="size-3.5" />
+                <span className="hidden sm:inline">
+                  {partyGroup
+                    ? `Party · ₹${partyGroup.perPersonLimit || 0}/p`
+                    : 'Party Host'}
+                </span>
+                {partyGroup && partyMemberId && (
+                  <span className="text-[10px] px-1.5 py-0.5 rounded-md bg-amber-500/20 font-black">
+                    ₹{myPartySpend.toFixed(0)}
+                  </span>
+                )}
+              </Button>
+            )}
 
             {/* Live Orders Button - Always prominent in header */}
             <Button
@@ -2710,6 +3063,36 @@ export function CustomerMenu() {
           </div>
         )}
 
+        {/* Active Restaurant Banner (when viewing a specific restaurant's menu) */}
+        {activeRestaurant && (
+          <div className="flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5 rounded-2xl border border-[#E23744]/25 bg-[#E23744]/5">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="size-8 rounded-xl bg-[#E23744]/15 text-[#E23744] flex items-center justify-center shrink-0">
+                <UtensilsCrossed className="size-4" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-xs font-extrabold text-foreground truncate">
+                  Showing menu for {activeRestaurant.name}
+                </p>
+                <p className="text-[11px] text-muted-foreground truncate">
+                  {[activeRestaurant.cuisineType, activeRestaurant.address]
+                    .filter(Boolean)
+                    .join(' · ') || `${menuItems.length} dishes available`}
+                </p>
+              </div>
+            </div>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={handleClearRestaurantFilter}
+              className="h-7 px-2.5 rounded-xl text-[11px] font-bold border-[#E23744]/30 text-[#E23744] hover:bg-[#E23744] hover:text-white cursor-pointer shrink-0"
+            >
+              All Restaurants
+            </Button>
+          </div>
+        )}
+
         {/* Search & Vegetarian Filter Row */}
         <div className="flex items-center gap-2.5">
           <div className="relative flex-1">
@@ -2908,11 +3291,23 @@ export function CustomerMenu() {
                     const inCartQty = getItemQtyInCart(item.id)
                     const desc = getCleanDescription(item.description)
                     const isNonVeg = !item.isVeg || NON_VEG_NAME_REGEX.test(item.name || '')
+                    const isOutOfStock = item.isAvailable === false || item.maxServings === 0
+                    const missingList = item.missingIngredients || []
+                    const isLowServings =
+                      !isOutOfStock &&
+                      item.maxServings !== null &&
+                      item.maxServings !== undefined &&
+                      item.maxServings <= 5
 
                     return (
                       <div
                         key={item.id}
-                        className="group relative flex flex-col justify-between overflow-hidden rounded-2xl border border-border/70 bg-card hover:bg-card/90 p-4 shadow-2xs hover:shadow-xl hover:border-primary/40 hover:-translate-y-0.5 transition-all duration-300"
+                        className={cn(
+                          'group relative flex flex-col justify-between overflow-hidden rounded-2xl border border-border/70 bg-card p-4 shadow-2xs transition-all duration-300',
+                          isOutOfStock
+                            ? 'opacity-75 bg-muted/30 border-destructive/25'
+                            : 'hover:bg-card/90 hover:shadow-xl hover:border-primary/40 hover:-translate-y-0.5'
+                        )}
                       >
                         <div className="flex gap-4 items-start">
                           {/* Left: Info */}
@@ -2952,6 +3347,19 @@ export function CustomerMenu() {
                                   <Star className="size-2.5 fill-amber-500 text-amber-500" />
                                   {item.rating ? item.rating.toFixed(1) : '4.8'}
                                 </span>
+
+                                {isOutOfStock ? (
+                                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-extrabold bg-destructive/10 text-destructive border border-destructive/25">
+                                    <AlertCircle className="size-2.5" />
+                                    {missingList.length > 0
+                                      ? `Out of Stock (${missingList.slice(0, 2).join(', ')} missing)`
+                                      : 'Out of Stock'}
+                                  </span>
+                                ) : isLowServings ? (
+                                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-extrabold bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/25">
+                                    Only {item.maxServings} left
+                                  </span>
+                                ) : null}
                               </div>
 
                               {/* Dish Name */}
@@ -2987,7 +3395,10 @@ export function CustomerMenu() {
                                 <img
                                   src={item.image}
                                   alt={item.name}
-                                  className="size-full object-cover group-hover:scale-105 transition-transform duration-300"
+                                  className={cn(
+                                    'size-full object-cover transition-transform duration-300',
+                                    isOutOfStock ? 'grayscale opacity-60' : 'group-hover:scale-105'
+                                  )}
                                   onError={(e) => {
                                     ;(e.target as HTMLElement).style.display = 'none'
                                   }}
@@ -3004,7 +3415,15 @@ export function CustomerMenu() {
 
                             {/* Controls: Add or Quantity increment/decrement + Customise */}
                             <div className="w-full space-y-1">
-                              {inCartQty === 0 ? (
+                              {isOutOfStock ? (
+                                <Button
+                                  size="sm"
+                                  disabled
+                                  className="w-full h-8.5 rounded-xl bg-muted border border-border text-muted-foreground font-bold text-[11px] cursor-not-allowed"
+                                >
+                                  Unavailable
+                                </Button>
+                              ) : inCartQty === 0 ? (
                                 <Button
                                   size="sm"
                                   onClick={() => addToCart(item)}
@@ -3035,15 +3454,17 @@ export function CustomerMenu() {
                                 </div>
                               )}
 
-                              <button
-                                type="button"
-                                onClick={() => openCustomizeModal(item)}
-                                className="w-full text-[10px] font-bold text-muted-foreground hover:text-emerald-600 dark:hover:text-emerald-400 flex items-center justify-center gap-1 transition-colors cursor-pointer py-0.5"
-                                title="Customise Spices, Veg/Non-Veg, Sauces & Cheese"
-                              >
-                                <SlidersHorizontal className="size-2.5 text-emerald-600 dark:text-emerald-400" />
-                                <span>Customisable</span>
-                              </button>
+                              {!isOutOfStock && (
+                                <button
+                                  type="button"
+                                  onClick={() => openCustomizeModal(item)}
+                                  className="w-full text-[10px] font-bold text-muted-foreground hover:text-emerald-600 dark:hover:text-emerald-400 flex items-center justify-center gap-1 transition-colors cursor-pointer py-0.5"
+                                  title="Customise Spices, Veg/Non-Veg, Sauces & Cheese"
+                                >
+                                  <SlidersHorizontal className="size-2.5 text-emerald-600 dark:text-emerald-400" />
+                                  <span>Customisable</span>
+                                </button>
+                              )}
                             </div>
                           </div>
                         </div>
@@ -3758,33 +4179,54 @@ export function CustomerMenu() {
                   </div>
                 </div>
 
-                <Button
-                  onClick={handlePlaceOrder}
-                  disabled={submitting || cartItemCount === 0}
-                  className={cn(
-                    'w-full h-12 rounded-xl font-extrabold text-sm shadow-md cursor-pointer transition-all',
-                    isAppendMode
-                      ? 'bg-gradient-to-r from-orange-500 to-amber-500 hover:from-orange-600 hover:to-amber-600 text-white'
-                      : ''
-                  )}
-                >
-                  {submitting ? (
-                    <span className="flex items-center gap-2">
-                      <RefreshCw className="size-4 animate-spin" />
-                      {isAppendMode ? 'Appending to Live Order...' : 'Sending to Kitchen...'}
-                    </span>
-                  ) : isAppendMode && appendTargetOrder ? (
-                    <span className="flex items-center gap-2">
-                      <Plus className="size-4" />
-                      Attach to Live Order #{appendTargetOrder.orderNumber || appendTargetOrder.id} (₹{cartGrandTotal.toFixed(2)})
-                    </span>
-                  ) : (
-                    <span className="flex items-center gap-2">
-                      Place Order (₹{cartGrandTotal.toFixed(2)})
-                      <ArrowRight className="size-4" />
-                    </span>
-                  )}
-                </Button>
+                {(() => {
+                  const partyLimitVal = Number(partyGroup?.perPersonLimit || 0)
+                  const isHardCapBlocked =
+                    Boolean(partyGroup) &&
+                    partyGroup.limitType === 'hard' &&
+                    partyLimitVal > 0 &&
+                    !isPartyHost &&
+                    myPartySpend + cartGrandTotal > partyLimitVal
+                  const remainingBudget = Math.max(0, partyLimitVal - myPartySpend)
+                  return (
+                    <>
+                      {isHardCapBlocked && (
+                        <div className="p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-700 dark:text-rose-300 text-xs font-bold">
+                          Hard Cap ₹{partyLimitVal}/person exceeded! Remaining budget: ₹{remainingBudget.toFixed(0)}. Please remove items to place order.
+                        </div>
+                      )}
+                      <Button
+                        onClick={handlePlaceOrder}
+                        disabled={submitting || cartItemCount === 0 || isHardCapBlocked}
+                        className={cn(
+                          'w-full h-12 rounded-xl font-extrabold text-sm shadow-md cursor-pointer transition-all',
+                          isAppendMode
+                            ? 'bg-gradient-to-r from-orange-500 to-amber-500 hover:from-orange-600 hover:to-amber-600 text-white'
+                            : ''
+                        )}
+                      >
+                        {submitting ? (
+                          <span className="flex items-center gap-2">
+                            <RefreshCw className="size-4 animate-spin" />
+                            {isAppendMode ? 'Appending to Live Order...' : 'Sending to Kitchen...'}
+                          </span>
+                        ) : isHardCapBlocked ? (
+                          <span>Limit ₹{partyLimitVal} Exceeded (Reduce Cart)</span>
+                        ) : isAppendMode && appendTargetOrder ? (
+                          <span className="flex items-center gap-2">
+                            <Plus className="size-4" />
+                            Attach to Live Order #{appendTargetOrder.orderNumber || appendTargetOrder.id} (₹{cartGrandTotal.toFixed(2)})
+                          </span>
+                        ) : (
+                          <span className="flex items-center gap-2">
+                            Place Order (₹{cartGrandTotal.toFixed(2)})
+                            <ArrowRight className="size-4" />
+                          </span>
+                        )}
+                      </Button>
+                    </>
+                  )
+                })()}
               </div>
             )}
           </div>
@@ -3929,6 +4371,400 @@ export function CustomerMenu() {
               <span>Confirm Vehicle & Spot</span>
             </Button>
           </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* Party Group (Host Limit & QR Join) Modal */}
+      <Dialog open={showPartyModal} onOpenChange={setShowPartyModal}>
+        <DialogContent className="sm:max-w-md rounded-2xl p-5">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-base font-extrabold">
+              <Crown className="size-4 text-amber-500" />
+              <span>
+                {partyModalTab === 'host'
+                  ? 'Are you the Party Host?'
+                  : partyModalTab === 'join'
+                    ? `Join ${partyGroup?.hostName || 'Host'}'s Party`
+                    : 'Party Group QR & Live Controls'}
+              </span>
+            </DialogTitle>
+            <DialogDescription className="text-xs">
+              {partyModalTab === 'host'
+                ? 'Set a per-person spending limit and generate a Group QR for friends to scan & order under you.'
+                : partyModalTab === 'join'
+                  ? `Limit: ₹${partyGroup?.perPersonLimit || 0}/person · Orders stay tagged to your name.`
+                  : `${String(tableNumber).toLowerCase().startsWith('table') ? tableNumber : `Table ${tableNumber}`} · ${partyGroup?.members?.length || 1} member(s) joined`}
+            </DialogDescription>
+          </DialogHeader>
+
+          {partyError && (
+            <div className="p-2.5 rounded-xl bg-destructive/10 border border-destructive/30 text-destructive text-xs font-semibold">
+              {partyError}
+            </div>
+          )}
+
+          {partyModalTab === 'host' && (
+            <div className="space-y-3 pt-1">
+              <div className="grid grid-cols-2 gap-2">
+                <Input
+                  placeholder="Host Name *"
+                  value={partyHostName}
+                  onChange={(e) => setPartyHostName(e.target.value)}
+                  className="h-9 text-xs rounded-xl"
+                />
+                <Input
+                  placeholder="Phone (for bill)"
+                  value={partyHostPhone}
+                  onChange={(e) => setPartyHostPhone(e.target.value)}
+                  className="h-9 text-xs rounded-xl"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-bold text-foreground">Limit per person (₹)</label>
+                <div className="flex items-center gap-1.5">
+                  {['200', '300', '500', '1000'].map((amt) => (
+                    <button
+                      key={amt}
+                      type="button"
+                      onClick={() => setPartyLimitInput(amt)}
+                      className={cn(
+                        'px-2.5 py-1.5 rounded-lg text-xs font-bold border cursor-pointer',
+                        partyLimitInput === amt
+                          ? 'bg-primary text-primary-foreground border-primary'
+                          : 'bg-muted/40 border-border text-foreground'
+                      )}
+                    >
+                      ₹{amt}
+                    </button>
+                  ))}
+                  <Input
+                    type="number"
+                    value={partyLimitInput}
+                    onChange={(e) => setPartyLimitInput(e.target.value)}
+                    className="h-8 w-20 text-xs rounded-lg"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPartyLimitType('soft')}
+                  className={cn(
+                    'p-2.5 rounded-xl border text-left text-xs cursor-pointer',
+                    partyLimitType === 'soft' ? 'border-primary bg-primary/10' : 'border-border'
+                  )}
+                >
+                  <p className="font-bold">Soft Limit</p>
+                  <p className="text-[10px] text-muted-foreground">Extra above ₹{partyLimitInput} is self-paid</p>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPartyLimitType('hard')}
+                  className={cn(
+                    'p-2.5 rounded-xl border text-left text-xs cursor-pointer',
+                    partyLimitType === 'hard' ? 'border-primary bg-primary/10' : 'border-border'
+                  )}
+                >
+                  <p className="font-bold">Hard Cap</p>
+                  <p className="text-[10px] text-muted-foreground">Block orders above ₹{partyLimitInput}</p>
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPartyBillingMode('host_limit')}
+                  className={cn(
+                    'p-2.5 rounded-xl border text-left text-xs cursor-pointer',
+                    partyBillingMode === 'host_limit' ? 'border-amber-500 bg-amber-500/10' : 'border-border'
+                  )}
+                >
+                  <p className="font-bold">Host Covers Limit</p>
+                  <p className="text-[10px] text-muted-foreground">Host pays up to ₹{partyLimitInput}/person</p>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPartyBillingMode('self_pay')}
+                  className={cn(
+                    'p-2.5 rounded-xl border text-left text-xs cursor-pointer',
+                    partyBillingMode === 'self_pay' ? 'border-amber-500 bg-amber-500/10' : 'border-border'
+                  )}
+                >
+                  <p className="font-bold">Everyone Pays Own</p>
+                  <p className="text-[10px] text-muted-foreground">Each friend pays their share</p>
+                </button>
+              </div>
+
+              <Button
+                onClick={handleCreatePartyGroup}
+                disabled={partyActionLoading}
+                className="w-full h-10 rounded-xl font-extrabold text-xs cursor-pointer"
+              >
+                {partyActionLoading ? 'Creating Group...' : 'Create Party & Generate Group QR'}
+              </Button>
+            </div>
+          )}
+
+          {partyModalTab === 'join' && partyGroup && (
+            <div className="space-y-3 pt-1">
+              <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs space-y-1">
+                <p className="font-bold text-amber-700 dark:text-amber-300">
+                  Host: {partyGroup.hostName} · Limit ₹{partyGroup.perPersonLimit}/person ({partyGroup.limitType === 'hard' ? 'Hard Cap' : 'Soft'})
+                </p>
+                <p className="text-[11px] text-muted-foreground">
+                  Mode: {partyGroup.billingMode === 'self_pay' ? 'Everyone pays their own share' : `Host covers up to ₹${partyGroup.perPersonLimit}`}
+                </p>
+              </div>
+              <Input
+                placeholder="Your Name *"
+                value={partyJoinName}
+                onChange={(e) => setPartyJoinName(e.target.value)}
+                className="h-9 text-xs rounded-xl"
+              />
+              <Input
+                placeholder="Your Phone (optional)"
+                value={partyJoinPhone}
+                onChange={(e) => setPartyJoinPhone(e.target.value)}
+                className="h-9 text-xs rounded-xl"
+              />
+              <Button
+                onClick={handleJoinPartyGroup}
+                disabled={partyActionLoading}
+                className="w-full h-10 rounded-xl font-extrabold text-xs cursor-pointer"
+              >
+                {partyActionLoading ? 'Joining...' : 'Join Party & Start Ordering'}
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={handleEndPartyGroup}
+                disabled={partyActionLoading}
+                className="w-full h-8 rounded-xl text-[11px] font-semibold text-destructive hover:text-destructive hover:bg-destructive/10 cursor-pointer gap-1.5"
+              >
+                <Trash2 className="size-3" />
+                <span>Remove Party from Table</span>
+              </Button>
+            </div>
+          )}
+
+          {partyModalTab === 'qr' && partyGroup && (
+            <div className="space-y-3 pt-1 text-center">
+              {typeof window !== 'undefined' && (() => {
+                const inviteUrl = `${window.location.origin}/menu?table=${encodeURIComponent(tableNumber)}&party=${encodeURIComponent(partyGroup.code)}`
+                return (
+                  <>
+                    <div className="p-3 rounded-2xl bg-muted/40 border border-border inline-block mx-auto">
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img
+                        src={`https://api.qrserver.com/v1/create-qr-code/?size=180x180&data=${encodeURIComponent(inviteUrl)}`}
+                        alt="Party Group QR"
+                        className="size-40 rounded-xl bg-white p-1.5 mx-auto"
+                      />
+                      <p className="text-[11px] font-bold mt-2">
+                        Friends scan this QR to join · Code: <span className="font-mono">{partyGroup.code}</span>
+                      </p>
+                    </div>
+
+                    <div className="flex items-center gap-2 p-2 rounded-xl bg-muted/40 border border-border text-left">
+                      <input
+                        type="text"
+                        readOnly
+                        value={inviteUrl}
+                        onClick={(e) => (e.target as HTMLInputElement).select()}
+                        className="flex-1 bg-transparent text-[11px] font-mono text-muted-foreground outline-none truncate"
+                      />
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={partyLinkCopied ? 'default' : 'outline'}
+                        onClick={() => {
+                          navigator.clipboard?.writeText(inviteUrl)
+                          setPartyLinkCopied(true)
+                          setTimeout(() => setPartyLinkCopied(false), 2000)
+                        }}
+                        className={cn(
+                          'h-8 px-2.5 rounded-lg text-[11px] font-bold gap-1 shrink-0 cursor-pointer',
+                          partyLinkCopied && 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                        )}
+                      >
+                        {partyLinkCopied ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
+                        <span>{partyLinkCopied ? 'Copied!' : 'Copy Link'}</span>
+                      </Button>
+                    </div>
+                  </>
+                )
+              })()}
+
+              <div className="p-2.5 rounded-xl bg-muted/30 border border-border text-left text-xs space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <p className="font-bold">
+                      {partyGroup.billingMode === 'self_pay'
+                        ? 'Mode: Everyone Pays Own'
+                        : `Mode: Host Limit ₹${partyGroup.perPersonLimit}/p (${partyGroup.limitType === 'hard' ? 'Hard' : 'Soft'})`}
+                    </p>
+                    <p className="text-[10px] text-muted-foreground">
+                      Your Spend: ₹{myPartySpend.toFixed(0)} · Joined: {partyGroup.members?.length || 1}
+                    </p>
+                  </div>
+                  {isPartyHost && (
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={partyActionLoading}
+                        onClick={() => {
+                          setEditPartyLimitInput(String(partyGroup.perPersonLimit ?? 200))
+                          setEditPartyLimitType(partyGroup.limitType === 'hard' ? 'hard' : 'soft')
+                          setIsEditingPartyLimit((prev) => !prev)
+                        }}
+                        className="h-8 px-2 text-[11px] font-bold rounded-lg cursor-pointer gap-1"
+                        title="Change per-person limit"
+                      >
+                        <Edit3 className="size-3" />
+                        <span>Edit</span>
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={partyActionLoading}
+                        onClick={() =>
+                          handleSwitchPartyMode(partyGroup.billingMode === 'self_pay' ? 'host_limit' : 'self_pay')
+                        }
+                        className="h-8 text-[11px] font-bold rounded-lg cursor-pointer"
+                      >
+                        {partyGroup.billingMode === 'self_pay' ? 'Host Limit' : 'Self-Pay'}
+                      </Button>
+                    </div>
+                  )}
+                </div>
+
+                {isPartyHost && isEditingPartyLimit && (
+                  <div className="pt-2 border-t border-border/70 space-y-2">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      {['200', '300', '500', '1000'].map((amt) => (
+                        <button
+                          key={amt}
+                          type="button"
+                          onClick={() => setEditPartyLimitInput(amt)}
+                          className={cn(
+                            'px-2 py-1 rounded-md text-[11px] font-bold border cursor-pointer',
+                            editPartyLimitInput === amt
+                              ? 'bg-primary text-primary-foreground border-primary'
+                              : 'bg-background border-border text-foreground'
+                          )}
+                        >
+                          ₹{amt}
+                        </button>
+                      ))}
+                      <Input
+                        type="number"
+                        min={0}
+                        value={editPartyLimitInput}
+                        onChange={(e) => setEditPartyLimitInput(e.target.value)}
+                        className="h-7 w-20 text-xs rounded-md"
+                      />
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => setEditPartyLimitType('soft')}
+                          className={cn(
+                            'px-2 py-1 rounded-md text-[11px] font-bold border cursor-pointer',
+                            editPartyLimitType === 'soft'
+                              ? 'border-primary bg-primary/10 text-primary'
+                              : 'border-border text-muted-foreground'
+                          )}
+                        >
+                          Soft Limit
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditPartyLimitType('hard')}
+                          className={cn(
+                            'px-2 py-1 rounded-md text-[11px] font-bold border cursor-pointer',
+                            editPartyLimitType === 'hard'
+                              ? 'border-primary bg-primary/10 text-primary'
+                              : 'border-border text-muted-foreground'
+                          )}
+                        >
+                          Hard Cap
+                        </button>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => setIsEditingPartyLimit(false)}
+                          className="h-7 px-2 text-[11px] rounded-md cursor-pointer"
+                        >
+                          Cancel
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          disabled={partyActionLoading}
+                          onClick={handleUpdatePartyLimit}
+                          className="h-7 px-2.5 text-[11px] font-bold rounded-md cursor-pointer"
+                        >
+                          {partyActionLoading ? 'Saving...' : 'Save'}
+                        </Button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex gap-2">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setShowPartyModal(false)}
+                  className="flex-1 h-9 rounded-xl text-xs font-bold cursor-pointer"
+                >
+                  Continue Ordering
+                </Button>
+                <Link href="/customer-dashboard" className="flex-1">
+                  <Button size="sm" className="w-full h-9 rounded-xl text-xs font-bold cursor-pointer">
+                    Open Dashboard
+                  </Button>
+                </Link>
+              </div>
+
+              {isPartyHost ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={partyActionLoading}
+                  onClick={handleEndPartyGroup}
+                  className="w-full h-9 rounded-xl text-xs font-bold border-destructive/40 text-destructive hover:bg-destructive/10 hover:text-destructive cursor-pointer gap-1.5"
+                >
+                  <Trash2 className="size-3.5" />
+                  <span>{partyActionLoading ? 'Removing Party...' : 'Remove Party from Table'}</span>
+                </Button>
+              ) : (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={partyActionLoading}
+                  onClick={handleLeavePartyGroup}
+                  className="w-full h-9 rounded-xl text-xs font-bold border-destructive/40 text-destructive hover:bg-destructive/10 hover:text-destructive cursor-pointer gap-1.5"
+                >
+                  <X className="size-3.5" />
+                  <span>{partyActionLoading ? 'Leaving...' : 'Leave Party'}</span>
+                </Button>
+              )}
+            </div>
+          )}
         </DialogContent>
       </Dialog>
     </div>

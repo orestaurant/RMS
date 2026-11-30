@@ -19,6 +19,8 @@ export interface MenuItem {
   image: string
   isVeg: boolean
   isAvailable: boolean
+  missingIngredients?: string[]
+  maxServings?: number | null
   gst: number
   rating: number
   prepTime: number

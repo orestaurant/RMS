@@ -31,9 +31,23 @@ import {
   TableBookingConflictError,
   type ResolvedTableRecord,
 } from '@/api/services/tables.service'
+import { getMenuCacheVersion } from '@/lib/menu-cache'
+import { validateOrderIngredientsStock, type RecipeIngredient } from '@/lib/inventory-deduction'
 
-// High-speed in-memory cache to eliminate redundant Neon DB menu lookups
-const inMemoryMenuItemCache = new Map<string, { id: string; name: string; basePrice: number; isAvailable: boolean; categoryName?: string; cachedAt: number }>()
+// High-speed in-memory cache to eliminate redundant Neon DB menu lookups (version-synced with menu-cache)
+const inMemoryMenuItemCache = new Map<
+  string,
+  {
+    id: string
+    name: string
+    basePrice: number
+    isAvailable: boolean
+    categoryName?: string
+    recipe?: RecipeIngredient[]
+    cacheVersion: number
+    cachedAt: number
+  }
+>()
 const MENU_ITEM_CACHE_TTL = 5 * 60 * 1000 // 5 minutes
 
 /**
@@ -178,7 +192,11 @@ export async function GET(request: NextRequest) {
     let formatted = orders.map((o) => ({
       id: o.id,
       orderNumber: o.orderNumber,
+      tableId: o.tableId || null,
       tableNumber: o.table?.tableNumber || (o.metadata as any)?.tableNumber || 'Unknown',
+      partyGroupId: (o.metadata as any)?.partyGroupId ?? null,
+      partyMemberId: (o.metadata as any)?.partyMemberId ?? null,
+      partyMemberName: (o.metadata as any)?.partyMemberName ?? null,
       orderType: o.orderType,
       status: o.status,
       paymentStatus: o.paymentStatus,
@@ -217,7 +235,11 @@ export async function GET(request: NextRequest) {
           formatted.unshift({
             id: fb.fullId || fb.id,
             orderNumber: fb.id,
+            tableId: fb.tableId || null,
             tableNumber: fb.tableNumber,
+            partyGroupId: fb.partyGroupId || null,
+            partyMemberId: fb.partyMemberId || null,
+            partyMemberName: fb.partyMemberName || null,
             orderType: 'dine_in',
             status: fb.status === 'cooking' ? 'preparing' : fb.status === 'accepted' ? 'confirmed' : fb.status,
             paymentStatus: 'pending',
@@ -439,13 +461,18 @@ export async function POST(request: NextRequest) {
     // Helper regex to validate UUID format
     const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
-    // Check memory cache for menu items
+    // Check memory cache for menu items (automatically busts when menu/inventory cache version changes)
     const rawIds = items.map((i: any) => i.menuItemId || i.id).filter(Boolean)
     const validUuidIds = rawIds.filter((id: string) => typeof id === 'string' && uuidRegex.test(id))
     const nowMs = Date.now()
+    const currentMenuCacheVersion = getMenuCacheVersion()
     const uncachedItemIds = validUuidIds.filter((id: string) => {
       const cached = inMemoryMenuItemCache.get(id)
-      return !cached || nowMs - cached.cachedAt > MENU_ITEM_CACHE_TTL
+      return (
+        !cached ||
+        cached.cacheVersion !== currentMenuCacheVersion ||
+        nowMs - cached.cachedAt > MENU_ITEM_CACHE_TTL
+      )
     })
 
     const menuItemsPromise = uncachedItemIds.length > 0
@@ -459,6 +486,7 @@ export async function POST(request: NextRequest) {
             name: true,
             basePrice: true,
             isAvailable: true,
+            metadata: true,
             category: { select: { name: true } },
           },
         })
@@ -473,12 +501,17 @@ export async function POST(request: NextRequest) {
     // Update in-memory menu items cache
     if (freshMenuItems && Array.isArray(freshMenuItems)) {
       for (const m of freshMenuItems) {
+        const metaRecipe = Array.isArray((m.metadata as any)?.recipe)
+          ? ((m.metadata as any).recipe as RecipeIngredient[])
+          : undefined
         inMemoryMenuItemCache.set(m.id, {
           id: m.id,
           name: m.name,
           basePrice: Number(m.basePrice),
           isAvailable: m.isAvailable !== false,
           categoryName: m.category?.name,
+          recipe: metaRecipe,
+          cacheVersion: currentMenuCacheVersion,
           cachedAt: nowMs,
         })
       }
@@ -552,21 +585,51 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    // Check item availability
+    // Check item availability (manual toggle) AND live ingredient stock for requested quantities
+    const stockCheckItems: Array<{
+      menuItemId?: string | null
+      name: string
+      quantity: number
+      recipe?: RecipeIngredient[] | null
+    }> = []
+
     for (const reqItem of items) {
       const reqId = reqItem.menuItemId || reqItem.id
-      if (reqId) {
-        const cached = inMemoryMenuItemCache.get(reqId)
-        if (cached && cached.isAvailable === false) {
-          return NextResponse.json(
-            {
-              success: false,
-              message: `"${cached.name}" is currently out of stock and cannot be ordered.`,
-            },
-            { status: 400 }
-          )
-        }
+      const cached = reqId ? inMemoryMenuItemCache.get(reqId) : undefined
+      if (cached && cached.isAvailable === false) {
+        return NextResponse.json(
+          {
+            success: false,
+            code: 'ITEM_OUT_OF_STOCK',
+            message: `"${cached.name}" is currently out of stock and cannot be ordered.`,
+          },
+          { status: 400 }
+        )
       }
+      stockCheckItems.push({
+        menuItemId: reqId && typeof reqId === 'string' && uuidRegex.test(reqId) ? reqId : null,
+        name: reqItem.name || reqItem.itemName || cached?.name || 'Menu Item',
+        quantity: Math.max(1, parseInt(reqItem.quantity || '1') || 1),
+        recipe: cached?.recipe ?? null,
+      })
+    }
+
+    const stockValidation = await validateOrderIngredientsStock({
+      organizationId,
+      items: stockCheckItems,
+    })
+    if (!stockValidation.ok) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: 'INSUFFICIENT_INVENTORY',
+          shortages: stockValidation.shortages,
+          message:
+            stockValidation.message ||
+            'One or more required ingredients are out of stock in inventory.',
+        },
+        { status: 400 }
+      )
     }
 
     // 6. Build Order Items data & calculate totals
@@ -787,6 +850,42 @@ export async function POST(request: NextRequest) {
     // 8. Newly placed orders must start as 'pending' so they appear in KDS 'Incoming' queue
     const finalStatus = 'pending'
 
+    // Enforce Party Group Hard Limit if active on table
+    if (isDineIn && tableId && body.partyMemberId) {
+      const tableWithParty = await prisma.restaurantTable.findUnique({
+        where: { id: tableId },
+        select: { metadata: true },
+      })
+      const partyGroup = (tableWithParty?.metadata as any)?.partyGroup
+      if (
+        partyGroup &&
+        partyGroup.limitType === 'hard' &&
+        Number(partyGroup.perPersonLimit) > 0 &&
+        body.partyMemberId !== partyGroup.hostMemberId
+      ) {
+        const limit = Number(partyGroup.perPersonLimit)
+        const memberOrders = await prisma.order.findMany({
+          where: {
+            tableId,
+            deletedAt: null,
+            status: { notIn: ['cancelled', 'CANCELLED', 'refunded', 'completed'] },
+            metadata: { path: ['partyMemberId'], equals: String(body.partyMemberId) },
+          },
+          select: { totalAmount: true },
+        })
+        const alreadySpent = memberOrders.reduce((s, o) => s + Number(o.totalAmount || 0), 0)
+        if (alreadySpent + finalTotal > limit) {
+          return NextResponse.json(
+            {
+              success: false,
+              message: `Party limit of ₹${limit}/person reached (Spent: ₹${alreadySpent.toFixed(0)}, This order: ₹${finalTotal.toFixed(0)}). Ask ${partyGroup.hostName || 'Host'} to raise limit or switch to Self-Pay.`,
+            },
+            { status: 400 }
+          )
+        }
+      }
+    }
+
     // 9. Atomically claim table & persist Order in database
     const order = await prisma.$transaction(async (tx) => {
       if (isDineIn && claimedTableRecord) {
@@ -828,6 +927,9 @@ export async function POST(request: NextRequest) {
             customerName: body.customerName || (parsedVehicle ? `Car Guest (${parsedVehicleName ? `${parsedVehicleName} - ` : ''}${parsedVehicle})` : parsedVehicleName ? `Car Guest (${parsedVehicleName})` : 'Table Guest'),
             ...(normalizedCustomerPhone ? { customerPhone: normalizedCustomerPhone } : {}),
             placedVia: body.source === 'POS' ? 'POS_TERMINAL' : 'QR_SELF_ORDER',
+            ...(body.partyGroupId ? { partyGroupId: String(body.partyGroupId) } : {}),
+            ...(body.partyMemberId ? { partyMemberId: String(body.partyMemberId) } : {}),
+            ...(body.partyMemberName ? { partyMemberName: String(body.partyMemberName).slice(0, 80) } : {}),
             subtotal: calculatedSubtotal,
             discountAmount,
             discountPercentage,

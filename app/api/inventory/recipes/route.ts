@@ -1,11 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server'
 import prisma from '@/lib/prisma'
 import {
+  evaluateSingleMenuItemStock,
   getRecipeForDish,
+  normalizeRecipeIngredients,
   RecipeIngredient,
-  syncMenuAvailabilityFromInventory,
 } from '@/lib/inventory-deduction'
-import { invalidateAllMenuCaches } from '@/lib/menu-cache'
+import { updateCachedMenuItem } from '@/lib/menu-cache'
 
 export const dynamic = 'force-dynamic'
 
@@ -151,16 +152,20 @@ export async function POST(request: NextRequest) {
 
     const { menuItemId, recipe } = body
 
-    if (!Array.isArray(recipe)) {
+    const normalizedRecipe = normalizeRecipeIngredients(recipe)
+    if (normalizedRecipe.length === 0) {
       return NextResponse.json(
-        { success: false, error: 'recipe must be an array of ingredients' },
+        {
+          success: false,
+          error: 'At least one raw material / inventory ingredient with a valid quantity is required.',
+        },
         { status: 400 }
       )
     }
 
     const item = await prisma.menuItem.findUnique({
       where: { id: menuItemId },
-      select: { id: true, organizationId: true, metadata: true },
+      select: { id: true, name: true, organizationId: true, isAvailable: true, metadata: true },
     })
 
     if (!item) {
@@ -170,32 +175,32 @@ export async function POST(request: NextRequest) {
       )
     }
 
-    const existingMeta = (item.metadata as any) || {}
-    const updatedMeta = {
-      ...existingMeta,
-      recipe: recipe.map((r: any) => ({
-        inventoryItemId: r.inventoryItemId || undefined,
-        rawMaterialId: r.rawMaterialId || undefined,
-        sku: r.sku || undefined,
-        ingredientName: String(r.ingredientName || r.name).trim(),
-        quantity: Math.max(0.001, parseFloat(r.quantity) || 0.1),
-        unit: String(r.unit || 'kg').trim(),
-      })),
-      recipeUpdatedAt: new Date().toISOString(),
-    }
+    const stockEval = await evaluateSingleMenuItemStock({
+      organizationId: item.organizationId,
+      dishName: item.name,
+      currentIsAvailable: item.isAvailable,
+      metadata: (item.metadata as Record<string, any>) || {},
+      recipe: normalizedRecipe,
+    })
 
     await prisma.menuItem.update({
       where: { id: menuItemId },
-      data: { metadata: updatedMeta },
+      data: {
+        isAvailable: stockEval.isAvailable,
+        metadata: stockEval.metadata,
+      },
     })
 
-    invalidateAllMenuCaches()
-    await syncMenuAvailabilityFromInventory(item.organizationId).catch(() => {})
+    updateCachedMenuItem({
+      id: menuItemId,
+      isAvailable: stockEval.isAvailable,
+      recipe: normalizedRecipe,
+    })
 
     return NextResponse.json({
       success: true,
       message: 'Recipe updated successfully',
-      data: updatedMeta.recipe,
+      data: normalizedRecipe,
     })
   } catch (error: any) {
     console.error('Failed to save recipe:', error)

@@ -12,6 +12,7 @@ import { addAddonToBatch, startLiveBatch } from '@/lib/live-batch-manager'
 import { invalidateKDSCache, invalidateLiveOrdersCache, registerActiveLiveOrder } from '@/lib/kds-utils'
 import { checkPermission } from '@/lib/rolesAndPermission'
 import { normalizePhoneForStorage } from '@/lib/phone'
+import { validateOrderIngredientsStock } from '@/lib/inventory-deduction'
 
 export async function POST(request: NextRequest) {
   const startTime = Date.now()
@@ -76,6 +77,60 @@ export async function POST(request: NextRequest) {
     }
 
     const tableNumber = activeTable?.tableNumber || reqTableNumber || 'POS'
+
+    // Pre-check item availability and live ingredient stock for requested add-on quantities
+    const isUuidCheck = (val: unknown): val is string =>
+      typeof val === 'string' &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(val.trim())
+
+    const requestedMenuIds = Array.from(
+      new Set(items.map((i: any) => i.menuItemId || i.id).filter(isUuidCheck))
+    )
+
+    const [menuRecords, stockValidation] = await Promise.all([
+      requestedMenuIds.length > 0
+        ? prisma.menuItem
+            .findMany({
+              where: { id: { in: requestedMenuIds }, deletedAt: null },
+              select: { id: true, name: true, isAvailable: true, metadata: true },
+            })
+            .catch(() => [])
+        : Promise.resolve([]),
+      validateOrderIngredientsStock({
+        organizationId,
+        items: items.map((i: any) => ({
+          menuItemId: isUuidCheck(i.menuItemId || i.id) ? i.menuItemId || i.id : null,
+          name: i.name || i.dishName || 'Special Item',
+          quantity: Math.max(1, Number(i.quantity || 1)),
+        })),
+      }),
+    ])
+
+    const disabledItem = menuRecords.find((m) => m.isAvailable === false)
+    if (disabledItem) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: 'ITEM_OUT_OF_STOCK',
+          message: `"${disabledItem.name}" is currently out of stock and cannot be ordered.`,
+        },
+        { status: 400 }
+      )
+    }
+
+    if (!stockValidation.ok) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: 'INSUFFICIENT_INVENTORY',
+          shortages: stockValidation.shortages,
+          message:
+            stockValidation.message ||
+            'One or more required ingredients are out of stock in inventory.',
+        },
+        { status: 400 }
+      )
+    }
 
     // Find active order or open bill for this table
     const isUuid = (val: string) =>

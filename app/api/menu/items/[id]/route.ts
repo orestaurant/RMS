@@ -6,6 +6,12 @@ import {
   updateCachedMenuItem,
   removeCachedMenuItem,
 } from '@/lib/menu-cache'
+import {
+  evaluateSingleMenuItemStock,
+  getRecipeForDish,
+  normalizeRecipeIngredients,
+  type RecipeIngredient,
+} from '@/lib/inventory-deduction'
 
 export async function GET(
   request: NextRequest,
@@ -36,6 +42,7 @@ export async function GET(
         name: item.name,
         description: item.description || '',
         categoryId: item.categoryId,
+        restaurantId: item.restaurantId,
         category: item.category?.name || 'Uncategorized',
         price: Number(item.basePrice),
         costPrice: item.costPrice ? Number(item.costPrice) : undefined,
@@ -45,6 +52,7 @@ export async function GET(
         isSpicy: item.isSpicy,
         isAvailable: item.isAvailable,
         prepTime: item.preparationTimeMinutes || 15,
+        recipe: getRecipeForDish(item.name, (item.metadata as any)?.recipe),
       },
     })
   } catch (error: any) {
@@ -97,6 +105,122 @@ export async function PATCH(
       data.imageUrl = imgVal ? String(imgVal).trim() : null
     }
 
+    let normalizedRecipe: RecipeIngredient[] | undefined
+    let stockEval: Awaited<ReturnType<typeof evaluateSingleMenuItemStock>> | null = null
+
+    const needsExistingItem =
+      body.recipe !== undefined ||
+      body.restaurantId !== undefined ||
+      body.restaurantName !== undefined
+
+    const existing = needsExistingItem
+      ? await prisma.menuItem.findUnique({
+          where: { id, deletedAt: null },
+          select: {
+            id: true,
+            name: true,
+            organizationId: true,
+            restaurantId: true,
+            categoryId: true,
+            isAvailable: true,
+            metadata: true,
+          },
+        })
+      : null
+
+    if (needsExistingItem && !existing) {
+      return NextResponse.json(
+        { success: false, message: 'Menu item not found' },
+        { status: 404 }
+      )
+    }
+
+    // Reassign menu item (and scope its category) to target restaurant when requested
+    if (body.restaurantId !== undefined || body.restaurantName !== undefined) {
+      let targetRestaurant: { id: string; organizationId: string } | null = null
+
+      if (body.restaurantId && String(body.restaurantId).trim()) {
+        targetRestaurant = await prisma.restaurant.findFirst({
+          where: { id: String(body.restaurantId).trim(), deletedAt: null },
+          select: { id: true, organizationId: true },
+        })
+      } else if (body.restaurantName && String(body.restaurantName).trim()) {
+        targetRestaurant = await prisma.restaurant.findFirst({
+          where: {
+            name: { equals: String(body.restaurantName).trim(), mode: 'insensitive' },
+            deletedAt: null,
+          },
+          select: { id: true, organizationId: true },
+        })
+      }
+
+      if (!targetRestaurant) {
+        return NextResponse.json(
+          { success: false, message: 'Selected restaurant not found' },
+          { status: 404 }
+        )
+      }
+
+      data.restaurantId = targetRestaurant.id
+      data.organizationId = targetRestaurant.organizationId
+
+      const activeCategoryId = String(data.categoryId || existing!.categoryId)
+      const sourceCat = await prisma.menuCategory.findUnique({
+        where: { id: activeCategoryId },
+        select: { id: true, name: true, restaurantId: true },
+      })
+
+      if (sourceCat && sourceCat.restaurantId !== targetRestaurant.id) {
+        const matchedTargetCat = await prisma.menuCategory.findFirst({
+          where: {
+            restaurantId: targetRestaurant.id,
+            name: { equals: sourceCat.name, mode: 'insensitive' },
+            deletedAt: null,
+          },
+          select: { id: true },
+        })
+
+        if (matchedTargetCat) {
+          data.categoryId = matchedTargetCat.id
+        } else {
+          const createdTargetCat = await prisma.menuCategory.create({
+            data: {
+              name: sourceCat.name,
+              restaurantId: targetRestaurant.id,
+              organizationId: targetRestaurant.organizationId,
+            },
+            select: { id: true },
+          })
+          data.categoryId = createdTargetCat.id
+        }
+      }
+    }
+
+    if (body.recipe !== undefined) {
+      normalizedRecipe = normalizeRecipeIngredients(body.recipe)
+      if (normalizedRecipe.length === 0) {
+        return NextResponse.json(
+          {
+            success: false,
+            message: 'At least one raw material / inventory ingredient with a valid quantity is required.',
+          },
+          { status: 400 }
+        )
+      }
+
+      stockEval = await evaluateSingleMenuItemStock({
+        organizationId: data.organizationId ?? existing!.organizationId,
+        dishName: data.name ?? existing!.name,
+        currentIsAvailable:
+          data.isAvailable !== undefined ? Boolean(data.isAvailable) : existing!.isAvailable,
+        metadata: (existing!.metadata as Record<string, any>) || {},
+        recipe: normalizedRecipe,
+      })
+
+      data.metadata = stockEval.metadata
+      data.isAvailable = stockEval.isAvailable
+    }
+
     let updated: any
     try {
       updated = await prisma.menuItem.update({
@@ -119,6 +243,7 @@ export async function PATCH(
       name: updated.name,
       description: updated.description || '',
       categoryId: updated.categoryId,
+      restaurantId: updated.restaurantId,
       category: updated.category?.name || 'Uncategorized',
       price: Number(updated.basePrice),
       costPrice: updated.costPrice ? Number(updated.costPrice) : undefined,
@@ -128,6 +253,13 @@ export async function PATCH(
       isSpicy: updated.isSpicy,
       isAvailable: updated.isAvailable,
       prepTime: updated.preparationTimeMinutes || 15,
+      ...(normalizedRecipe ? { recipe: normalizedRecipe } : {}),
+      ...(stockEval
+        ? {
+            missingIngredients: stockEval.missingIngredients,
+            maxServings: stockEval.maxServings,
+          }
+        : {}),
     }
 
     if (body.isAvailable !== undefined && Object.keys(data).length === 1) {

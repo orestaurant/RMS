@@ -11,6 +11,7 @@ import { extractTenantContext } from '@/api/middleware/tenant'
 import { successResponse, errorResponse } from '@/api/utils/responses'
 import { getCachedBranchMeta, setCachedBranchMeta } from '@/lib/dashboard-cache'
 import { getPOSMenuCache, setPOSMenuCache, invalidatePOSMenuCache } from '@/lib/pos-cache'
+import { annotateMenuItemsWithStockStatus, type RecipeIngredient } from '@/lib/inventory-deduction'
 
 export const dynamic = 'force-dynamic'
 export const revalidate = 0
@@ -104,6 +105,7 @@ export async function GET(request: NextRequest) {
         isSpicy: true,
         preparationTimeMinutes: true,
         categoryId: true,
+        metadata: true,
         category: {
           select: { id: true, name: true },
         },
@@ -135,8 +137,8 @@ export async function GET(request: NextRequest) {
         !/^sku:\s*[^\s|]+\s*\|/i.test(item.description || '')
     )
 
-    // 5. Build dynamic formatted items array
-    const formattedItems = allCombined.map((item: any) => {
+    // 5. Build dynamic formatted items array & annotate with live ingredient stock
+    const baseItems = allCombined.map((item: any) => {
       const catName = item.category?.name || 'General'
       const stock = item.inventoryStock !== undefined ? item.inventoryStock : null
       const unit = item.inventoryUnit || ''
@@ -165,8 +167,14 @@ export async function GET(request: NextRequest) {
         unit,
         tags,
         source: item.source || 'menu',
+        recipe: Array.isArray((item.metadata as any)?.recipe)
+          ? ((item.metadata as any).recipe as RecipeIngredient[])
+          : undefined,
       }
     })
+
+    const annotated = await annotateMenuItemsWithStockStatus(baseItems, organizationId)
+    const formattedItems = annotated.map(({ recipe: _recipe, ...pub }) => pub)
 
     // 6. Dynamic Categories list
     const categoryMap = new Map<string, { id: string; label: string }>()

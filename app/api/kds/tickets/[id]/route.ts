@@ -10,6 +10,7 @@ import {
   normalizeKdsStatus,
 } from '@/lib/kds-utils'
 import { deductStockForPreparedOrder } from '@/lib/inventory-deduction'
+import { startLiveBatch } from '@/lib/live-batch-manager'
 import { verifyJWT, SESSION_COOKIE_NAME } from '@/lib/auth'
 import {
   notifyOrderPrepared,
@@ -116,7 +117,17 @@ export async function PATCH(
 
         if (normalizedKdsStatus && dbStatusMap[normalizedKdsStatus]) {
           updateData.status = dbStatusMap[normalizedKdsStatus] as any
-          if (normalizedKdsStatus === 'ready') {
+          if (normalizedKdsStatus === 'cooking') {
+            const prevMeta = (existing.metadata && typeof existing.metadata === 'object'
+              ? existing.metadata
+              : {}) as Record<string, any>
+            if (!prevMeta.cookingStartedAt) {
+              updateData.metadata = {
+                ...prevMeta,
+                cookingStartedAt: new Date().toISOString(),
+              }
+            }
+          } else if (normalizedKdsStatus === 'ready') {
             updateData.preparedAt = new Date()
           } else if (normalizedKdsStatus === 'served') {
             updateData.servedAt = new Date()
@@ -130,6 +141,28 @@ export async function PATCH(
           where: { id: existing.id },
           data: updateData,
         })
+
+        // Ensure 20s live add-on batch timer is synchronized server-side when cooking starts
+        if (normalizedKdsStatus === 'cooking') {
+          const leadItem = existing.items?.[0]
+          const totalQty = (existing.items || []).reduce(
+            (sum: number, it: any) => sum + Math.max(1, Number(it.quantity) || 1),
+            0
+          )
+          const metaObj = (existing.metadata && typeof existing.metadata === 'object'
+            ? existing.metadata
+            : {}) as Record<string, any>
+          startLiveBatch({
+            ticketId: existing.orderNumber || existing.id,
+            orderId: existing.id,
+            orderNumber: existing.orderNumber,
+            tableNumber: existing.table?.tableNumber || metaObj.tableNumber || '1',
+            customerName: metaObj.customerName || 'Guest',
+            customerId: existing.customerId || undefined,
+            dishName: leadItem?.itemName || 'Chef Special',
+            quantity: totalQty || 1,
+          }).catch(() => {})
+        }
 
         // Awaited automatic inventory recipe deduction when dish is marked Ready / Prepared
         if (normalizedKdsStatus === 'ready') {

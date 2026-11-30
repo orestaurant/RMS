@@ -42,6 +42,7 @@ import { cn } from '@/lib/utils'
 interface TopNavbarProps {
   title?: string
   subtitle?: string
+  leftSlot?: React.ReactNode
   children?: React.ReactNode
 }
 
@@ -135,7 +136,7 @@ const categoryStyleMap: Record<
   },
 }
 
-export function TopNavbar({ title, subtitle, children }: TopNavbarProps) {
+export function TopNavbar({ title, subtitle, leftSlot, children }: TopNavbarProps) {
   const [commandOpen, setCommandOpen] = useState(false)
   const [notifOpen, setNotifOpen] = useState(false)
   const pathname = usePathname()
@@ -387,12 +388,14 @@ export function TopNavbar({ title, subtitle, children }: TopNavbarProps) {
   return (
     <>
       <CommandPalette open={commandOpen} onOpenChange={setCommandOpen} />
-      <header className="sticky top-0 z-40 flex h-14 items-center gap-2 sm:gap-3 border-b border-border bg-background/80 backdrop-blur-md px-3 sm:px-4">
-        <SidebarTrigger className="-ml-1 shrink-0" />
-        <Separator orientation="vertical" className="h-5 shrink-0" />
+      <header className="sticky top-0 z-40 flex h-14 items-center gap-1.5 sm:gap-3 border-b border-border bg-background/80 backdrop-blur-md px-2 sm:px-4 overflow-x-clip">
+        <SidebarTrigger className="-ml-0.5 sm:-ml-1 shrink-0" />
+        <Separator orientation="vertical" className="hidden sm:block h-5 shrink-0" />
 
-        {/* Page Title & Subtitle */}
-        {title && (
+        {/* Page Title & Subtitle (or Custom Left Icon Slot) */}
+        {leftSlot ? (
+          <div className="flex items-center shrink-0">{leftSlot}</div>
+        ) : title ? (
           <div className="flex flex-col min-w-0 shrink-0">
             <h1 className="text-xs sm:text-sm font-semibold tracking-tight text-foreground truncate">
               {title}
@@ -403,18 +406,19 @@ export function TopNavbar({ title, subtitle, children }: TopNavbarProps) {
               </p>
             )}
           </div>
-        )}
+        ) : null}
 
         {/* Optional Custom Header Slot / Search Bar */}
         {children ? (
-          <div className="flex-1 flex items-center justify-start min-w-0 ml-1 sm:ml-4">
+          <div className="flex-1 flex items-center justify-start min-w-0 sm:ml-2">
             {children}
           </div>
         ) : (
           <div className="flex-1" />
         )}
 
-        {/* Live Notifications Bell */}
+        {/* Right Actions: Live Notifications Bell + Theme Toggle (always pinned, never clipped) */}
+        <div className="flex items-center gap-1 sm:gap-1.5 shrink-0 ml-auto">
         <DropdownMenu
           open={notifOpen}
           onOpenChange={(open) => {
@@ -430,7 +434,7 @@ export function TopNavbar({ title, subtitle, children }: TopNavbarProps) {
                 variant="ghost"
                 size="icon"
                 className={cn(
-                  'relative size-8.5 rounded-full transition-colors cursor-pointer',
+                  'relative size-8 sm:size-8.5 shrink-0 rounded-full transition-colors cursor-pointer',
                   unreadCount > 0 ? 'bg-[#E23744]/10 hover:bg-[#E23744]/15' : 'hover:bg-muted'
                 )}
                 aria-label="Open notifications"
@@ -591,7 +595,7 @@ export function TopNavbar({ title, subtitle, children }: TopNavbarProps) {
         <Button
           variant="ghost"
           size="icon"
-          className="size-8 text-muted-foreground hover:text-foreground relative flex items-center justify-center cursor-pointer transition-colors"
+          className="size-8 shrink-0 text-muted-foreground hover:text-foreground relative flex items-center justify-center cursor-pointer transition-colors"
           onClick={toggleTheme}
           aria-label={theme === 'dark' ? 'Switch to Light theme' : 'Switch to Dark theme'}
           title={theme === 'dark' ? 'Switch to Light theme' : 'Switch to Dark theme'}
@@ -601,6 +605,7 @@ export function TopNavbar({ title, subtitle, children }: TopNavbarProps) {
             <Moon className="size-4 text-orange-400 absolute transition-all duration-300 transform rotate-90 scale-0 opacity-0 dark:rotate-0 dark:scale-100 dark:opacity-100" />
           </div>
         </Button>
+        </div>
       </header>
     </>
   )

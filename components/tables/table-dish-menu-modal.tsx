@@ -54,6 +54,8 @@ export interface MenuItemData {
   isVeg?: boolean
   isSpicy?: boolean
   isAvailable: boolean
+  missingIngredients?: string[]
+  maxServings?: number | null
   prepTime?: number
   image?: string
   tags?: string[]
@@ -159,6 +161,29 @@ export function TableDishMenuModal({
   const [newDishDesc, setNewDishDesc] = useState('')
   const [generatingAi, setGeneratingAi] = useState(false)
   const [savingDish, setSavingDish] = useState(false)
+  const [inventoryOptions, setInventoryOptions] = useState<
+    Array<{
+      key: string
+      name: string
+      sku: string
+      quantity: number
+      unit: string
+      inventoryItemId?: string
+      rawMaterialId?: string
+      status: 'in-stock' | 'low-stock' | 'out-of-stock'
+    }>
+  >([])
+  const [newDishRecipe, setNewDishRecipe] = useState<
+    Array<{
+      ingredientName: string
+      quantity: string
+      unit: string
+      inventoryItemId?: string
+      rawMaterialId?: string
+      sku?: string
+    }>
+  >([])
+  const [dishRecipeError, setDishRecipeError] = useState<string | null>(null)
 
   // Bypass Live Ordering Switch
   const [bypassLiveOrdering, setBypassLiveOrdering] = useState(true)
@@ -200,6 +225,19 @@ export function TableDishMenuModal({
   useEffect(() => {
     setImageLoadError(false)
   }, [newDishImage])
+
+  // Lazily fetch inventory options only when Add Dish modal opens
+  useEffect(() => {
+    if (!addDishOpen || inventoryOptions.length > 0) return
+    fetch('/api/inventory/recipes?optionsOnly=true', { cache: 'no-store' })
+      .then((res) => res.json())
+      .then((json) => {
+        if (json.success && Array.isArray(json.data?.inventoryOptions)) {
+          setInventoryOptions(json.data.inventoryOptions)
+        }
+      })
+      .catch(() => {})
+  }, [addDishOpen, inventoryOptions.length])
 
   // Categories list
   const categories = useMemo(() => {
@@ -368,8 +406,38 @@ export function TableDishMenuModal({
     e.preventDefault()
     if (!newDishName.trim() || !newDishPrice) return
 
+    if (newDishRecipe.length === 0) {
+      setDishRecipeError('Please link at least one raw material / ingredient (required).')
+      return
+    }
+    const validRecipe: Array<{
+      ingredientName: string
+      quantity: number
+      unit: string
+      inventoryItemId?: string
+      rawMaterialId?: string
+      sku?: string
+    }> = []
+    for (const r of newDishRecipe) {
+      const ingName = r.ingredientName.trim()
+      const qty = parseFloat(r.quantity)
+      if (!ingName || !Number.isFinite(qty) || qty <= 0) {
+        setDishRecipeError('Each linked ingredient must have a name and valid quantity (> 0).')
+        return
+      }
+      validRecipe.push({
+        inventoryItemId: r.inventoryItemId,
+        rawMaterialId: r.rawMaterialId,
+        sku: r.sku,
+        ingredientName: ingName,
+        quantity: qty,
+        unit: r.unit.trim() || 'kg',
+      })
+    }
+
     try {
       setSavingDish(true)
+      setDishRecipeError(null)
       const res = await fetch('/api/menu/items', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -383,6 +451,7 @@ export function TableDishMenuModal({
           image: newDishImage.trim() || undefined,
           imageUrl: newDishImage.trim() || undefined,
           isAvailable: true,
+          recipe: validRecipe,
         }),
       })
 
@@ -396,6 +465,8 @@ export function TableDishMenuModal({
       setNewDishPrice('')
       setNewDishDesc('')
       setNewDishImage('')
+      setNewDishRecipe([])
+      setDishRecipeError(null)
       setImageLoadError(false)
       fetchMenu()
     } catch (err: any) {
@@ -468,6 +539,9 @@ export function TableDishMenuModal({
 
       const json = await res.json()
       if (!res.ok || !json.success) {
+        if (json.code === 'INSUFFICIENT_INVENTORY' || json.code === 'ITEM_OUT_OF_STOCK') {
+          fetchMenu()
+        }
         throw new Error(json.message || 'Failed to send order to kitchen')
       }
 
@@ -717,9 +791,19 @@ export function TableDishMenuModal({
                             </span>
                             {!item.isAvailable && (
                               <Badge variant="outline" className="text-[9px] px-1 h-4 border-destructive/40 text-destructive bg-destructive/10">
-                                Sold Out
+                                {item.missingIngredients && item.missingIngredients.length > 0
+                                  ? `Out of Stock: ${item.missingIngredients.slice(0, 2).join(', ')}`
+                                  : 'Sold Out'}
                               </Badge>
                             )}
+                            {item.isAvailable &&
+                              item.maxServings !== null &&
+                              item.maxServings !== undefined &&
+                              item.maxServings <= 5 && (
+                                <Badge variant="outline" className="text-[9px] px-1 h-4 border-amber-500/40 text-amber-600 dark:text-amber-400 bg-amber-500/10">
+                                  Only {item.maxServings} left
+                                </Badge>
+                              )}
                           </div>
 
                           {item.description && (
@@ -1161,6 +1245,161 @@ export function TableDishMenuModal({
                   onChange={(e) => setNewDishDesc(e.target.value)}
                   className="text-xs resize-none h-18"
                 />
+              </div>
+
+              {/* Required Raw Materials / Inventory Link */}
+              <div
+                className={cn(
+                  'p-3 rounded-2xl border space-y-2',
+                  dishRecipeError ? 'border-destructive/60 bg-destructive/5' : 'border-border bg-muted/20'
+                )}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <label className="font-bold text-foreground flex items-center gap-1.5 text-xs">
+                      <ChefHat className="size-3.5 text-amber-500" />
+                      Raw Materials / Inventory Link *
+                    </label>
+                    <p className="text-[10px] text-muted-foreground">
+                      Required: Link at least one raw material for auto-deduction.
+                    </p>
+                  </div>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="h-7 text-[11px] px-2 gap-1 shrink-0"
+                    onClick={() => {
+                      setDishRecipeError(null)
+                      setNewDishRecipe((prev) => [
+                        ...prev,
+                        {
+                          ingredientName: inventoryOptions[0]?.name || '',
+                          quantity: '0.1',
+                          unit: inventoryOptions[0]?.unit || 'kg',
+                          inventoryItemId: inventoryOptions[0]?.inventoryItemId,
+                          rawMaterialId: inventoryOptions[0]?.rawMaterialId,
+                          sku: inventoryOptions[0]?.sku,
+                        },
+                      ])
+                    }}
+                  >
+                    <Plus className="size-3" /> Add Ingredient
+                  </Button>
+                </div>
+
+                {dishRecipeError && (
+                  <p className="text-[11px] font-medium text-destructive flex items-center gap-1">
+                    <AlertCircle className="size-3 shrink-0" />
+                    {dishRecipeError}
+                  </p>
+                )}
+
+                {newDishRecipe.map((ing, idx) => (
+                  <div key={idx} className="flex items-center gap-1.5 bg-card border rounded-lg p-2">
+                    <select
+                      value={
+                        inventoryOptions.find(
+                          (o) =>
+                            (ing.inventoryItemId && o.inventoryItemId === ing.inventoryItemId) ||
+                            (ing.rawMaterialId && o.rawMaterialId === ing.rawMaterialId)
+                        )?.key || '__custom__'
+                      }
+                      onChange={(e) => {
+                        setDishRecipeError(null)
+                        const val = e.target.value
+                        if (val === '__custom__') {
+                          setNewDishRecipe((prev) =>
+                            prev.map((row, i) =>
+                              i === idx
+                                ? { ...row, inventoryItemId: undefined, rawMaterialId: undefined, sku: undefined }
+                                : row
+                            )
+                          )
+                          return
+                        }
+                        const picked = inventoryOptions.find((o) => o.key === val)
+                        if (picked) {
+                          setNewDishRecipe((prev) =>
+                            prev.map((row, i) =>
+                              i === idx
+                                ? {
+                                    ...row,
+                                    ingredientName: picked.name,
+                                    unit: picked.unit || row.unit,
+                                    inventoryItemId: picked.inventoryItemId,
+                                    rawMaterialId: picked.rawMaterialId,
+                                    sku: picked.sku,
+                                  }
+                                : row
+                            )
+                          )
+                        }
+                      }}
+                      className="h-7 flex-1 min-w-0 rounded border border-input bg-background px-1.5 text-[11px]"
+                    >
+                      <option value="__custom__">-- Custom / Type Name --</option>
+                      {inventoryOptions.map((opt) => (
+                        <option key={opt.key} value={opt.key}>
+                          {opt.name} ({opt.quantity} {opt.unit})
+                        </option>
+                      ))}
+                    </select>
+                    {!ing.inventoryItemId && !ing.rawMaterialId && (
+                      <Input
+                        placeholder="Name"
+                        value={ing.ingredientName}
+                        onChange={(e) => {
+                          setDishRecipeError(null)
+                          const val = e.target.value
+                          setNewDishRecipe((prev) =>
+                            prev.map((row, i) => (i === idx ? { ...row, ingredientName: val } : row))
+                          )
+                        }}
+                        className="h-7 w-24 text-[11px]"
+                      />
+                    )}
+                    <Input
+                      type="number"
+                      step="0.001"
+                      min="0.001"
+                      value={ing.quantity}
+                      onChange={(e) => {
+                        setDishRecipeError(null)
+                        const val = e.target.value
+                        setNewDishRecipe((prev) =>
+                          prev.map((row, i) => (i === idx ? { ...row, quantity: val } : row))
+                        )
+                      }}
+                      className="h-7 w-16 text-[11px] text-right font-mono"
+                    />
+                    <select
+                      value={ing.unit}
+                      onChange={(e) => {
+                        const val = e.target.value
+                        setNewDishRecipe((prev) =>
+                          prev.map((row, i) => (i === idx ? { ...row, unit: val } : row))
+                        )
+                      }}
+                      className="h-7 w-14 rounded border border-input bg-background px-1 text-[11px]"
+                    >
+                      <option value="kg">kg</option>
+                      <option value="g">g</option>
+                      <option value="L">L</option>
+                      <option value="ml">ml</option>
+                      <option value="pcs">pcs</option>
+                    </select>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      className="size-7 text-muted-foreground hover:text-destructive shrink-0"
+                      onClick={() => setNewDishRecipe((prev) => prev.filter((_, i) => i !== idx))}
+                    >
+                      <Trash2 className="size-3" />
+                    </Button>
+                  </div>
+                ))}
               </div>
 
               <div className="flex justify-end gap-2 pt-2 border-t border-border/50">

@@ -19,12 +19,20 @@ import {
   Music,
   Printer,
   ShieldCheck,
+  Flame,
+  ChefHat,
+  Sparkles,
 } from 'lucide-react'
-import { Card, CardContent, CardHeader, CardFooter } from '@/components/ui/card'
+import { Card, CardContent, CardHeader, CardTitle, CardDescription, CardFooter } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { cn } from '@/lib/utils'
 import { LiveBatchAddonBanner } from '@/components/orders/LiveBatchAddonBanner'
+import {
+  OrderLiveTimingStrip,
+  useLiveTimerTick,
+  type OrderLiveBatchInfo,
+} from '@/components/orders/order-live-timing-strip'
 import { SongRequestModal } from '@/components/customer/song-request-modal'
 import { CustomerBillModal } from '@/components/billing/customer-bill-modal'
 import { CustomerReceiptModal, type OrderReceiptData } from '@/components/customer/customer-receipt-modal'
@@ -70,30 +78,125 @@ interface CustomerOrder {
   tableNumber?: string | null
   createdAt: string
   updatedAt?: string
+  preparedAt?: string | null
+  estimatedPrepMinutes?: number
+  cookingStartedAt?: string | null
+  estimatedCompletionTime?: string | null
+  liveBatch?: OrderLiveBatchInfo | null
   branchName?: string
   items: OrderItem[]
   receipt?: OrderReceiptData
 }
 
-const statusBadgeStyles: Record<string, { label: string; className: string }> = {
-  pending: { label: 'Pending Approval', className: 'bg-amber-500/15 text-amber-600 dark:text-amber-400 border-amber-500/30' },
-  PENDING: { label: 'Pending Approval', className: 'bg-amber-500/15 text-amber-600 dark:text-amber-400 border-amber-500/30' },
-  accepted: { label: 'Accepted by Kitchen', className: 'bg-blue-500/15 text-blue-600 dark:text-blue-400 border-blue-500/30' },
-  ACCEPTED: { label: 'Accepted by Kitchen', className: 'bg-blue-500/15 text-blue-600 dark:text-blue-400 border-blue-500/30' },
-  confirmed: { label: 'Confirmed', className: 'bg-rose-500/15 text-[#E23744] dark:text-rose-400 border-rose-500/30' },
-  CONFIRMED: { label: 'Confirmed', className: 'bg-rose-500/15 text-[#E23744] dark:text-rose-400 border-rose-500/30' },
-  preparing: { label: 'In Kitchen (Cooking)', className: 'bg-orange-500/15 text-orange-600 dark:text-orange-400 border-orange-500/30' },
-  PREPARING: { label: 'In Kitchen (Cooking)', className: 'bg-orange-500/15 text-orange-600 dark:text-orange-400 border-orange-500/30' },
-  cooking: { label: 'In Kitchen (Cooking)', className: 'bg-orange-500/15 text-orange-600 dark:text-orange-400 border-orange-500/30' },
-  COOKING: { label: 'In Kitchen (Cooking)', className: 'bg-orange-500/15 text-orange-600 dark:text-orange-400 border-orange-500/30' },
-  ready: { label: 'Ready for Pickup', className: 'bg-emerald-500/15 text-[#24963F] dark:text-emerald-400 border-emerald-500/30' },
-  READY: { label: 'Ready for Pickup', className: 'bg-emerald-500/15 text-[#24963F] dark:text-emerald-400 border-emerald-500/30' },
-  served: { label: 'Served', className: 'bg-sky-500/15 text-sky-600 dark:text-sky-400 border-sky-500/30' },
-  SERVED: { label: 'Served', className: 'bg-sky-500/15 text-sky-600 dark:text-sky-400 border-sky-500/30' },
-  completed: { label: 'Completed', className: 'bg-[#24963F]/15 text-[#24963F] dark:text-emerald-400 border-[#24963F]/35' },
-  COMPLETED: { label: 'Completed', className: 'bg-[#24963F]/15 text-[#24963F] dark:text-emerald-400 border-[#24963F]/35' },
-  cancelled: { label: 'Cancelled', className: 'bg-destructive/15 text-destructive border-destructive/30' },
-  CANCELLED: { label: 'Cancelled', className: 'bg-destructive/15 text-destructive border-destructive/30' },
+const statusBadgeStyles: Record<string, { label: string; headline: string; className: string; bannerBg: string }> = {
+  pending: {
+    label: 'Pending Approval',
+    headline: 'Sent to restaurant — awaiting kitchen confirmation',
+    className: 'bg-amber-500/15 text-amber-700 dark:text-amber-400 border-amber-500/30',
+    bannerBg: 'bg-amber-500/[0.06] border-amber-500/20',
+  },
+  PENDING: {
+    label: 'Pending Approval',
+    headline: 'Sent to restaurant — awaiting kitchen confirmation',
+    className: 'bg-amber-500/15 text-amber-700 dark:text-amber-400 border-amber-500/30',
+    bannerBg: 'bg-amber-500/[0.06] border-amber-500/20',
+  },
+  accepted: {
+    label: 'Accepted by Kitchen',
+    headline: 'Order accepted — chef is lining up your dishes',
+    className: 'bg-blue-500/15 text-blue-600 dark:text-blue-400 border-blue-500/30',
+    bannerBg: 'bg-blue-500/[0.06] border-blue-500/20',
+  },
+  ACCEPTED: {
+    label: 'Accepted by Kitchen',
+    headline: 'Order accepted — chef is lining up your dishes',
+    className: 'bg-blue-500/15 text-blue-600 dark:text-blue-400 border-blue-500/30',
+    bannerBg: 'bg-blue-500/[0.06] border-blue-500/20',
+  },
+  confirmed: {
+    label: 'Confirmed',
+    headline: 'Order confirmed — chef is lining up your dishes',
+    className: 'bg-rose-500/15 text-[#E23744] dark:text-rose-400 border-rose-500/30',
+    bannerBg: 'bg-rose-500/[0.06] border-rose-500/20',
+  },
+  CONFIRMED: {
+    label: 'Confirmed',
+    headline: 'Order confirmed — chef is lining up your dishes',
+    className: 'bg-rose-500/15 text-[#E23744] dark:text-rose-400 border-rose-500/30',
+    bannerBg: 'bg-rose-500/[0.06] border-rose-500/20',
+  },
+  preparing: {
+    label: 'Cooking Live',
+    headline: 'Chef is freshly preparing your order in the kitchen',
+    className: 'bg-orange-500/15 text-orange-700 dark:text-orange-400 border-orange-500/30',
+    bannerBg: 'bg-orange-500/[0.07] border-orange-500/25',
+  },
+  PREPARING: {
+    label: 'Cooking Live',
+    headline: 'Chef is freshly preparing your order in the kitchen',
+    className: 'bg-orange-500/15 text-orange-700 dark:text-orange-400 border-orange-500/30',
+    bannerBg: 'bg-orange-500/[0.07] border-orange-500/25',
+  },
+  cooking: {
+    label: 'Cooking Live',
+    headline: 'Chef is freshly preparing your order in the kitchen',
+    className: 'bg-orange-500/15 text-orange-700 dark:text-orange-400 border-orange-500/30',
+    bannerBg: 'bg-orange-500/[0.07] border-orange-500/25',
+  },
+  COOKING: {
+    label: 'Cooking Live',
+    headline: 'Chef is freshly preparing your order in the kitchen',
+    className: 'bg-orange-500/15 text-orange-700 dark:text-orange-400 border-orange-500/30',
+    bannerBg: 'bg-orange-500/[0.07] border-orange-500/25',
+  },
+  ready: {
+    label: 'Ready to Serve',
+    headline: 'Plated & hot — arriving at your table any moment',
+    className: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border-emerald-500/30',
+    bannerBg: 'bg-emerald-500/[0.07] border-emerald-500/25',
+  },
+  READY: {
+    label: 'Ready to Serve',
+    headline: 'Plated & hot — arriving at your table any moment',
+    className: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border-emerald-500/30',
+    bannerBg: 'bg-emerald-500/[0.07] border-emerald-500/25',
+  },
+  served: {
+    label: 'Served',
+    headline: 'Enjoy your meal! Settle your bill anytime with Bill & Pay',
+    className: 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-400 border-emerald-500/40',
+    bannerBg: 'bg-emerald-500/[0.07] border-emerald-500/25',
+  },
+  SERVED: {
+    label: 'Served',
+    headline: 'Enjoy your meal! Settle your bill anytime with Bill & Pay',
+    className: 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-400 border-emerald-500/40',
+    bannerBg: 'bg-emerald-500/[0.07] border-emerald-500/25',
+  },
+  completed: {
+    label: 'Completed',
+    headline: 'Order completed — thank you for dining with us!',
+    className: 'bg-[#24963F]/15 text-[#24963F] dark:text-emerald-400 border-[#24963F]/35',
+    bannerBg: 'bg-emerald-500/[0.06] border-emerald-500/20',
+  },
+  COMPLETED: {
+    label: 'Completed',
+    headline: 'Order completed — thank you for dining with us!',
+    className: 'bg-[#24963F]/15 text-[#24963F] dark:text-emerald-400 border-[#24963F]/35',
+    bannerBg: 'bg-emerald-500/[0.06] border-emerald-500/20',
+  },
+  cancelled: {
+    label: 'Cancelled',
+    headline: 'This order was cancelled',
+    className: 'bg-destructive/15 text-destructive border-destructive/30',
+    bannerBg: 'bg-destructive/[0.05] border-destructive/20',
+  },
+  CANCELLED: {
+    label: 'Cancelled',
+    headline: 'This order was cancelled',
+    className: 'bg-destructive/15 text-destructive border-destructive/30',
+    bannerBg: 'bg-destructive/[0.05] border-destructive/20',
+  },
 }
 
 function isOrderPaid(order: CustomerOrder): boolean {
@@ -116,10 +219,17 @@ export function CustomerOrdersView({ hideHeader = false }: CustomerOrdersViewPro
   const router = useRouter()
   const [profile, setProfile] = useState<CustomerProfile | null>(null)
   const [orders, setOrders] = useState<CustomerOrder[]>([])
+  const [serverDelta, setServerDelta] = useState(0)
   const [initialLoading, setInitialLoading] = useState(true)
   const [isRefreshing, setIsRefreshing] = useState(false)
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null)
-  const [statusFilter, setStatusFilter] = useState<'all' | 'queue' | 'live' | 'completed'>('all')
+  const [statusFilter, setStatusFilter] = useState<'tracker' | 'all' | 'queue' | 'live' | 'completed'>(() => {
+    if (typeof window !== 'undefined') {
+      const params = new URLSearchParams(window.location.search)
+      if (params.get('view') === 'live') return 'tracker'
+    }
+    return 'all'
+  })
   const [showSongModal, setShowSongModal] = useState<boolean>(false)
 
   // Receipt & Bill Modals
@@ -136,10 +246,41 @@ export function CustomerOrdersView({ hideHeader = false }: CustomerOrdersViewPro
   const isInitialMountRef = useRef(true)
   const ordersCacheRef = useRef<string>('')
 
+  // Sync with ?view=live navigation or Live Orders header click
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const syncViewFromUrl = () => {
+      const params = new URLSearchParams(window.location.search)
+      if (params.get('view') === 'live') {
+        setStatusFilter('tracker')
+      }
+    }
+    syncViewFromUrl()
+    const onOpenTracker = () => setStatusFilter('tracker')
+    window.addEventListener('popstate', syncViewFromUrl)
+    window.addEventListener('rms:open-live-tracker', onOpenTracker)
+    return () => {
+      window.removeEventListener('popstate', syncViewFromUrl)
+      window.removeEventListener('rms:open-live-tracker', onOpenTracker)
+    }
+  }, [])
+
   // Reset pagination to Page 1 whenever status filter tab changes
   useEffect(() => {
     setCurrentPage(1)
   }, [statusFilter])
+
+  // Active tracker orders (matches CustomerDashboardView Live Orders Tracker)
+  const activeTrackerOrders = useMemo(
+    () =>
+      orders.filter((o) => {
+        const st = String(o.status || '').toLowerCase()
+        if (['cancelled', 'refunded', 'completed'].includes(st)) return false
+        if (isOrderPaid(o)) return false
+        return true
+      }),
+    [orders]
+  )
 
   const queueCount = orders.filter((o) => ['pending', 'confirmed', 'accepted'].includes(o.status.toLowerCase())).length
   const liveCount = orders.filter((o) => ['preparing', 'cooking', 'ready'].includes(o.status.toLowerCase())).length
@@ -147,12 +288,13 @@ export function CustomerOrdersView({ hideHeader = false }: CustomerOrdersViewPro
   const filteredOrders = useMemo(() => {
     return orders.filter((o) => {
       const st = o.status.toLowerCase()
+      if (statusFilter === 'tracker') return activeTrackerOrders.some((a) => a.id === o.id)
       if (statusFilter === 'queue') return ['pending', 'confirmed', 'accepted'].includes(st)
       if (statusFilter === 'live') return ['preparing', 'cooking', 'ready'].includes(st)
       if (statusFilter === 'completed') return ['served', 'completed', 'cancelled'].includes(st) || isOrderPaid(o)
       return true
     })
-  }, [orders, statusFilter])
+  }, [orders, statusFilter, activeTrackerOrders])
 
   // Total pages and paginated slice of orders
   const totalPages = Math.max(1, Math.ceil(filteredOrders.length / ordersPerPage))
@@ -190,6 +332,9 @@ export function CustomerOrdersView({ hideHeader = false }: CustomerOrdersViewPro
 
       const ordersData = await ordersRes.json()
       if (ordersData.success && Array.isArray(ordersData.orders)) {
+        if (typeof ordersData.serverTime === 'number') {
+          setServerDelta(ordersData.serverTime - Date.now())
+        }
         const newOrdersStr = JSON.stringify(ordersData.orders)
         if (newOrdersStr !== ordersCacheRef.current) {
           ordersCacheRef.current = newOrdersStr
@@ -208,6 +353,17 @@ export function CustomerOrdersView({ hideHeader = false }: CustomerOrdersViewPro
     }
   }, [router])
 
+  const liveNowMs = useLiveTimerTick(orders, serverDelta)
+  const hasLiveOrQueued = useMemo(
+    () =>
+      orders.some((o) =>
+        ['pending', 'accepted', 'confirmed', 'preparing', 'cooking', 'ready'].includes(
+          String(o.status || '').toLowerCase()
+        )
+      ),
+    [orders]
+  )
+
   useEffect(() => {
     loadData(false)
 
@@ -215,7 +371,7 @@ export function CustomerOrdersView({ hideHeader = false }: CustomerOrdersViewPro
       if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
         loadData(true)
       }
-    }, 6000)
+    }, hasLiveOrQueued ? 3500 : 7000)
 
     const handleVis = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
@@ -232,7 +388,7 @@ export function CustomerOrdersView({ hideHeader = false }: CustomerOrdersViewPro
         document.removeEventListener('visibilitychange', handleVis)
       }
     }
-  }, [loadData])
+  }, [loadData, hasLiveOrQueued])
 
   // Auto-open receipt modal if navigated with ?receipt=<orderId> or notification event
   useEffect(() => {
@@ -400,6 +556,331 @@ export function CustomerOrdersView({ hideHeader = false }: CustomerOrdersViewPro
           onOrderPlaced={loadData}
         />
 
+        {statusFilter === 'tracker' ? (
+          /* ── Exact Live Orders Tracker View (Triggered when clicking Live Orders) ── */
+          <Card className="overflow-hidden rounded-2xl border-border/70 bg-card shadow-[0_6px_24px_-8px_rgba(0,0,0,0.08)]">
+            <CardHeader className="border-b border-border/60 bg-gradient-to-r from-rose-500/[0.04] via-card to-amber-500/[0.04] px-5 py-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="relative flex size-10 shrink-0 items-center justify-center rounded-2xl bg-[#E23744]/10 text-[#E23744] dark:text-rose-400">
+                    <Flame className="size-5" />
+                    {activeTrackerOrders.length > 0 && (
+                      <span className="absolute -right-0.5 -top-0.5 flex size-2.5">
+                        <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#24963F] opacity-75" />
+                        <span className="relative inline-flex size-2.5 rounded-full bg-[#24963F] ring-2 ring-card" />
+                      </span>
+                    )}
+                  </div>
+                  <div className="min-w-0">
+                    <CardTitle className="text-base sm:text-lg font-extrabold tracking-tight text-foreground">
+                      Live Orders Tracker
+                    </CardTitle>
+                    <CardDescription className="text-xs text-muted-foreground">
+                      Real-time kitchen progress from preparation to your table
+                    </CardDescription>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {activeTrackerOrders.length > 0 && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => openBillForOrder(activeTrackerOrders[0])}
+                      className="h-8.5 px-3.5 rounded-full font-extrabold text-xs gap-1.5 border-[#24963F]/40 bg-[#24963F]/10 text-[#24963F] dark:text-emerald-400 hover:bg-[#24963F] hover:text-white transition-all cursor-pointer"
+                      title="Generate bill, tip waiter, or pay online"
+                    >
+                      <Receipt className="size-3.5" />
+                      <span>Bill &amp; Tip</span>
+                    </Button>
+                  )}
+                  {activeTrackerOrders.length > 0 && (
+                    <Badge
+                      variant="outline"
+                      className="shrink-0 whitespace-nowrap rounded-full border-[#24963F]/30 bg-[#24963F]/10 px-3 py-1 font-mono text-[11px] font-bold text-[#24963F] dark:text-emerald-400"
+                    >
+                      <span className="mr-1.5 inline-block size-1.5 rounded-full bg-[#24963F] animate-pulse" />
+                      {activeTrackerOrders.length} Active
+                    </Badge>
+                  )}
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => {
+                      setStatusFilter('all')
+                      if (typeof window !== 'undefined') {
+                        window.history.replaceState(null, '', '/customer-orders')
+                      }
+                    }}
+                    className="h-8.5 px-3 rounded-full text-xs font-semibold cursor-pointer"
+                  >
+                    All History ({orders.length})
+                  </Button>
+                </div>
+              </div>
+            </CardHeader>
+
+            <CardContent className="p-5">
+              {initialLoading ? (
+                <div className="space-y-3">
+                  <div className="h-40 w-full rounded-2xl shimmer" />
+                  <div className="h-40 w-full rounded-2xl shimmer" />
+                </div>
+              ) : activeTrackerOrders.length === 0 ? (
+                <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-border/80 bg-gradient-to-b from-muted/20 to-background px-6 py-10 text-center">
+                  <div className="mb-3 flex size-14 items-center justify-center rounded-2xl bg-[#E23744]/10 text-[#E23744] shadow-xs">
+                    <UtensilsCrossed className="size-6" />
+                  </div>
+                  <h4 className="text-base font-bold text-foreground">No active orders right now</h4>
+                  <p className="mt-1 max-w-sm text-xs text-muted-foreground leading-relaxed">
+                    Hungry? Browse our digital menu for freshly cooked starters, biryanis, pizzas &amp; desserts — served straight to your table.
+                  </p>
+                  <Link href="/menu" className="mt-4">
+                    <Button
+                      size="sm"
+                      className="h-9 gap-2 rounded-xl bg-[#E23744] hover:bg-[#CB202D] text-white px-4 text-xs font-bold shadow-sm shadow-[#E23744]/25 cursor-pointer"
+                    >
+                      <Sparkles className="size-3.5" />
+                      <span>Explore Menu &amp; Order</span>
+                    </Button>
+                  </Link>
+                </div>
+              ) : (
+                <div className="space-y-4">
+                  {activeTrackerOrders.map((order) => {
+                    const badge = statusBadgeStyles[order.status] || {
+                      label: order.status,
+                      headline: 'Tracking your kitchen progress live',
+                      className: 'bg-muted text-muted-foreground border-border',
+                      bannerBg: 'bg-muted/30 border-border/60',
+                    }
+                    const statusLower = String(order.status || '').toLowerCase()
+                    const isServed = statusLower === 'served'
+                    const currentStep = isServed
+                      ? 5
+                      : statusLower === 'ready'
+                        ? 4
+                        : statusLower === 'preparing' || statusLower === 'cooking'
+                          ? 3
+                          : statusLower === 'confirmed' || statusLower === 'accepted'
+                            ? 2
+                            : 1
+
+                    const steps = [
+                      { step: 1, label: 'Placed', Icon: Receipt },
+                      { step: 2, label: 'Confirmed', Icon: CheckCircle2 },
+                      { step: 3, label: 'Cooking', Icon: ChefHat },
+                      { step: 4, label: 'Ready', Icon: Sparkles },
+                      { step: 5, label: 'Served', Icon: UtensilsCrossed },
+                    ]
+                    const itemsList = Array.isArray(order.items) ? order.items : []
+                    const visibleItems = itemsList.slice(0, 4)
+                    const extraItemsCount = Math.max(0, itemsList.length - 4)
+                    const orderTableParam = encodeURIComponent(order.tableNumber || '1')
+
+                    return (
+                      <div
+                        key={order.id}
+                        className="group overflow-hidden rounded-2xl border border-border/80 bg-card shadow-xs transition-all duration-200 hover:border-[#E23744]/35 hover:shadow-md"
+                      >
+                        {/* Status Headline Banner */}
+                        <div className={cn('flex flex-wrap items-center justify-between gap-2.5 border-b px-4 py-3', badge.bannerBg)}>
+                          <div className="flex flex-wrap items-center gap-2 min-w-0">
+                            <span className="whitespace-nowrap font-mono text-sm font-extrabold tracking-tight text-foreground">
+                              #{order.orderNumber}
+                            </span>
+                            <span className="inline-flex items-center gap-1 rounded-full bg-background/80 border border-border/60 px-2.5 py-0.5 text-[11px] font-medium text-muted-foreground whitespace-nowrap">
+                              <Clock className="size-3" />
+                              {new Date(order.createdAt).toLocaleTimeString([], {
+                                hour: '2-digit',
+                                minute: '2-digit',
+                              })}
+                            </span>
+                            {order.tableNumber && (
+                              <span className="inline-flex items-center rounded-full bg-[#E23744]/10 border border-[#E23744]/20 px-2.5 py-0.5 text-[11px] font-bold text-[#E23744] dark:text-rose-400 whitespace-nowrap">
+                                {String(order.tableNumber).toLowerCase().startsWith('table')
+                                  ? order.tableNumber
+                                  : `Table ${order.tableNumber}`}
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex items-center gap-1.5">
+                            {isServed && (
+                              <Badge
+                                variant="outline"
+                                className="shrink-0 whitespace-nowrap rounded-full border-amber-500/40 bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-bold text-amber-700 dark:text-amber-400"
+                              >
+                                Bill Pending
+                              </Badge>
+                            )}
+                            <Badge
+                              variant="outline"
+                              className={cn(
+                                'shrink-0 whitespace-nowrap rounded-full border px-2.5 py-0.5 text-[11px] font-bold',
+                                badge.className
+                              )}
+                            >
+                              {badge.label}
+                            </Badge>
+                          </div>
+                        </div>
+
+                        {/* Live Kitchen Narrative + 5-Step Connected Milestone Stepper + Timers */}
+                        <div className="px-4 pt-3.5 pb-3 space-y-3">
+                          <p className="text-xs font-semibold text-foreground/90 flex items-center gap-1.5">
+                            <span
+                              className={cn(
+                                'size-2 rounded-full shrink-0',
+                                isServed ? 'bg-[#24963F]' : 'bg-[#E23744] animate-pulse'
+                              )}
+                            />
+                            <span>{badge.headline}</span>
+                          </p>
+
+                          <div className="rounded-xl border border-border/60 bg-muted/25 px-3 sm:px-4 py-3">
+                            <div className="relative flex items-start justify-between gap-1">
+                              <div className="absolute left-4 right-4 top-3.5 h-0.5 bg-border/80" />
+                              <div
+                                className={cn(
+                                  'absolute left-4 top-3.5 h-0.5 transition-all duration-500',
+                                  isServed ? 'bg-[#24963F]' : 'bg-gradient-to-r from-[#24963F] to-[#E23744]'
+                                )}
+                                style={{
+                                  width: `calc(${((currentStep - 1) / (steps.length - 1)) * 100}% - 16px)`,
+                                }}
+                              />
+
+                              {steps.map((s) => {
+                                const isDone = currentStep > s.step || (isServed && s.step === 5)
+                                const isCurrent = !isServed && currentStep === s.step
+                                const StepIcon = s.Icon
+                                return (
+                                  <div key={s.step} className="relative z-10 flex flex-col items-center gap-1.5 flex-1 text-center">
+                                    <div
+                                      className={cn(
+                                        'size-7 rounded-full flex items-center justify-center border-2 transition-all duration-300',
+                                        isDone
+                                          ? 'bg-[#24963F] border-[#24963F] text-white shadow-xs'
+                                          : isCurrent
+                                            ? 'bg-[#E23744] border-[#E23744] text-white shadow-md shadow-[#E23744]/30 scale-110'
+                                            : 'bg-card border-border text-muted-foreground/60'
+                                      )}
+                                    >
+                                      <StepIcon className="size-3.5" />
+                                    </div>
+                                    <span
+                                      className={cn(
+                                        'text-[10px] font-bold tracking-wide',
+                                        isCurrent
+                                          ? 'text-[#E23744] dark:text-rose-400'
+                                          : isDone
+                                            ? 'text-[#24963F] dark:text-emerald-400'
+                                            : 'text-muted-foreground/70'
+                                      )}
+                                    >
+                                      {s.label}
+                                    </span>
+                                  </div>
+                                )
+                              })}
+                            </div>
+                          </div>
+
+                          <OrderLiveTimingStrip
+                            status={order.status}
+                            nowMs={liveNowMs}
+                            estimatedPrepMinutes={order.estimatedPrepMinutes}
+                            cookingStartedAt={order.cookingStartedAt}
+                            estimatedCompletionTime={order.estimatedCompletionTime}
+                            preparedAt={order.preparedAt}
+                            liveBatch={order.liveBatch}
+                            appendHref={!isServed ? `/menu?appendOrderId=${order.id}&table=${orderTableParam}` : undefined}
+                          />
+                        </div>
+
+                        {/* Ordered Items Chips */}
+                        <div className="flex flex-wrap items-center gap-1.5 px-4 pb-4">
+                          {visibleItems.length > 0 ? (
+                            <>
+                              {visibleItems.map((item, idx) => (
+                                <span
+                                  key={`${item.id || item.name}-${idx}`}
+                                  className="inline-flex items-center gap-1.5 rounded-xl border border-border/70 bg-muted/25 px-2.5 py-1 text-xs font-medium text-foreground"
+                                >
+                                  <span className="inline-flex items-center justify-center rounded-md bg-[#E23744]/10 px-1.5 py-0.5 font-mono text-[11px] font-extrabold text-[#E23744] dark:text-rose-400">
+                                    {item.quantity}×
+                                  </span>
+                                  <span className="truncate max-w-[165px] font-semibold">{item.name}</span>
+                                </span>
+                              ))}
+                              {extraItemsCount > 0 && (
+                                <span className="rounded-xl bg-muted px-2.5 py-1 text-[11px] font-semibold text-muted-foreground">
+                                  +{extraItemsCount} more
+                                </span>
+                              )}
+                            </>
+                          ) : (
+                            <span className="text-xs text-muted-foreground">Dish items</span>
+                          )}
+                        </div>
+
+                        {/* Bottom Action Bar */}
+                        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border/60 bg-muted/20 px-4 py-3">
+                          <div className="flex items-baseline gap-2">
+                            <span className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
+                              Order Total
+                            </span>
+                            <span className="font-mono text-base sm:text-lg font-extrabold tracking-tight text-foreground">
+                              ₹{Number(order.total || order.totalAmount || 0).toLocaleString('en-IN')}
+                            </span>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Button
+                              type="button"
+                              size="sm"
+                              onClick={() => openBillForOrder(order)}
+                              className="h-8.5 rounded-xl bg-[#24963F] hover:bg-[#1E7E34] px-3.5 text-xs font-extrabold text-white shadow-xs transition-all cursor-pointer gap-1.5"
+                              title="Generate bill & pay for this order"
+                            >
+                              <Receipt className="size-3.5" />
+                              <span>Bill &amp; Pay</span>
+                            </Button>
+                            {!isServed && (
+                              <Link href={`/menu?appendOrderId=${order.id}&table=${orderTableParam}`}>
+                                <Button
+                                  size="sm"
+                                  className="h-8.5 rounded-xl bg-[#E23744] hover:bg-[#CB202D] px-3.5 text-xs font-bold text-white shadow-xs transition-all cursor-pointer gap-1.5"
+                                  title="Add dishes directly to this live order"
+                                >
+                                  <Plus className="size-3.5" />
+                                  <span>Add on Live Order</span>
+                                </Button>
+                              </Link>
+                            )}
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              onClick={() => openReceiptForOrder(order)}
+                              className="h-8.5 rounded-xl border-border/80 bg-background px-3 text-xs font-semibold hover:bg-accent cursor-pointer gap-1.5"
+                            >
+                              <Receipt className="size-3.5 text-muted-foreground" />
+                              <span>View Receipt</span>
+                            </Button>
+                          </div>
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+            </CardContent>
+          </Card>
+        ) : (
+        <>
         {/* ── Order Section Header & Actions ── */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div>
@@ -435,8 +916,20 @@ export function CustomerOrdersView({ hideHeader = false }: CustomerOrdersViewPro
           </div>
         </div>
 
-        {/* ── Status Tabs Filter (All vs Queue vs Live vs Completed) ── */}
+        {/* ── Status Tabs Filter (Live Tracker vs All vs Queue vs Live vs Completed) ── */}
         <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1">
+          <button
+            onClick={() => setStatusFilter('tracker')}
+            className="px-3.5 py-1.5 rounded-full text-xs font-bold transition-all border flex items-center gap-1.5 cursor-pointer shrink-0 bg-[#E23744]/10 text-[#E23744] dark:text-rose-400 border-[#E23744]/30 hover:bg-[#E23744]/20"
+          >
+            <Flame className="size-3.5" />
+            <span>Live Orders Tracker</span>
+            {activeTrackerOrders.length > 0 && (
+              <Badge className="h-4 px-1.5 text-[10px] bg-[#24963F] text-white font-extrabold">
+                {activeTrackerOrders.length}
+              </Badge>
+            )}
+          </button>
           <button
             onClick={() => setStatusFilter('all')}
             className={cn(
@@ -608,7 +1101,23 @@ export function CustomerOrdersView({ hideHeader = false }: CustomerOrdersViewPro
                     </div>
                   </CardHeader>
 
-                  <CardContent className="pt-3.5 pb-3.5">
+                  <CardContent className="pt-3.5 pb-3.5 space-y-3">
+                    {!isCancelled && !paid && (
+                      <OrderLiveTimingStrip
+                        status={order.status}
+                        nowMs={liveNowMs}
+                        estimatedPrepMinutes={order.estimatedPrepMinutes}
+                        cookingStartedAt={order.cookingStartedAt}
+                        estimatedCompletionTime={order.estimatedCompletionTime}
+                        preparedAt={order.preparedAt}
+                        liveBatch={order.liveBatch}
+                        appendHref={
+                          isActiveAppendable
+                            ? `/menu?appendOrderId=${order.id}&table=${orderTableParam}`
+                            : undefined
+                        }
+                      />
+                    )}
                     <div className="flex flex-col gap-2">
                       <span className="text-[11px] font-bold text-muted-foreground uppercase tracking-wider">
                         Ordered Items ({order.items?.length || 0})
@@ -761,6 +1270,8 @@ export function CustomerOrdersView({ hideHeader = false }: CustomerOrdersViewPro
               </div>
             )}
           </div>
+        )}
+        </>
         )}
       </div>
 

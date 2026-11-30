@@ -294,6 +294,430 @@ function findMatchingInMap(
 }
 
 /**
+ * Resolves effective recipe for a dish: custom recipe -> DEFAULT_RECIPE_MAP -> direct inventory item name match.
+ */
+function resolveRecipeWithSnapshot(
+  dishName: string,
+  customRecipe: RecipeIngredient[] | null | undefined,
+  snapshot: UnifiedInventorySnapshot
+): RecipeIngredient[] {
+  const recipe = getRecipeForDish(dishName, customRecipe)
+  if (recipe.length > 0) return recipe
+
+  const directInv = findMatchingInMap(snapshot.invById, snapshot.invByKey, [], { name: dishName })
+  const directRaw = findMatchingInMap(snapshot.rawById, snapshot.rawByKey, [], { name: dishName })
+  if (!directInv && !directRaw) return []
+
+  return [
+    {
+      inventoryItemId: directInv?.id,
+      rawMaterialId: directRaw?.id,
+      sku: directInv?.sku || directRaw?.sku,
+      ingredientName: directInv?.name || directRaw?.name || dishName,
+      quantity: 1,
+      unit: directInv?.unit || directRaw?.weightUnit || 'pcs',
+    },
+  ]
+}
+
+interface TrackedStockMatch {
+  storeKey: string
+  displayName: string
+  availableQty: number
+  stockUnit: string
+  invMatch: any | null
+  rawMatch: any | null
+}
+
+function resolveTrackedStockForIngredient(
+  ing: RecipeIngredient,
+  snapshot: UnifiedInventorySnapshot
+): TrackedStockMatch | null {
+  const invMatch = findMatchingInMap(
+    snapshot.invById,
+    snapshot.invByKey,
+    snapshot.inventoryItems,
+    { id: ing.inventoryItemId, sku: ing.sku, name: ing.ingredientName }
+  )
+  const rawMatch = findMatchingInMap(
+    snapshot.rawById,
+    snapshot.rawByKey,
+    snapshot.rawMaterials,
+    { id: ing.rawMaterialId, sku: ing.sku || invMatch?.sku, name: ing.ingredientName }
+  )
+
+  if (!invMatch && !rawMatch) return null
+
+  const availableQty = rawMatch
+    ? Math.max(0, Number(rawMatch.quantity ?? 0))
+    : Math.max(0, Number(invMatch.quantity ?? invMatch.quantityInStock ?? 0))
+
+  const stockUnit = rawMatch
+    ? rawMatch.weightUnit || ing.unit || 'kg'
+    : invMatch.unit || invMatch.unitOfMeasure || ing.unit || 'kg'
+
+  return {
+    storeKey: rawMatch ? `raw:${rawMatch.id}` : `inv:${invMatch.id}`,
+    displayName: rawMatch?.name || invMatch?.name || invMatch?.itemName || ing.ingredientName,
+    availableQty,
+    stockUnit,
+    invMatch,
+    rawMatch,
+  }
+}
+
+export interface DishStockEvaluation {
+  hasTrackedIngredient: boolean
+  anyDepleted: boolean
+  missingIngredients: string[]
+  maxServings: number | null
+}
+
+function evaluateDishRecipeStock(
+  dishName: string,
+  customRecipe: RecipeIngredient[] | null | undefined,
+  snapshot: UnifiedInventorySnapshot
+): DishStockEvaluation {
+  const recipe = resolveRecipeWithSnapshot(dishName, customRecipe, snapshot)
+  if (recipe.length === 0) {
+    return {
+      hasTrackedIngredient: false,
+      anyDepleted: false,
+      missingIngredients: [],
+      maxServings: null,
+    }
+  }
+
+  let hasTrackedIngredient = false
+  let anyDepleted = false
+  const missingIngredients: string[] = []
+  let maxServings: number | null = null
+
+  for (const ing of recipe) {
+    const tracked = resolveTrackedStockForIngredient(ing, snapshot)
+    if (!tracked) continue
+    hasTrackedIngredient = true
+
+    const requiredPerServing = convertQuantityUnit(
+      Number(ing.quantity || 0),
+      ing.unit,
+      tracked.stockUnit
+    )
+
+    if (requiredPerServing > 0) {
+      const servings = Math.floor((tracked.availableQty + 1e-9) / requiredPerServing)
+      maxServings = maxServings === null ? servings : Math.min(maxServings, servings)
+    }
+
+    if (tracked.availableQty <= 0 || tracked.availableQty + 1e-9 < requiredPerServing) {
+      anyDepleted = true
+      if (!missingIngredients.includes(tracked.displayName)) {
+        missingIngredients.push(tracked.displayName)
+      }
+    }
+  }
+
+  return {
+    hasTrackedIngredient,
+    anyDepleted,
+    missingIngredients,
+    maxServings,
+  }
+}
+
+/**
+ * Normalizes and validates raw recipe ingredient rows across API endpoints.
+ */
+export function normalizeRecipeIngredients(recipe: unknown): RecipeIngredient[] {
+  if (!Array.isArray(recipe)) return []
+
+  const normalized: RecipeIngredient[] = []
+  for (const raw of recipe) {
+    if (!raw || typeof raw !== 'object') continue
+    const r = raw as Record<string, any>
+    const ingredientName = String(r.ingredientName || r.name || '').trim()
+    if (!ingredientName) continue
+
+    const parsedQty = Number(r.quantity)
+    if (!Number.isFinite(parsedQty) || parsedQty <= 0) continue
+
+    normalized.push({
+      ...(r.inventoryItemId ? { inventoryItemId: String(r.inventoryItemId) } : {}),
+      ...(r.rawMaterialId ? { rawMaterialId: String(r.rawMaterialId) } : {}),
+      ...(r.sku ? { sku: String(r.sku) } : {}),
+      ingredientName,
+      quantity: Math.max(0.001, parsedQty),
+      unit: String(r.unit || 'kg').trim() || 'kg',
+    })
+  }
+
+  return normalized
+}
+
+/**
+ * Evaluates stock status for a single dish in-memory (no full-table MenuItem scan)
+ * and computes the updated availability and metadata payload for persistence.
+ */
+export async function evaluateSingleMenuItemStock(params: {
+  organizationId?: string | null
+  dishName: string
+  currentIsAvailable: boolean
+  metadata?: Record<string, any> | null
+  recipe: RecipeIngredient[]
+}): Promise<{
+  isAvailable: boolean
+  metadata: Record<string, any>
+  missingIngredients: string[]
+  maxServings: number | null
+}> {
+  const baseMeta = { ...(params.metadata || {}) }
+  const nowIso = new Date().toISOString()
+
+  try {
+    const snapshot = await getUnifiedInventorySnapshot(params.organizationId, false)
+    const evalResult = evaluateDishRecipeStock(params.dishName, params.recipe, snapshot)
+
+    let nextIsAvailable = params.currentIsAvailable
+    if (evalResult.hasTrackedIngredient) {
+      if (evalResult.anyDepleted) {
+        nextIsAvailable = false
+        baseMeta.autoDisabledByInventory = true
+        baseMeta.missingIngredients = evalResult.missingIngredients
+        baseMeta.autoDisabledAt = nowIso
+      } else {
+        if (!params.currentIsAvailable && baseMeta.autoDisabledByInventory) {
+          nextIsAvailable = true
+          baseMeta.autoReenabledAt = nowIso
+        }
+        baseMeta.autoDisabledByInventory = false
+        baseMeta.missingIngredients = []
+      }
+    } else {
+      baseMeta.autoDisabledByInventory = false
+      baseMeta.missingIngredients = []
+    }
+
+    return {
+      isAvailable: nextIsAvailable,
+      metadata: {
+        ...baseMeta,
+        recipe: params.recipe,
+        recipeUpdatedAt: nowIso,
+      },
+      missingIngredients: evalResult.missingIngredients,
+      maxServings: evalResult.maxServings,
+    }
+  } catch (err) {
+    console.warn('evaluateSingleMenuItemStock warning:', (err as any)?.message)
+    return {
+      isAvailable: params.currentIsAvailable,
+      metadata: {
+        ...baseMeta,
+        recipe: params.recipe,
+        recipeUpdatedAt: nowIso,
+      },
+      missingIngredients: [],
+      maxServings: null,
+    }
+  }
+}
+
+/**
+ * Annotates a list of menu items with real-time `missingIngredients` and `maxServings`
+ * using the cached unified inventory snapshot (zero extra DB queries on warm cache).
+ */
+export async function annotateMenuItemsWithStockStatus<
+  T extends {
+    id: string
+    name: string
+    isAvailable: boolean
+    recipe?: RecipeIngredient[] | null
+  },
+>(
+  items: T[],
+  organizationId?: string | null
+): Promise<Array<T & { missingIngredients: string[]; maxServings: number | null }>> {
+  if (!items || items.length === 0) return []
+  try {
+    const snapshot = await getUnifiedInventorySnapshot(organizationId, false)
+    return items.map((item) => {
+      const evalResult = evaluateDishRecipeStock(item.name, item.recipe, snapshot)
+      const isAvailable =
+        item.isAvailable === false
+          ? false
+          : evalResult.hasTrackedIngredient
+          ? !evalResult.anyDepleted
+          : true
+
+      return {
+        ...item,
+        isAvailable,
+        missingIngredients: evalResult.missingIngredients,
+        maxServings: evalResult.maxServings,
+      }
+    })
+  } catch (err) {
+    console.warn('annotateMenuItemsWithStockStatus warning:', (err as any)?.message)
+    return items.map((item) => ({
+      ...item,
+      missingIngredients: [],
+      maxServings: null,
+    }))
+  }
+}
+
+export interface IngredientShortage {
+  ingredientName: string
+  required: number
+  available: number
+  unit: string
+  dishes: string[]
+}
+
+export interface OrderStockValidationResult {
+  ok: boolean
+  shortages: IngredientShortage[]
+  message?: string
+}
+
+/**
+ * High-speed pre-order stock validation:
+ * Checks combined ingredient consumption (`quantity * recipe`) across ALL items in an order
+ * against live inventory (`InventoryItem` + `RawMaterial`).
+ */
+export async function validateOrderIngredientsStock(params: {
+  organizationId?: string | null
+  items: Array<{
+    menuItemId?: string | null
+    name: string
+    quantity: number
+    recipe?: RecipeIngredient[] | null
+  }>
+}): Promise<OrderStockValidationResult> {
+  try {
+    const { organizationId, items } = params
+    if (!items || items.length === 0) return { ok: true, shortages: [] }
+
+    const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+    const missingRecipeIds = Array.from(
+      new Set(
+        items
+          .filter((i) => !i.recipe && i.menuItemId && uuidRegex.test(i.menuItemId))
+          .map((i) => i.menuItemId as string)
+      )
+    )
+
+    const [snapshot, dbMenuItems] = await Promise.all([
+      getUnifiedInventorySnapshot(organizationId, false),
+      missingRecipeIds.length > 0
+        ? prisma.menuItem
+            .findMany({
+              where: { id: { in: missingRecipeIds }, deletedAt: null },
+              select: { id: true, name: true, metadata: true },
+            })
+            .catch(() => [])
+        : Promise.resolve([]),
+    ])
+
+    const dbRecipeById = new Map<string, { name: string; recipe?: RecipeIngredient[] }>()
+    for (const m of dbMenuItems) {
+      const rec = Array.isArray((m.metadata as any)?.recipe)
+        ? ((m.metadata as any).recipe as RecipeIngredient[])
+        : undefined
+      dbRecipeById.set(m.id, { name: m.name, recipe: rec })
+    }
+
+    const aggregated = new Map<
+      string,
+      {
+        ingredientName: string
+        availableQty: number
+        stockUnit: string
+        totalRequired: number
+        dishes: string[]
+      }
+    >()
+
+    for (const item of items) {
+      const dbMeta = item.menuItemId ? dbRecipeById.get(item.menuItemId) : undefined
+      const dishName = item.name || dbMeta?.name || 'Dish'
+      const customRecipe = item.recipe ?? dbMeta?.recipe
+      const recipe = resolveRecipeWithSnapshot(dishName, customRecipe, snapshot)
+      if (recipe.length === 0) continue
+
+      const orderedQty = Math.max(1, Number(item.quantity) || 1)
+
+      for (const ing of recipe) {
+        const tracked = resolveTrackedStockForIngredient(ing, snapshot)
+        if (!tracked) continue
+
+        const requiredQty = convertQuantityUnit(
+          Number(ing.quantity || 0) * orderedQty,
+          ing.unit,
+          tracked.stockUnit
+        )
+        if (requiredQty <= 0) continue
+
+        const existing = aggregated.get(tracked.storeKey)
+        if (existing) {
+          existing.totalRequired += requiredQty
+          if (!existing.dishes.includes(dishName)) {
+            existing.dishes.push(dishName)
+          }
+        } else {
+          aggregated.set(tracked.storeKey, {
+            ingredientName: tracked.displayName,
+            availableQty: tracked.availableQty,
+            stockUnit: tracked.stockUnit,
+            totalRequired: requiredQty,
+            dishes: [dishName],
+          })
+        }
+      }
+    }
+
+    if (aggregated.size === 0) {
+      return { ok: true, shortages: [] }
+    }
+
+    const shortages: IngredientShortage[] = []
+    for (const entry of aggregated.values()) {
+      if (entry.availableQty <= 0 || entry.availableQty + 1e-9 < entry.totalRequired) {
+        shortages.push({
+          ingredientName: entry.ingredientName,
+          required: parseFloat(entry.totalRequired.toFixed(3)),
+          available: parseFloat(entry.availableQty.toFixed(3)),
+          unit: entry.stockUnit,
+          dishes: entry.dishes,
+        })
+      }
+    }
+
+    if (shortages.length === 0) {
+      return { ok: true, shortages: [] }
+    }
+
+    const summaryParts = shortages.slice(0, 3).map((s) => {
+      const dishLabel = s.dishes.join(', ')
+      if (s.available <= 0) {
+        return `${s.ingredientName} is out of stock for ${dishLabel} (0 ${s.unit} in inventory)`
+      }
+      return `${s.ingredientName} is insufficient for ${dishLabel} (${s.available} ${s.unit} in inventory, ${s.required} ${s.unit} required)`
+    })
+
+    const extraCount = shortages.length > 3 ? ` (+${shortages.length - 3} more)` : ''
+    return {
+      ok: false,
+      shortages,
+      message: `Cannot place order — missing inventory: ${summaryParts.join('; ')}${extraCount}.`,
+    }
+  } catch (err) {
+    console.warn('validateOrderIngredientsStock warning:', (err as any)?.message)
+    return { ok: true, shortages: [] }
+  }
+}
+
+/**
  * Syncs MenuItem.isAvailable based on linked recipe ingredients' live inventory stock.
  * Marks items Out of Stock when any tracked recipe ingredient is depleted,
  * and re-enables items that were auto-disabled once stock is replenished.
@@ -323,52 +747,11 @@ export async function syncMenuAvailabilityFromInventory(
     for (const item of menuItems) {
       const meta = (item.metadata as Record<string, any>) || {}
       const customRecipe = Array.isArray(meta.recipe) ? (meta.recipe as RecipeIngredient[]) : null
-      if (!customRecipe || customRecipe.length === 0) continue
+      const evalResult = evaluateDishRecipeStock(item.name, customRecipe, snapshot)
 
-      let hasTrackedIngredient = false
-      let anyDepleted = false
+      if (!evalResult.hasTrackedIngredient) continue
 
-      for (const ing of customRecipe) {
-        const invMatch = findMatchingInMap(
-          snapshot.invById,
-          snapshot.invByKey,
-          snapshot.inventoryItems,
-          { id: ing.inventoryItemId, sku: ing.sku, name: ing.ingredientName }
-        )
-        const rawMatch = findMatchingInMap(
-          snapshot.rawById,
-          snapshot.rawByKey,
-          snapshot.rawMaterials,
-          { id: ing.rawMaterialId, sku: ing.sku || invMatch?.sku, name: ing.ingredientName }
-        )
-
-        if (!invMatch && !rawMatch) continue
-        hasTrackedIngredient = true
-
-        // Check if available stock in either matched store is enough for 1 serving
-        const invQty = invMatch ? Number(invMatch.quantity ?? invMatch.quantityInStock ?? 0) : null
-        const rawQty = rawMatch ? Number(rawMatch.quantity ?? 0) : null
-
-        const requiredInInvUnit = invMatch
-          ? convertQuantityUnit(Number(ing.quantity || 0), ing.unit, invMatch.unit || ing.unit)
-          : 0
-        const requiredInRawUnit = rawMatch
-          ? convertQuantityUnit(Number(ing.quantity || 0), ing.unit, rawMatch.weightUnit || ing.unit)
-          : 0
-
-        const invDepleted = invMatch !== null && (invQty! <= 0 || invQty! < requiredInInvUnit)
-        const rawDepleted = rawMatch !== null && (rawQty! <= 0 || rawQty! < requiredInRawUnit)
-
-        // If tracked in RawMaterial or InventoryItem and depleted there
-        if ((rawMatch && rawDepleted) || (!rawMatch && invDepleted)) {
-          anyDepleted = true
-          break
-        }
-      }
-
-      if (!hasTrackedIngredient) continue
-
-      if (anyDepleted && item.isAvailable) {
+      if (evalResult.anyDepleted && item.isAvailable) {
         pendingUpdates.push(
           prisma.menuItem.update({
             where: { id: item.id },
@@ -377,12 +760,13 @@ export async function syncMenuAvailabilityFromInventory(
               metadata: {
                 ...meta,
                 autoDisabledByInventory: true,
+                missingIngredients: evalResult.missingIngredients,
                 autoDisabledAt: new Date().toISOString(),
               },
             },
           })
         )
-      } else if (!anyDepleted && !item.isAvailable && meta.autoDisabledByInventory) {
+      } else if (!evalResult.anyDepleted && !item.isAvailable && meta.autoDisabledByInventory) {
         pendingUpdates.push(
           prisma.menuItem.update({
             where: { id: item.id },
@@ -391,6 +775,7 @@ export async function syncMenuAvailabilityFromInventory(
               metadata: {
                 ...meta,
                 autoDisabledByInventory: false,
+                missingIngredients: [],
                 autoReenabledAt: new Date().toISOString(),
               },
             },
@@ -492,35 +877,7 @@ export async function deductStockForPreparedOrder(orderIdOrKey: string): Promise
     for (const item of order.items) {
       const dishName = item.itemName || item.menuItem?.name || 'Dish'
       const customRecipe = (item.menuItem?.metadata as any)?.recipe as RecipeIngredient[] | undefined
-      let recipe = getRecipeForDish(dishName, customRecipe)
-
-      // 3rd fallback: if dish itself matches an InventoryItem / RawMaterial (e.g. "Mineral Water", "Coke")
-      if (recipe.length === 0) {
-        const directInv = findMatchingInMap(
-          snapshot.invById,
-          snapshot.invByKey,
-          [],
-          { name: dishName }
-        )
-        const directRaw = findMatchingInMap(
-          snapshot.rawById,
-          snapshot.rawByKey,
-          [],
-          { name: dishName }
-        )
-        if (directInv || directRaw) {
-          recipe = [
-            {
-              inventoryItemId: directInv?.id,
-              rawMaterialId: directRaw?.id,
-              sku: directInv?.sku || directRaw?.sku,
-              ingredientName: directInv?.name || directRaw?.name || dishName,
-              quantity: 1,
-              unit: directInv?.unit || directRaw?.weightUnit || 'pcs',
-            },
-          ]
-        }
-      }
+      const recipe = resolveRecipeWithSnapshot(dishName, customRecipe, snapshot)
 
       const orderedQty = Math.max(1, Number(item.quantity) || 1)
 
@@ -743,6 +1100,7 @@ export async function deductStockForPreparedOrder(orderIdOrKey: string): Promise
     }
 
     invalidateInventoryLookupCache()
+    invalidateAllMenuCaches()
 
     // 6. Auto-mark any linked MenuItems as Out of Stock if ingredients ran out
     await syncMenuAvailabilityFromInventory(order.organizationId)

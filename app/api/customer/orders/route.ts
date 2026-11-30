@@ -19,6 +19,7 @@ import {
   validateAndClaimDineInTable,
   TableBookingConflictError,
 } from '@/api/services/tables.service'
+import { buildLiveBatchOrderIndex } from '@/lib/live-batch-manager'
 
 export const dynamic = 'force-dynamic'
 export const revalidate = 0
@@ -231,6 +232,7 @@ export async function GET(request: NextRequest) {
           vehicleNumber: true,
           notes: true,
           metadata: true,
+          preparedAt: true,
           createdAt: true,
           updatedAt: true,
           items: {
@@ -240,9 +242,20 @@ export async function GET(request: NextRequest) {
               quantity: true,
               basePrice: true,
               itemTotal: true,
+              preparationTimeMinutes: true,
               menuItem: {
-                select: { name: true },
+                select: { name: true, preparationTimeMinutes: true },
               },
+            },
+          },
+          kitchenTickets: {
+            orderBy: { createdAt: 'desc' },
+            take: 1,
+            select: {
+              status: true,
+              startedAt: true,
+              completedAt: true,
+              estimatedCompletionTime: true,
             },
           },
           table: {
@@ -427,6 +440,8 @@ export async function GET(request: NextRequest) {
         .catch((err) => console.warn('Could not auto-link orders to customerId:', err))
     }
 
+    const { serverTime, byOrderKey: liveBatchByOrderKey } = buildLiveBatchOrderIndex()
+
     const formattedOrders = orders.map((order) => {
       const totalVal = Number(order.total || order.totalAmount || 0)
       const rawStatus = String(order.status || '').toLowerCase().trim()
@@ -436,6 +451,7 @@ export async function GET(request: NextRequest) {
       const linkedBill = order.bill || order.tableBill
       const orderMeta = (order.metadata as Record<string, any>) || {}
       const billMeta = (linkedBill?.metadata as Record<string, any>) || {}
+      const latestTicket = order.kitchenTickets?.[0] || null
 
       const orderItemsFormatted = order.items.map((item) => ({
         id: item.id,
@@ -443,7 +459,32 @@ export async function GET(request: NextRequest) {
         quantity: item.quantity,
         price: Number(item.basePrice || 0),
         total: Number(item.itemTotal || 0),
+        prepTime: item.preparationTimeMinutes || item.menuItem?.preparationTimeMinutes || 15,
       }))
+
+      const estimatedPrepMinutes = orderItemsFormatted.reduce(
+        (maxMin, it) => Math.max(maxMin, Number(it.prepTime) || 15),
+        15
+      )
+
+      const liveBatch =
+        liveBatchByOrderKey.get(order.id) ||
+        liveBatchByOrderKey.get(order.orderNumber) ||
+        null
+
+      const isCookingStatus = ['preparing', 'cooking'].includes(rawStatus)
+      const rawStartedAt =
+        latestTicket?.startedAt ||
+        (orderMeta.cookingStartedAt ? new Date(orderMeta.cookingStartedAt) : null) ||
+        (liveBatch?.startedAt ? new Date(liveBatch.startedAt) : null) ||
+        (isCookingStatus ? order.updatedAt : null)
+
+      const cookingStartedAtIso = rawStartedAt ? new Date(rawStartedAt).toISOString() : null
+      const estimatedCompletionTimeIso = latestTicket?.estimatedCompletionTime
+        ? new Date(latestTicket.estimatedCompletionTime).toISOString()
+        : rawStartedAt
+        ? new Date(new Date(rawStartedAt).getTime() + estimatedPrepMinutes * 60_000).toISOString()
+        : null
 
       const billItemsFormatted =
         linkedBill?.items && linkedBill.items.length > 0
@@ -546,6 +587,11 @@ export async function GET(request: NextRequest) {
         billPaymentStatus: linkedBill?.paymentStatus || null,
         createdAt: order.createdAt,
         updatedAt: order.updatedAt,
+        preparedAt: order.preparedAt || latestTicket?.completedAt || null,
+        estimatedPrepMinutes,
+        cookingStartedAt: cookingStartedAtIso,
+        estimatedCompletionTime: estimatedCompletionTimeIso,
+        liveBatch,
         customerId: order.customerId || customerId,
         customerEmail: order.customer?.email || cleanEmail || null,
         tableId: order.tableId || null,
@@ -609,6 +655,7 @@ export async function GET(request: NextRequest) {
 
     return NextResponse.json({
       success: true,
+      serverTime,
       orders: formattedOrders,
       pagination: {
         page,

@@ -1,5 +1,7 @@
-import { NextRequest, NextResponse } from 'next/server'
+import { NextRequest, NextResponse, after } from 'next/server'
 import { prisma } from '@/lib/prisma'
+import { invalidateInventoryLookupCache, syncMenuAvailabilityFromInventory } from '@/lib/inventory-deduction'
+import { invalidateAllMenuCaches } from '@/lib/menu-cache'
 
 export async function GET(
   request: NextRequest,
@@ -76,6 +78,12 @@ export async function PUT(
       },
     })
 
+    invalidateInventoryLookupCache()
+    invalidateAllMenuCaches()
+    after(() => {
+      syncMenuAvailabilityFromInventory().catch(() => {})
+    })
+
     return NextResponse.json({ success: true, data: updated })
   } catch (error: any) {
     console.error('Failed to update item:', error)
@@ -118,6 +126,12 @@ export async function PATCH(
       },
     })
 
+    invalidateInventoryLookupCache()
+    invalidateAllMenuCaches()
+    after(() => {
+      syncMenuAvailabilityFromInventory().catch(() => {})
+    })
+
     return NextResponse.json({ success: true, data: updated })
   } catch (error: any) {
     console.error('Failed to patch item:', error)
@@ -142,6 +156,12 @@ export async function DELETE(
 
     await prisma.inventoryItem.delete({
       where: { id },
+    })
+
+    invalidateInventoryLookupCache()
+    invalidateAllMenuCaches()
+    after(() => {
+      syncMenuAvailabilityFromInventory().catch(() => {})
     })
 
     return NextResponse.json({ success: true, message: 'Item deleted successfully', id })

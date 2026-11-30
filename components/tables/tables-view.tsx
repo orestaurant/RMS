@@ -235,16 +235,18 @@ const TableCard = memo(function TableCard({
                   Take Order / Dish Menu
                 </DropdownMenuItem>
 
-                <DropdownMenuItem
-                  onClick={(e) => {
-                    e.stopPropagation()
-                    onAssignWaiter?.(table)
-                  }}
-                  className="gap-2 font-semibold text-blue-600 dark:text-blue-400 cursor-pointer"
-                >
-                  <UserCheck className="size-3.5" />
-                  Assign Waiter
-                </DropdownMenuItem>
+                {onAssignWaiter && (
+                  <DropdownMenuItem
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      onAssignWaiter(table)
+                    }}
+                    className="gap-2 font-semibold text-blue-600 dark:text-blue-400 cursor-pointer"
+                  >
+                    <UserCheck className="size-3.5" />
+                    Assign Waiter
+                  </DropdownMenuItem>
+                )}
 
                 <DropdownMenuItem
                   onClick={(e) => {
@@ -395,30 +397,46 @@ const TableCard = memo(function TableCard({
         {/* Waiter & time */}
         {table.waiter ? (
           <div
-            onClick={(e) => {
-              e.stopPropagation()
-              onAssignWaiter?.(table)
-            }}
-            className="flex items-center gap-1.5 mb-1.5 cursor-pointer group/w hover:opacity-80"
-            title="Click to change waiter"
+            onClick={
+              onAssignWaiter
+                ? (e) => {
+                    e.stopPropagation()
+                    onAssignWaiter(table)
+                  }
+                : undefined
+            }
+            className={cn(
+              'flex items-center gap-1.5 mb-1.5',
+              onAssignWaiter && 'cursor-pointer group/w hover:opacity-80'
+            )}
+            title={onAssignWaiter ? 'Click to change waiter' : undefined}
           >
             <div className="flex size-5 items-center justify-center rounded-full bg-primary/15 text-[9px] font-bold text-primary">
               {table.waiter.split(' ').map((w) => w[0]).join('')}
             </div>
-            <span className="text-xs text-muted-foreground font-medium group-hover/w:text-primary transition-colors">{table.waiter}</span>
+            <span
+              className={cn(
+                'text-xs text-muted-foreground font-medium',
+                onAssignWaiter && 'group-hover/w:text-primary transition-colors'
+              )}
+            >
+              {table.waiter}
+            </span>
           </div>
         ) : (
-          <button
-            onClick={(e) => {
-              e.stopPropagation()
-              onAssignWaiter?.(table)
-            }}
-            className="flex items-center gap-1 text-[11px] text-muted-foreground hover:text-primary mb-1.5 transition-colors cursor-pointer"
-            title="Assign Waiter to this table"
-          >
-            <UserCheck className="size-3" />
-            <span className="underline">+ Assign Waiter</span>
-          </button>
+          onAssignWaiter && (
+            <button
+              onClick={(e) => {
+                e.stopPropagation()
+                onAssignWaiter(table)
+              }}
+              className="flex items-center gap-1 text-[11px] text-muted-foreground hover:text-primary mb-1.5 transition-colors cursor-pointer"
+              title="Assign Waiter to this table"
+            >
+              <UserCheck className="size-3" />
+              <span className="underline">+ Assign Waiter</span>
+            </button>
+          )
         )}
 
         {normStatus === 'occupied' && table.occupiedSince && (
@@ -558,6 +576,15 @@ export function TablesView() {
   const restaurantName = auth?.restaurantName || 'RestoSphere'
   const isWaiter = (auth?.role || '').toLowerCase() === 'waiter'
   const role = auth?.role || 'WAITER'
+  const userRoleUpper = String(auth?.role || '').toUpperCase()
+  const canAssignWaiter = [
+    'SUPER_ADMIN',
+    'SUPERADMIN',
+    'ADMIN',
+    'MANAGER',
+    'RESTAURANT_OWNER',
+    'BRANCH_MANAGER',
+  ].includes(userRoleUpper)
 
   const [tables, setTables] = useState<TableData[]>(initialTables)
   const [loading, setLoading] = useState(initialTables.length === 0)
@@ -605,6 +632,7 @@ export function TablesView() {
   const [waitersLoading, setWaitersLoading] = useState(false)
 
   const handleOpenAssignWaiter = useCallback(async (tbl: TableData) => {
+    if (!canAssignWaiter) return
     setAssignTableTarget(tbl)
     setSelectedWaiterId(tbl.waiterId || '')
     setWaitersLoading(true)
@@ -629,10 +657,10 @@ export function TablesView() {
     } finally {
       setWaitersLoading(false)
     }
-  }, [branchId])
+  }, [branchId, canAssignWaiter])
 
   const handleSaveWaiterAssignment = async () => {
-    if (!assignTableTarget) return
+    if (!canAssignWaiter || !assignTableTarget) return
     setIsAssigning(true)
     const targetTableId = assignTableTarget.id
     const prevWaiter = assignTableTarget.waiter
@@ -1475,7 +1503,7 @@ export function TablesView() {
               onGenerateQR={handleOpenQR}
               onUpdateStatus={handleUpdateStatus}
               onGenerateBill={handleOpenBillModal}
-              onAssignWaiter={handleOpenAssignWaiter}
+              onAssignWaiter={canAssignWaiter ? handleOpenAssignWaiter : undefined}
               onDelete={handleRequestDeleteTable}
             />
           ))}
@@ -1570,7 +1598,8 @@ export function TablesView() {
       )}
 
       {/* Assign Waiter Modal */}
-      <Dialog open={!!assignTableTarget} onOpenChange={(open) => !open && setAssignTableTarget(null)}>
+      {canAssignWaiter && (
+        <Dialog open={!!assignTableTarget} onOpenChange={(open) => !open && setAssignTableTarget(null)}>
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
             <div className="flex items-center gap-2">
@@ -1631,6 +1660,7 @@ export function TablesView() {
           </div>
         </DialogContent>
       </Dialog>
+      )}
     </main>
   )
 }

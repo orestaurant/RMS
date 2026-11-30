@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect, useCallback, useRef } from 'react'
+import { useState, useEffect, useCallback, useRef, useMemo } from 'react'
 import jsQR from 'jsqr'
 import {
   Package,
@@ -23,6 +23,8 @@ import {
   ArrowUpDown,
   Filter,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   Camera,
   FlipHorizontal,
   Loader2,
@@ -186,6 +188,12 @@ export function RawMaterialsView({ initialRole }: RawMaterialsViewProps = {}) {
     inStockCount: 0,
   })
 
+  // Pagination
+  const [page, setPage] = useState(1)
+  const [limit, setLimit] = useState(10)
+  const [totalPages, setTotalPages] = useState(1)
+  const [totalFiltered, setTotalFiltered] = useState(0)
+
   // Filters
   const [search, setSearch] = useState('')
   const [debouncedSearch, setDebouncedSearch] = useState('')
@@ -196,6 +204,11 @@ export function RawMaterialsView({ initialRole }: RawMaterialsViewProps = {}) {
     const timer = setTimeout(() => setDebouncedSearch(search), 200)
     return () => clearTimeout(timer)
   }, [search])
+
+  // Reset to page 1 whenever search or filters change
+  useEffect(() => {
+    setPage(1)
+  }, [debouncedSearch, statusFilter, selectedVendorFilter, limit])
 
   // Feedback banner
   const [feedback, setFeedback] = useState<{
@@ -272,6 +285,8 @@ export function RawMaterialsView({ initialRole }: RawMaterialsViewProps = {}) {
       if (!isChef && selectedVendorFilter !== 'all') {
         params.set('vendorId', selectedVendorFilter)
       }
+      params.set('page', String(page))
+      params.set('limit', String(limit))
 
       const res = await fetch(`/api/inventory/raw-materials?${params.toString()}`, {
         cache: 'no-store',
@@ -282,6 +297,14 @@ export function RawMaterialsView({ initialRole }: RawMaterialsViewProps = {}) {
         setMaterials(json.data)
         if (json.stats) {
           setStats(json.stats)
+        }
+        if (json.meta) {
+          setTotalPages(json.meta.totalPages ?? 1)
+          setTotalFiltered(json.meta.total ?? 0)
+          // Clamp page if server returned fewer pages (e.g. after deleting items)
+          if (json.meta.page > json.meta.totalPages && json.meta.totalPages > 0) {
+            setPage(json.meta.totalPages)
+          }
         }
       }
     } catch (err: any) {
@@ -295,7 +318,7 @@ export function RawMaterialsView({ initialRole }: RawMaterialsViewProps = {}) {
         setRefreshing(false)
       }
     }
-  }, [debouncedSearch, statusFilter, selectedVendorFilter, isChef])
+  }, [debouncedSearch, statusFilter, selectedVendorFilter, isChef, page, limit])
 
   const matchesActiveFilters = useCallback(
     (item: RawMaterialItem) => {
@@ -374,7 +397,7 @@ export function RawMaterialsView({ initialRole }: RawMaterialsViewProps = {}) {
       window.addEventListener('focus', onFocusOrVisible)
     }
 
-    return () => {
+  return () => {
       clearInterval(interval)
       fetchAbortRef.current?.abort()
       if (typeof document !== 'undefined') {
@@ -836,6 +859,20 @@ export function RawMaterialsView({ initialRole }: RawMaterialsViewProps = {}) {
     setManualScanInput('')
     setIsScannerOpen(true)
   }
+
+  // Pagination page-number list (max 5 visible, with ellipsis gaps represented as -1)
+  const pageNumbers = useMemo(() => {
+    if (totalPages <= 7) return Array.from({ length: totalPages }, (_, i) => i + 1)
+    const pages: number[] = []
+    if (page <= 4) {
+      pages.push(1, 2, 3, 4, 5, -1, totalPages)
+    } else if (page >= totalPages - 3) {
+      pages.push(1, -1, totalPages - 4, totalPages - 3, totalPages - 2, totalPages - 1, totalPages)
+    } else {
+      pages.push(1, -1, page - 1, page, page + 1, -1, totalPages)
+    }
+    return pages
+  }, [page, totalPages])
 
   return (
     <div className="flex flex-1 flex-col gap-3.5 p-3.5 md:p-5 max-w-7xl mx-auto w-full">
@@ -1325,6 +1362,85 @@ export function RawMaterialsView({ initialRole }: RawMaterialsViewProps = {}) {
           </Table>
         </div>
       </Card>
+
+      {/* -- Pagination Controls -- */}
+      {!loading && totalFiltered > 0 && (
+        <div className="flex flex-col sm:flex-row items-center justify-between gap-3 px-1">
+          {/* Left: showing info + per-page selector */}
+          <div className="flex items-center gap-3 text-xs text-muted-foreground">
+            <span>
+              Showing{' '}
+              <span className="font-semibold text-foreground">
+                {Math.min((page - 1) * limit + 1, totalFiltered)}�{Math.min(page * limit, totalFiltered)}
+              </span>{' '}
+              of{' '}
+              <span className="font-semibold text-foreground">{totalFiltered}</span>{' '}
+              {totalFiltered === 1 ? 'item' : 'items'}
+            </span>
+            <div className="flex items-center gap-1.5">
+              <span className="hidden sm:inline">Rows:</span>
+              <select
+                value={limit}
+                onChange={(e) => setLimit(Number(e.target.value))}
+                aria-label="Rows per page"
+                className="h-7 px-2 rounded-md border border-input bg-background text-xs font-medium focus:outline-hidden focus:ring-1 focus:ring-ring"
+              >
+                {[10, 20, 50].map((n) => (
+                  <option key={n} value={n}>{n}</option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          {/* Right: page navigation */}
+          {totalPages > 1 && (
+            <div className="flex items-center gap-1">
+              <Button
+                variant="outline"
+                size="icon"
+                className="size-7"
+                onClick={() => setPage((p) => Math.max(1, p - 1))}
+                disabled={page <= 1}
+                aria-label="Previous page"
+              >
+                <ChevronLeft className="size-3.5" />
+              </Button>
+
+              {pageNumbers.map((n, idx) =>
+                n === -1 ? (
+                  <span key={`ellipsis-${idx}`} className="px-1 text-xs text-muted-foreground select-none">�</span>
+                ) : (
+                  <Button
+                    key={n}
+                    variant={n === page ? 'default' : 'outline'}
+                    size="icon"
+                    className={cn(
+                      'size-7 text-xs font-semibold',
+                      n === page && 'bg-orange-600 hover:bg-orange-700 text-white border-transparent'
+                    )}
+                    onClick={() => setPage(n)}
+                    aria-label={`Page ${n}`}
+                    aria-current={n === page ? 'page' : undefined}
+                  >
+                    {n}
+                  </Button>
+                )
+              )}
+
+              <Button
+                variant="outline"
+                size="icon"
+                className="size-7"
+                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                disabled={page >= totalPages}
+                aria-label="Next page"
+              >
+                <ChevronRight className="size-3.5" />
+              </Button>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* ADD RAW MATERIAL MODAL */}
       {!isChef && (
