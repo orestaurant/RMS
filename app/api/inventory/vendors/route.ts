@@ -1,14 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server'
 import bcrypt from 'bcryptjs'
 import prisma from '@/lib/prisma'
-import { SESSION_COOKIE_NAME, verifyJWT, normalizeRole } from '@/lib/auth'
+import { getAdminTokenFromRequest, verifyJWT, normalizeRole } from '@/lib/auth'
 
 export const dynamic = 'force-dynamic'
 
 const ALLOWED_VENDOR_ROLES = new Set(['ADMIN', 'SUPER_ADMIN', 'SUPERADMIN', 'INVENTORY_MANAGER', 'CHEF'])
 
 async function getAuthorizedSession(request: NextRequest): Promise<{ role: string; organizationId?: string | null } | null> {
-  const token = request.cookies.get(SESSION_COOKIE_NAME)?.value
+  const token = getAdminTokenFromRequest(request)
   const session = token ? await verifyJWT(token).catch(() => null) : null
   const role = normalizeRole(session?.role)
   if (!role) return { role: 'ADMIN', organizationId: null } // fallback for local/mock sessions if no cookie

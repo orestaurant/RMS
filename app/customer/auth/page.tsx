@@ -27,7 +27,7 @@ import { Label } from '@/components/ui/label'
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { clearAuthCache } from '@/hooks/useAuthContext'
+import { clearAuthCache, seedAuthCache } from '@/hooks/useAuthContext'
 
 interface CustomerAuthPageProps {
   initialTab?: 'guest' | 'signin' | 'register'
@@ -121,6 +121,19 @@ function CustomerAuthContent({ initialTab = 'guest' }: CustomerAuthPageProps) {
         return
       }
 
+      if (data.customer) {
+        seedAuthCache(
+          {
+            id: data.customer.id,
+            name: data.customer.name || nameClean,
+            email: data.customer.email || '',
+            role: 'CUSTOMER',
+          },
+          data.token,
+          'customer'
+        )
+      }
+
       // Persist in localStorage for instant multi-guest table awareness
       if (typeof window !== 'undefined') {
         localStorage.setItem('rms_customer_name', data.customer?.name || nameClean)
@@ -165,6 +178,19 @@ function CustomerAuthContent({ initialTab = 'guest' }: CustomerAuthPageProps) {
         setLoginErrorCode(data.code || null)
         setLoginLoading(false)
         return
+      }
+
+      if (data.customer) {
+        seedAuthCache(
+          {
+            id: data.customer.id,
+            name: data.customer.name || 'Customer',
+            email: data.customer.email || loginEmail,
+            role: 'CUSTOMER',
+          },
+          data.token,
+          'customer'
+        )
       }
 
       if (typeof window !== 'undefined' && data.customer) {
@@ -214,6 +240,19 @@ function CustomerAuthContent({ initialTab = 'guest' }: CustomerAuthPageProps) {
         setRegError(data.message || 'Registration failed.')
         setRegLoading(false)
         return
+      }
+
+      if (data.customer) {
+        seedAuthCache(
+          {
+            id: data.customer.id,
+            name: data.customer.name || regName,
+            email: data.customer.email || regEmail,
+            role: 'CUSTOMER',
+          },
+          data.token,
+          'customer'
+        )
       }
 
       if (typeof window !== 'undefined' && data.customer) {

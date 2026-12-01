@@ -77,6 +77,7 @@ export async function POST(request: NextRequest) {
     const response = NextResponse.json({
       success: true,
       message: 'Guest session created successfully.',
+      token,
       customer: {
         id: customer.id,
         name: customer.firstName || cleanName,

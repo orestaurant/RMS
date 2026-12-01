@@ -19,7 +19,7 @@ import { deductStockForPreparedOrder } from '@/lib/inventory-deduction'
 import { startLiveBatch } from '@/lib/live-batch-manager'
 import { syncCustomerOrderStats } from '@/lib/customer-stats'
 import { removeOrderNotifications } from '@/lib/notifications-store'
-import { verifyJWT, SESSION_COOKIE_NAME } from '@/lib/auth'
+import { verifyJWT, getAdminTokenFromRequest } from '@/lib/auth'
 
 // Valid status transitions state machine
 const ALLOWED_TRANSITIONS: Record<string, string[]> = {
@@ -94,7 +94,7 @@ export async function PATCH(
 
     // RBAC: Waiters can only accept orders ('accepted'/'confirmed') or mark them served ('served'/'completed').
     // Transitioning to 'cooking'/'preparing' or 'ready' is strictly reserved for Chef & Admins.
-    const authCookie = request.cookies.get(SESSION_COOKIE_NAME)?.value
+    const authCookie = getAdminTokenFromRequest(request)
     let requesterRole = ''
     if (authCookie) {
       try {

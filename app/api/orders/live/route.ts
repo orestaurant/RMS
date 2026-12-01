@@ -15,7 +15,7 @@ import {
 } from '@/lib/kds-utils'
 import { getCachedBranchMeta, setCachedBranchMeta } from '@/lib/dashboard-cache'
 import { getCustomerSession } from '@/lib/customer-auth'
-import { verifyJWT, SESSION_COOKIE_NAME } from '@/lib/auth'
+import { verifyJWT, getAdminTokenFromRequest } from '@/lib/auth'
 import { startOfDay } from 'date-fns'
 import { OrderStatusEnum } from '@prisma/client'
 
@@ -82,7 +82,7 @@ export async function GET(request: NextRequest) {
     }
 
     if (!customerId && !isCustomer) {
-      const adminCookie = request.cookies.get(SESSION_COOKIE_NAME)?.value
+      const adminCookie = getAdminTokenFromRequest(request)
       if (adminCookie) {
         const payload = await verifyJWT(adminCookie)
         const roleUpper = String(payload?.role || '').toUpperCase().trim()

@@ -2,7 +2,6 @@ import { NextRequest, NextResponse } from 'next/server'
 import bcrypt from 'bcryptjs'
 import prisma from '@/lib/prisma'
 import { signCustomerToken, CUSTOMER_SESSION_COOKIE } from '@/lib/customer-auth'
-import { SESSION_COOKIE_NAME } from '@/lib/auth'
 
 export async function POST(request: NextRequest) {
   try {
@@ -110,6 +109,7 @@ export async function POST(request: NextRequest) {
         success: true,
         message: 'Registration successful',
         redirect: '/customer-dashboard',
+        token,
         customer: {
           id: customer.id,
           name: customer.name,
@@ -135,18 +135,6 @@ export async function POST(request: NextRequest) {
       sameSite: 'lax',
       path: '/',
       maxAge: 60 * 60 * 24 * 7, // 7 days
-    })
-
-    // Clear any prior admin session cookie to prevent cross-account bleed
-    response.cookies.set({
-      name: SESSION_COOKIE_NAME,
-      value: '',
-      httpOnly: true,
-      secure: process.env.NODE_ENV === 'production',
-      sameSite: 'lax',
-      path: '/',
-      maxAge: 0,
-      expires: new Date(0),
     })
 
     return response

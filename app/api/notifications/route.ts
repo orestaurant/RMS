@@ -5,7 +5,7 @@
 
 import { NextRequest, NextResponse } from 'next/server'
 import { getCustomerSession } from '@/lib/customer-auth'
-import { verifyJWT, SESSION_COOKIE_NAME } from '@/lib/auth'
+import { verifyJWT, getAdminTokenFromRequest } from '@/lib/auth'
 import {
   notifyOrderPrepared,
   createPersistentNotification,
@@ -57,7 +57,7 @@ async function resolveRequesterContext(request: NextRequest): Promise<{
 
   // 2. Always verify staff/admin JWT BEFORE checking customer cookies so a leftover
   // customer cookie in the same browser never hides Waiter/Staff alerts.
-  const staffCookie = request.cookies.get(SESSION_COOKIE_NAME)?.value
+  const staffCookie = getAdminTokenFromRequest(request)
   if (staffCookie) {
     const payload = await verifyJWT(staffCookie)
     const roleUpper = String(payload?.role || '').toUpperCase().trim()

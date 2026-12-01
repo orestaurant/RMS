@@ -11,7 +11,7 @@ import {
 } from '@/lib/kds-utils'
 import { deductStockForPreparedOrder } from '@/lib/inventory-deduction'
 import { startLiveBatch } from '@/lib/live-batch-manager'
-import { verifyJWT, SESSION_COOKIE_NAME } from '@/lib/auth'
+import { verifyJWT, getAdminTokenFromRequest } from '@/lib/auth'
 import {
   notifyOrderPrepared,
   markOrderPreparedNotificationsRead,
@@ -33,7 +33,7 @@ export async function PATCH(
 
     // RBAC: Waiters can only accept orders ('accepted') or mark them served ('served').
     // Starting cooking ('cooking') or marking ready ('ready') is strictly reserved for Chef & Admins.
-    const authCookie = request.cookies.get(SESSION_COOKIE_NAME)?.value
+    const authCookie = getAdminTokenFromRequest(request)
     let requesterRole = ''
     if (authCookie) {
       try {

@@ -3,6 +3,18 @@ import { NextRequest } from 'next/server'
 
 export const CUSTOMER_SESSION_COOKIE = 'customer_session'
 export const REVIEW_SESSION_COOKIE = 'resto_review_session'
+const WINDOW_SESSION_HEADER = 'x-rms-session'
+const WINDOW_SESSION_TYPE_HEADER = 'x-rms-session-type'
+
+export function getCustomerTokenFromRequest(request: NextRequest): string | null {
+  const windowToken = request.headers.get(WINDOW_SESSION_HEADER)
+  if (windowToken) {
+    const sessionType = request.headers.get(WINDOW_SESSION_TYPE_HEADER)
+    if (sessionType === 'staff') return null
+    return windowToken
+  }
+  return request.cookies.get(CUSTOMER_SESSION_COOKIE)?.value || null
+}
 
 export interface CustomerJWTPayload {
   customerId: string
@@ -49,7 +61,7 @@ export async function verifyCustomerToken(token: string): Promise<CustomerJWTPay
 }
 
 export async function getCustomerSession(request: NextRequest): Promise<CustomerJWTPayload | null> {
-  const token = request.cookies.get(CUSTOMER_SESSION_COOKIE)?.value
+  const token = getCustomerTokenFromRequest(request)
   if (!token) return null
   return verifyCustomerToken(token)
 }

@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import prisma from '@/lib/prisma'
 import { OrderStatusEnum, PaymentStatusEnum, Prisma } from '@prisma/client'
 import { getCustomerSession } from '@/lib/customer-auth'
-import { verifyJWT, SESSION_COOKIE_NAME } from '@/lib/auth'
+import { verifyJWT, getAdminTokenFromRequest } from '@/lib/auth'
 import {
   registerActiveLiveOrder,
   getKitchenStation,
@@ -43,7 +43,7 @@ export async function GET(request: NextRequest) {
 
     // 2. Fallback to admin/user session cookie if logged in through unified auth
     if (!customerId) {
-      const adminCookie = request.cookies.get(SESSION_COOKIE_NAME)?.value
+      const adminCookie = getAdminTokenFromRequest(request)
       if (adminCookie) {
         const payload = await verifyJWT(adminCookie)
         if (payload?.userId) {

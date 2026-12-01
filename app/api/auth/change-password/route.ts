@@ -6,8 +6,8 @@
 import { NextRequest, NextResponse } from 'next/server'
 import bcrypt from 'bcryptjs'
 import prisma from '@/lib/prisma'
-import { verifyJWT, SESSION_COOKIE_NAME } from '@/lib/auth'
-import { verifyCustomerToken, CUSTOMER_SESSION_COOKIE } from '@/lib/customer-auth'
+import { verifyJWT, getAdminTokenFromRequest } from '@/lib/auth'
+import { verifyCustomerToken, getCustomerTokenFromRequest } from '@/lib/customer-auth'
 import { getMockAuthContext } from '@/api/middleware/auth'
 
 export async function POST(request: NextRequest) {
@@ -68,8 +68,8 @@ export async function POST(request: NextRequest) {
     }
 
     // Resolve Authenticated User Identity
-    const adminSessionCookie = request.cookies.get(SESSION_COOKIE_NAME)?.value
-    const customerSessionCookie = request.cookies.get(CUSTOMER_SESSION_COOKIE)?.value
+    const adminSessionCookie = getAdminTokenFromRequest(request)
+    const customerSessionCookie = getCustomerTokenFromRequest(request)
     const authHeader = request.headers.get('authorization')
     const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : null
 

@@ -1,6 +1,6 @@
 'use client'
 
-import { useState } from 'react'
+import { useState, useEffect } from 'react'
 import Link from 'next/link'
 import { usePathname, useRouter } from 'next/navigation'
 import {
@@ -71,15 +71,65 @@ export function AppSidebar() {
   // Real-time badge counts from PostgreSQL via Prisma (customer-isolated when role is CUSTOMER)
   const { data: counts } = useSidebarCounts(auth?.branchId || null, isCustomer ? (auth?.id || 'customer') : null)
 
+  // Per-window client-side RBAC route guard (uses this window's isolated auth context)
+  useEffect(() => {
+    if (loading || !auth?.role || !pathname) return
+    const p = pathname
+    if (isCustomer) {
+      const allowedCustomer =
+        p === '/customer-dashboard' ||
+        p.startsWith('/customer-dashboard/') ||
+        p === '/customer-orders' ||
+        p.startsWith('/customer-orders/') ||
+        p === '/orders' ||
+        p.startsWith('/orders/')
+      if (!allowedCustomer) {
+        router.replace('/customer-dashboard')
+      }
+      return
+    }
+    if (isDJ) {
+      const restricted =
+        p === '/dashboard' ||
+        p === '/settings' || p.startsWith('/settings/') ||
+        p === '/dashboard/settings' || p.startsWith('/dashboard/settings/') ||
+        p === '/staff' || p.startsWith('/staff/') ||
+        p === '/pos' || p.startsWith('/pos/') ||
+        p === '/inventory' || p.startsWith('/inventory/') ||
+        p === '/inventory-manager' || p.startsWith('/inventory-manager/') ||
+        p === '/vendor' || p.startsWith('/vendor/') ||
+        p === '/analytics' || p.startsWith('/analytics/') ||
+        p === '/billing' || p.startsWith('/billing/') ||
+        p === '/crm' || p.startsWith('/crm/') ||
+        p === '/kitchen' || p.startsWith('/kitchen/') ||
+        p === '/tables' || p.startsWith('/tables/') ||
+        p === '/reservations' || p.startsWith('/reservations/')
+      if (restricted) router.replace('/dj')
+      return
+    }
+    if (isWaiter || isChef) {
+      const fallback = isChef ? '/kitchen' : '/tables'
+      const restricted =
+        p === '/dashboard' ||
+        p === '/settings' || p.startsWith('/settings/') ||
+        p === '/dashboard/settings' || p.startsWith('/dashboard/settings/') ||
+        p === '/staff' || p.startsWith('/staff/') ||
+        p === '/pos' || p.startsWith('/pos/') ||
+        (isWaiter && (p === '/inventory' || p.startsWith('/inventory/'))) ||
+        p === '/analytics' || p.startsWith('/analytics/') ||
+        p === '/crm' || p.startsWith('/crm/') ||
+        p === '/dj' || p.startsWith('/dj/') ||
+        p === '/dashboard/dj' || p.startsWith('/dashboard/dj/')
+      if (restricted) router.replace(fallback)
+    }
+  }, [loading, auth?.role, pathname, isCustomer, isDJ, isWaiter, isChef, router])
+
   const handleLogout = async () => {
     try {
       setLoggingOut(true)
       clearAuthCache()
       if (isCustomer) {
-        await Promise.allSettled([
-          fetch('/api/customer/auth/logout', { method: 'POST' }),
-          fetch('/api/auth/logout', { method: 'POST' }),
-        ])
+        await fetch('/api/customer/auth/logout', { method: 'POST' })
         router.refresh()
         window.location.href = '/customer/login'
       } else {

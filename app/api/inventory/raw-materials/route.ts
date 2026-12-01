@@ -8,7 +8,7 @@ import {
   invalidateInventoryLookupCache,
   syncMenuAvailabilityFromInventory,
 } from '@/lib/inventory-deduction'
-import { SESSION_COOKIE_NAME, verifyJWT, normalizeRole } from '@/lib/auth'
+import { getAdminTokenFromRequest, verifyJWT, normalizeRole } from '@/lib/auth'
 
 export const dynamic = 'force-dynamic'
 
@@ -36,7 +36,7 @@ const RAW_MATERIAL_LIST_SELECT = {
 } as const
 
 async function getRequestRole(request: NextRequest): Promise<string> {
-  const token = request.cookies.get(SESSION_COOKIE_NAME)?.value
+  const token = getAdminTokenFromRequest(request)
   const session = token ? await verifyJWT(token).catch(() => null) : null
   return normalizeRole(session?.role)
 }

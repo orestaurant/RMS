@@ -1,6 +1,6 @@
 import { NextRequest } from 'next/server'
 import prisma from '@/lib/prisma'
-import { verifyJWT, SESSION_COOKIE_NAME } from '@/lib/auth'
+import { verifyJWT, getAdminTokenFromRequest } from '@/lib/auth'
 
 export interface AdminAuthContext {
   userId: string
@@ -32,7 +32,7 @@ export async function authenticateAdmin(
   request: NextRequest
 ): Promise<{ auth: AdminAuthContext | null; errorResponse?: { message: string; status: number } }> {
   try {
-    const token = request.cookies.get(SESSION_COOKIE_NAME)?.value
+    const token = getAdminTokenFromRequest(request)
     const authHeader = request.headers.get('authorization')
     const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.substring(7) : null
     const sessionToken = token || bearerToken

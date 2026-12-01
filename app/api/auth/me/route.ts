@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import prisma from '@/lib/prisma'
-import { verifyJWT, SESSION_COOKIE_NAME } from '@/lib/auth'
-import { verifyCustomerToken, CUSTOMER_SESSION_COOKIE } from '@/lib/customer-auth'
+import { verifyJWT, getAdminTokenFromRequest } from '@/lib/auth'
+import { verifyCustomerToken, getCustomerTokenFromRequest } from '@/lib/customer-auth'
 import { getCachedAuthMe, setCachedAuthMe } from '@/lib/dashboard-cache'
 
 export const dynamic = 'force-dynamic'
@@ -15,8 +15,8 @@ const NO_CACHE_HEADERS = {
 
 export async function GET(request: NextRequest) {
   try {
-    const adminSessionCookie = request.cookies.get(SESSION_COOKIE_NAME)?.value
-    const customerSessionCookie = request.cookies.get(CUSTOMER_SESSION_COOKIE)?.value
+    const adminSessionCookie = getAdminTokenFromRequest(request)
+    const customerSessionCookie = getCustomerTokenFromRequest(request)
 
     if (!adminSessionCookie && !customerSessionCookie) {
       return NextResponse.json(

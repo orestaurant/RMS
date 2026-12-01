@@ -6,7 +6,7 @@
 
 import { NextRequest, NextResponse } from 'next/server'
 import prisma from '@/lib/prisma'
-import { verifyJWT, SESSION_COOKIE_NAME } from '@/lib/auth'
+import { verifyJWT, getAdminTokenFromRequest } from '@/lib/auth'
 
 export async function PATCH(
   request: NextRequest,
@@ -107,7 +107,7 @@ export async function PATCH(
       }
     }
     if (!finalWaiterId) {
-      const sessionToken = request.cookies.get(SESSION_COOKIE_NAME)?.value
+      const sessionToken = getAdminTokenFromRequest(request)
       if (sessionToken) {
         const payload = await verifyJWT(sessionToken)
         if (payload?.userId) {

@@ -15,7 +15,7 @@ import {
   setCachedBranchMeta,
 } from '@/lib/dashboard-cache'
 import { getCustomerSession } from '@/lib/customer-auth'
-import { verifyJWT, SESSION_COOKIE_NAME } from '@/lib/auth'
+import { verifyJWT, getAdminTokenFromRequest } from '@/lib/auth'
 
 const STAFF_ROLES = new Set([
   'SUPER_ADMIN',
@@ -53,7 +53,7 @@ export async function GET(request: NextRequest): Promise<NextResponse<ApiRespons
       } else if (customerSession?.role === 'CUSTOMER') {
         isCustomer = true
       } else {
-        const adminCookie = request.cookies.get(SESSION_COOKIE_NAME)?.value
+        const adminCookie = getAdminTokenFromRequest(request)
         if (adminCookie) {
           const payload = await verifyJWT(adminCookie)
           const roleUpper = String(payload?.role || '').toUpperCase().trim()

@@ -20,7 +20,7 @@ import {
 } from '@/lib/dashboard-cache'
 import { invalidatePOSTablesCache } from '@/lib/pos-cache'
 import { getCustomerSession } from '@/lib/customer-auth'
-import { verifyJWT, SESSION_COOKIE_NAME } from '@/lib/auth'
+import { verifyJWT, getAdminTokenFromRequest } from '@/lib/auth'
 import { isCustomerFirstOrder } from '@/lib/customer-stats'
 import { createPersistentNotification } from '@/lib/notifications-store'
 import { normalizePhoneForStorage } from '@/lib/phone'
@@ -315,7 +315,7 @@ export async function POST(request: NextRequest) {
     } = body
 
     // Determine caller identity: only verified staff POS requests can add orders to already occupied tables
-    const adminSessionToken = request.cookies.get(SESSION_COOKIE_NAME)?.value
+    const adminSessionToken = getAdminTokenFromRequest(request)
     const [customerSession, staffSession] = await Promise.all([
       getCustomerSession(request),
       adminSessionToken ? verifyJWT(adminSessionToken) : Promise.resolve(null),

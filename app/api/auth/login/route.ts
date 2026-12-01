@@ -2,7 +2,6 @@ import { NextRequest, NextResponse } from 'next/server'
 import bcrypt from 'bcryptjs'
 import prisma from '@/lib/prisma'
 import { signJWT, SESSION_COOKIE_NAME } from '@/lib/auth'
-import { CUSTOMER_SESSION_COOKIE } from '@/lib/customer-auth'
 import { invalidateAdminAuthCache } from '@/lib/admin-auth'
 import { invalidateAuthMeCache } from '@/lib/dashboard-cache'
 
@@ -121,6 +120,7 @@ export async function POST(request: NextRequest) {
       {
         success: true,
         redirect: redirectUrl,
+        token,
         user: {
           id: user.id,
           name: finalUserName,
@@ -137,7 +137,7 @@ export async function POST(request: NextRequest) {
       }
     )
 
-    // Set secure httpOnly admin session cookie
+    // Set secure httpOnly admin session cookie (without wiping customer_session so other windows stay isolated)
     response.cookies.set({
       name: SESSION_COOKIE_NAME,
       value: token,
@@ -146,18 +146,6 @@ export async function POST(request: NextRequest) {
       sameSite: 'lax',
       path: '/',
       maxAge: 60 * 60 * 24 * 7, // 7 days
-    })
-
-    // Wipe any existing customer cookie to prevent session bleed
-    response.cookies.set({
-      name: CUSTOMER_SESSION_COOKIE,
-      value: '',
-      httpOnly: true,
-      secure: process.env.NODE_ENV === 'production',
-      sameSite: 'lax',
-      path: '/',
-      maxAge: 0,
-      expires: new Date(0),
     })
 
     return response

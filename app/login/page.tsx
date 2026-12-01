@@ -80,9 +80,9 @@ export default function LoginPage() {
         return
       }
 
-      // Pre-seed auth cache for instant 0ms dashboard load
+      // Pre-seed per-window auth cache + token for instant 0ms dashboard load
       if (data.user) {
-        seedAuthCache(data.user)
+        seedAuthCache(data.user, data.token, 'staff')
       }
 
       // Success: full navigation to dashboard

@@ -46,18 +46,14 @@ export async function middleware(request: NextRequest) {
   const defaultAuthRedirect = isDJ ? '/dj' : isWaiter ? '/tables' : isChef ? '/kitchen' : '/dashboard'
 
   // 1. Customer Auth Pages (/customer/auth, /customer/login, /customer/register)
-  // Must ALWAYS be presented as the independent Customer & Guest Portal sign-in / registration
+  // Always present the independent Customer & Guest Portal sign-in / registration
+  // so multiple browser windows can sign into different customer accounts independently.
   const isCustomerAuthRoute =
     pathname === '/customer/auth' ||
     pathname === '/customer/login' ||
     pathname === '/customer/register'
 
   if (isCustomerAuthRoute) {
-    // Only redirect if customer is ALREADY authenticated with a customer session
-    if (customerAuth) {
-      return NextResponse.redirect(new URL('/customer-dashboard', request.url))
-    }
-    // Never hijack with staff session — present the independent customer sign-in portal
     return NextResponse.next()
   }
 
@@ -87,84 +83,15 @@ export async function middleware(request: NextRequest) {
   }
 
   // 3. Staff & Admin Sign In Page (/login)
+  // Always present the login portal so additional windows can log in as different staff roles.
   if (pathname === '/login') {
-    // If staff is already logged in, redirect to staff dashboard
-    if (isAdminStaff) {
-      return NextResponse.redirect(new URL(defaultAuthRedirect, request.url))
-    }
-    // Present the independent Staff & Admin Sign In portal
     return NextResponse.next()
   }
 
-  // 4. Waiter, Chef & DJ Role Route Security
-  if (isDJ) {
-    if (pathname === '/dashboard' || pathname === '/dashboard/') {
-      return NextResponse.redirect(new URL('/dj', request.url))
-    }
-    const isRestrictedForDJ =
-      pathname === '/settings' ||
-      pathname.startsWith('/settings/') ||
-      pathname === '/dashboard/settings' ||
-      pathname.startsWith('/dashboard/settings/') ||
-      pathname === '/staff' ||
-      pathname.startsWith('/staff/') ||
-      pathname === '/pos' ||
-      pathname.startsWith('/pos/') ||
-      pathname === '/inventory' ||
-      pathname.startsWith('/inventory/') ||
-      pathname === '/inventory-manager' ||
-      pathname.startsWith('/inventory-manager/') ||
-      pathname === '/vendor' ||
-      pathname.startsWith('/vendor/') ||
-      pathname === '/analytics' ||
-      pathname.startsWith('/analytics/') ||
-      pathname === '/billing' ||
-      pathname.startsWith('/billing/') ||
-      pathname === '/crm' ||
-      pathname.startsWith('/crm/') ||
-      pathname === '/kitchen' ||
-      pathname.startsWith('/kitchen/') ||
-      pathname === '/tables' ||
-      pathname.startsWith('/tables/') ||
-      pathname === '/reservations' ||
-      pathname.startsWith('/reservations/')
-
-    if (isRestrictedForDJ) {
-      return NextResponse.redirect(new URL('/dj', request.url))
-    }
-  }
-
-  if (isWaiter || isChef) {
-    const fallbackRoute = isChef ? '/kitchen' : '/tables'
-    if (pathname === '/dashboard' || pathname === '/dashboard/') {
-      return NextResponse.redirect(new URL(fallbackRoute, request.url))
-    }
-
-    const isRestricted =
-      pathname === '/settings' ||
-      pathname.startsWith('/settings/') ||
-      pathname === '/dashboard/settings' ||
-      pathname.startsWith('/dashboard/settings/') ||
-      pathname === '/staff' ||
-      pathname.startsWith('/staff/') ||
-      pathname === '/pos' ||
-      pathname.startsWith('/pos/') ||
-      (isWaiter && (pathname === '/inventory' || pathname.startsWith('/inventory/'))) ||
-      pathname === '/analytics' ||
-      pathname.startsWith('/analytics/') ||
-      pathname === '/crm' ||
-      pathname.startsWith('/crm/') ||
-      pathname === '/dj' ||
-      pathname.startsWith('/dj/') ||
-      pathname === '/dashboard/dj' ||
-      pathname.startsWith('/dashboard/dj/')
-
-    if (isRestricted) {
-      return NextResponse.redirect(new URL(fallbackRoute, request.url))
-    }
-  }
-
-  // 4b. Dedicated DJ Dashboard Route Access (/dj, /dashboard/dj)
+  // 4. Dedicated DJ Dashboard Route Access (/dj, /dashboard/dj)
+  // Authentication is verified at the edge; fine-grained staff role routing is enforced
+  // per-window on the client (using sessionStorage-isolated tokens) so different windows
+  // logged into different staff roles never redirect each other on refresh.
   const isDjRoute =
     pathname === '/dj' ||
     pathname.startsWith('/dj/') ||
@@ -177,12 +104,6 @@ export async function middleware(request: NextRequest) {
     }
     if (!isAdminStaff) {
       return NextResponse.redirect(new URL('/login', request.url))
-    }
-    const canAccessDj =
-      isDJ ||
-      ['ADMIN', 'SUPER_ADMIN', 'SUPERADMIN', 'RESTAURANT_OWNER', 'BRANCH_MANAGER'].includes(roleUpper)
-    if (!canAccessDj) {
-      return NextResponse.redirect(new URL(defaultAuthRedirect, request.url))
     }
     if (pathname === '/dashboard/dj' || pathname.startsWith('/dashboard/dj/')) {
       return NextResponse.redirect(new URL('/dj', request.url))

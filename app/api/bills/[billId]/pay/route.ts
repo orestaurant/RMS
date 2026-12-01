@@ -8,7 +8,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import prisma from '@/lib/prisma'
 import { addNotification, removeBillRequestNotifications } from '@/lib/notifications-store'
 import { logCommunication } from '@/lib/communication-ledger'
-import { verifyJWT, SESSION_COOKIE_NAME } from '@/lib/auth'
+import { verifyJWT, getAdminTokenFromRequest } from '@/lib/auth'
 import { syncCustomerOrderStats } from '@/lib/customer-stats'
 import { invalidatePOSTablesCache } from '@/lib/pos-cache'
 import { normalizePhoneForStorage } from '@/lib/phone'
@@ -79,7 +79,7 @@ export async function POST(
     // Determine waiter to credit tip to
     let finalWaiterId = existing.waiterId
     if (!finalWaiterId && tipAmount > 0) {
-      const sessionToken = request.cookies.get(SESSION_COOKIE_NAME)?.value
+      const sessionToken = getAdminTokenFromRequest(request)
       if (sessionToken) {
         const payload = await verifyJWT(sessionToken)
         if (payload?.userId) {

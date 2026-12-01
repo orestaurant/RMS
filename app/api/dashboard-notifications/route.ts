@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import prisma from '@/lib/prisma'
-import { verifyJWT, SESSION_COOKIE_NAME } from '@/lib/auth'
+import { verifyJWT, getAdminTokenFromRequest } from '@/lib/auth'
 import {
   convertQuantityUnit,
   invalidateInventoryLookupCache,
@@ -27,7 +27,7 @@ export async function GET(request: NextRequest) {
 
     // Attempt to identify authenticated user from cookie if params not passed
     let sessionUser: any = null
-    const token = request.cookies.get(SESSION_COOKIE_NAME)?.value
+    const token = getAdminTokenFromRequest(request)
     if (token) {
       sessionUser = await verifyJWT(token).catch(() => null)
     }
@@ -159,7 +159,7 @@ export async function POST(request: NextRequest) {
 
     // Attempt to identify authenticated session
     let sessionUser: any = null
-    const token = request.cookies.get(SESSION_COOKIE_NAME)?.value
+    const token = getAdminTokenFromRequest(request)
     if (token) {
       sessionUser = await verifyJWT(token).catch(() => null)
     }
@@ -810,7 +810,7 @@ const MANAGER_DELETE_ROLES = new Set(['INVENTORY_MANAGER', 'ADMIN', 'SUPER_ADMIN
 
 export async function DELETE(request: NextRequest) {
   try {
-    const token = request.cookies.get(SESSION_COOKIE_NAME)?.value
+    const token = getAdminTokenFromRequest(request)
     const sessionUser = token ? await verifyJWT(token).catch(() => null) : null
     const sessionRole = sessionUser?.role ? String(sessionUser.role).toUpperCase().trim() : ''
 
