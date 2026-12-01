@@ -498,7 +498,7 @@ const KitchenOrderCard = React.memo(function KitchenOrderCard({
                 !matchingBatch.isLocked ? 'border-amber-500 text-amber-500' : 'border-destructive text-destructive'
               )}
             >
-              {!matchingBatch.isLocked ? `${matchingBatch.remainingSeconds}s window` : '20s Expired'}
+              {!matchingBatch.isLocked ? `${matchingBatch.remainingSeconds}s window` : 'Window Expired'}
             </Badge>
           </div>
 
@@ -519,7 +519,7 @@ const KitchenOrderCard = React.memo(function KitchenOrderCard({
             </div>
           ) : (
             <p className="text-[11px] text-destructive/90 leading-tight">
-              20s selection timer expired. Chef cannot add this to active {matchingBatch.cuisine} batch.
+              Selection timer expired. Chef cannot add this to active {matchingBatch.cuisine} batch.
             </p>
           )}
         </div>
@@ -818,10 +818,13 @@ export function KitchenDisplay() {
     }
   }, [activeStation, soundEnabled])
 
-  // Active 20-second cuisine batch timers state
+  // Active cuisine batch timers state (synced with Admin-configured window)
   const [cuisineBatches, setCuisineBatches] = useState<Record<string, CuisineBatch>>({})
   const [serverBatches, setServerBatches] = useState<LiveBatch[]>([])
+  const [configuredWindowSeconds, setConfiguredWindowSeconds] = useState<number>(20)
+  const [savingWindowSec, setSavingWindowSec] = useState<boolean>(false)
   const [serverTimeDelta, setServerTimeDelta] = useState<number>(0)
+  const isAdminOrManager = ['admin', 'owner', 'superadmin', 'super_admin', 'manager'].includes(userRole)
   const [pulsingBatchIds, setPulsingBatchIds] = useState<string[]>([])
   const lastQuantityMap = useRef<Record<string, number>>({})
   const [distributionModalData, setDistributionModalData] = useState<{
@@ -852,6 +855,9 @@ export function KitchenDisplay() {
         if (typeof data.serverTime === 'number') {
           setServerTimeDelta(data.serverTime - Date.now())
         }
+        if (typeof data.windowSeconds === 'number' && data.windowSeconds >= 5) {
+          setConfiguredWindowSeconds(data.windowSeconds)
+        }
 
         // Detect live add-on +1 updates and trigger visual pulse highlight
         const newPulsing: string[] = []
@@ -879,6 +885,52 @@ export function KitchenDisplay() {
       // background polling error suppression
     }
   }, [soundEnabled])
+
+  // Admin Quick-Adjust handler for Live Add-on Batch Timer
+  const handleQuickAdjustWindow = useCallback(
+    async (nextSeconds: number) => {
+      const clamped = Math.min(300, Math.max(5, Math.round(nextSeconds)))
+      if (clamped === configuredWindowSeconds || savingWindowSec) return
+      const prev = configuredWindowSeconds
+      setConfiguredWindowSeconds(clamped)
+      setSavingWindowSec(true)
+      try {
+        const res = await fetch('/api/kds/batches', {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ windowSeconds: clamped }),
+        })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok || !data?.success) {
+          setConfiguredWindowSeconds(prev)
+          return
+        }
+        // Sync active cuisineBatches & serverBatches immediately
+        const now = Date.now()
+        const windowMs = clamped * 1000
+        setCuisineBatches((curr) => {
+          const next = { ...curr }
+          for (const [k, b] of Object.entries(next)) {
+            const nextExpires = b.startedAt + windowMs
+            const diff = Math.max(0, Math.ceil((nextExpires - now) / 1000))
+            next[k] = {
+              ...b,
+              expiresAt: nextExpires,
+              remainingSeconds: diff,
+              isLocked: diff <= 0,
+            }
+          }
+          return next
+        })
+        fetchServerBatches()
+      } catch {
+        setConfiguredWindowSeconds(prev)
+      } finally {
+        setSavingWindowSec(false)
+      }
+    },
+    [configuredWindowSeconds, savingWindowSec, fetchServerBatches]
+  )
 
   // Poll server batches every 2.5s for real-time live sync
   useEffect(() => {
@@ -987,7 +1039,7 @@ export function KitchenDisplay() {
       setBatchLockAlert({
         open: true,
         cuisine,
-        message: `The 20-second selection timer for ${cuisine} has expired. Chef cannot add more ${cuisine} orders to this preparation batch.`,
+        message: `The ${configuredWindowSeconds}-second selection timer for ${cuisine} has expired. Chef cannot add more ${cuisine} orders to this preparation batch.`,
       })
       return
     }
@@ -1036,20 +1088,21 @@ export function KitchenDisplay() {
         })
         .catch(console.warn)
 
-      // Initialize or start fresh 20-second batch timer for each cuisine
+      // Initialize or start fresh batch timer using admin-configured window
       setCuisineBatches((prev) => {
         const next = { ...prev }
         const now = Date.now()
+        const windowMs = configuredWindowSeconds * 1000
 
         for (const c of ticketCuisines) {
           const existing = next[c]
-          // If no active batch OR the previous batch was locked/expired, start a fresh 20-second window!
+          // If no active batch OR the previous batch was locked/expired, start a fresh window!
           if (!existing || existing.isLocked) {
             next[c] = {
               cuisine: c,
               startedAt: now,
-              expiresAt: now + 20_000,
-              remainingSeconds: 20,
+              expiresAt: now + windowMs,
+              remainingSeconds: configuredWindowSeconds,
               isLocked: false,
               leadTicketId: targetTicket.id,
               ticketIds: [targetTicket.id],
@@ -1527,7 +1580,7 @@ export function KitchenDisplay() {
                               !batch.isLocked ? 'bg-amber-500 text-black animate-pulse' : 'bg-secondary text-muted-foreground'
                             )}
                           >
-                            {!batch.isLocked ? `${batch.remainingSeconds}s Window` : '20s Locked'}
+                            {!batch.isLocked ? `${batch.remainingSeconds}s Window` : 'Locked'}
                           </Badge>
                           <button
                             onClick={() => handleResetCuisineBatch(batch.cuisine)}
@@ -1585,19 +1638,43 @@ export function KitchenDisplay() {
                         <Flame className="size-5 animate-pulse" />
                       </div>
                       <div>
-                        <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-2 flex-wrap">
                           <h3 className="text-sm font-black text-foreground">
-                            ⚡ 20s Live Add-on Batches Active
+                            ⚡ {configuredWindowSeconds}s Live Add-on Batches Active
                           </h3>
                           <Badge className="bg-amber-500 text-black font-extrabold text-[10px] px-2 py-0.5 animate-pulse">
                             Customer Live Add-ons Enabled
                           </Badge>
                         </div>
                         <p className="text-xs text-muted-foreground mt-0.5">
-                          Customers have 20 seconds from start to tap +1 into these active batches before the cooking batch locks.
+                          Customers have {configuredWindowSeconds} seconds from start to tap +1 into these active batches before the cooking batch locks.
                         </p>
                       </div>
                     </div>
+
+                    {isAdminOrManager && (
+                      <div className="flex items-center gap-1.5 rounded-xl border border-amber-500/35 bg-background/80 px-2.5 py-1.5">
+                        <span className="text-[11px] font-bold text-muted-foreground mr-1">
+                          Timer:
+                        </span>
+                        {[10, 20, 30, 45, 60].map((sec) => (
+                          <button
+                            key={sec}
+                            type="button"
+                            disabled={savingWindowSec}
+                            onClick={() => handleQuickAdjustWindow(sec)}
+                            className={cn(
+                              'px-2 py-0.5 rounded-md text-[11px] font-bold transition-colors cursor-pointer',
+                              configuredWindowSeconds === sec
+                                ? 'bg-amber-500 text-black shadow-2xs'
+                                : 'bg-muted/70 text-muted-foreground hover:text-foreground hover:bg-muted'
+                            )}
+                          >
+                            {sec}s
+                          </button>
+                        ))}
+                      </div>
+                    )}
                   </div>
 
                   <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
@@ -2061,7 +2138,7 @@ export function KitchenDisplay() {
             </div>
             <div>
               <Badge variant="outline" className="border-destructive/40 text-destructive text-xs mb-2">
-                20s Timer Expired
+                {configuredWindowSeconds}s Timer Expired
               </Badge>
               <h3 className="text-lg font-bold text-foreground">
                 Cannot Add {batchLockAlert.cuisine} Order

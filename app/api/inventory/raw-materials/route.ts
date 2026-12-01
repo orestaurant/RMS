@@ -30,6 +30,7 @@ const RAW_MATERIAL_LIST_SELECT = {
       name: true,
       email: true,
       phone: true,
+      metadata: true,
     },
   },
 } as const
@@ -91,10 +92,10 @@ export async function GET(request: NextRequest) {
       })
     }
 
-    const isChef = (await getRequestRole(request)) === 'CHEF'
+    const role = await getRequestRole(request)
     const search = request.nextUrl.searchParams.get('search')?.toLowerCase().trim() || ''
     const statusFilter = request.nextUrl.searchParams.get('status')?.trim() || 'all'
-    const vendorFilter = isChef ? 'all' : request.nextUrl.searchParams.get('vendorId')?.trim() || 'all'
+    const vendorFilter = request.nextUrl.searchParams.get('vendorId')?.trim() || 'all'
 
     // Pagination params
     const page = Math.max(1, parseInt(request.nextUrl.searchParams.get('page') || '1', 10))
@@ -108,19 +109,12 @@ export async function GET(request: NextRequest) {
             { name: { contains: search, mode: 'insensitive' as const } },
             { sku: { contains: search, mode: 'insensitive' as const } },
             { location: { contains: search, mode: 'insensitive' as const } },
-            ...(!isChef ? [{ vendor: { name: { contains: search, mode: 'insensitive' as const } } }] : []),
+            { vendor: { name: { contains: search, mode: 'insensitive' as const } } },
           ],
         }
       : {}
 
-    const vendorWhere =
-      !isChef && vendorFilter !== 'all' ? { vendorId: vendorFilter } : {}
-
-    // Status-based where: quantity-based thresholds can't be expressed in SQL easily,
-    // so we still pull all to compute stats accurately, but we do an extra count-only
-    // query for the global stats. For the page data we filter post-fetch (only the page slice).
-    // To keep it fast, we always paginate on the full set and do status filtering in JS
-    // only on the current page — the total count is a pure DB count on the base where.
+    const vendorWhere = vendorFilter !== 'all' ? { vendorId: vendorFilter } : {}
 
     const baseWhere = { ...searchWhere, ...vendorWhere }
 
@@ -128,20 +122,7 @@ export async function GET(request: NextRequest) {
     const [rawPage, totalUnfiltered] = await Promise.all([
       prisma.rawMaterial.findMany({
         where: baseWhere,
-        select: isChef
-          ? {
-              id: true,
-              name: true,
-              sku: true,
-              quantity: true,
-              weight: true,
-              weightUnit: true,
-              location: true,
-              minThreshold: true,
-              createdAt: true,
-              updatedAt: true,
-            }
-          : RAW_MATERIAL_LIST_SELECT,
+        select: RAW_MATERIAL_LIST_SELECT,
         orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
         skip,
         take: limit,
@@ -175,11 +156,29 @@ export async function GET(request: NextRequest) {
       const status: 'in-stock' | 'low-stock' | 'critical' =
         qty === 0 ? 'critical' : qty <= threshold ? 'low-stock' : 'in-stock'
 
-      if (isChef) {
-        const { vendorId: _vId, qrCodeData: _qr, vendor: _vendor, ...chefSafeItem } = item
-        return { ...chefSafeItem, status }
+      const vendorMeta =
+        item.vendor?.metadata && typeof item.vendor.metadata === 'object'
+          ? (item.vendor.metadata as Record<string, any>)
+          : {}
+      const vendorService = typeof vendorMeta.service === 'string' ? vendorMeta.service : ''
+      const vendorPhone = item.vendor?.phone || ''
+
+      return {
+        ...item,
+        status,
+        vendorName: item.vendor?.name || 'Unassigned',
+        vendorPhone,
+        vendorService,
+        vendor: item.vendor
+          ? {
+              id: item.vendor.id,
+              name: item.vendor.name,
+              email: item.vendor.email,
+              phone: vendorPhone,
+              service: vendorService,
+            }
+          : null,
       }
-      return { ...item, status, vendorName: item.vendor?.name || 'Unassigned' }
     })
 
     // Apply status filter in JS (only on page slice — small, fast)
@@ -235,9 +234,10 @@ export async function GET(request: NextRequest) {
 
 export async function POST(request: NextRequest) {
   try {
-    if ((await getRequestRole(request)) === 'CHEF') {
+    const role = await getRequestRole(request)
+    if (role && !['ADMIN', 'SUPER_ADMIN', 'SUPERADMIN', 'INVENTORY_MANAGER', 'CHEF'].includes(role)) {
       return NextResponse.json(
-        { success: false, message: 'Forbidden: Chefs are not permitted to add raw materials' },
+        { success: false, message: 'Forbidden: You are not permitted to add raw materials' },
         { status: 403 }
       )
     }
@@ -330,16 +330,27 @@ export async function POST(request: NextRequest) {
             id: true,
             name: true,
             email: true,
+            phone: true,
+            metadata: true,
           },
         },
       },
     })
+
+    const vendorMeta =
+      material.vendor?.metadata && typeof material.vendor.metadata === 'object'
+        ? (material.vendor.metadata as Record<string, any>)
+        : {}
+    const vendorService = typeof vendorMeta.service === 'string' ? vendorMeta.service : ''
+    const vendorPhone = material.vendor?.phone || ''
 
     // Automated Low-Inventory Check; defer Menu Availability Sync post-response
     invalidateInventoryLookupCache()
     const alertResult = await checkAndTriggerLowStockAlert({
       ...material,
       vendorName: material.vendor?.name || null,
+      vendorPhone: vendorPhone || null,
+      vendorService: vendorService || null,
     })
     after(() => {
       syncMenuAvailabilityFromInventory().catch(() => {})
@@ -353,6 +364,17 @@ export async function POST(request: NextRequest) {
       data: {
         ...materialWithoutQr,
         vendorName: material.vendor?.name || 'Unassigned',
+        vendorPhone,
+        vendorService,
+        vendor: material.vendor
+          ? {
+              id: material.vendor.id,
+              name: material.vendor.name,
+              email: material.vendor.email,
+              phone: vendorPhone,
+              service: vendorService,
+            }
+          : null,
         status:
           Number(material.quantity) === 0
             ? 'critical'

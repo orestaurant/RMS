@@ -23,6 +23,7 @@ import {
   RotateCcw,
   Check,
   X,
+  Timer,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -78,6 +79,13 @@ export function SettingsView() {
   const [editingIndex, setEditingIndex] = useState<number | null>(null)
   const [editingValue, setEditingValue] = useState('')
 
+  // Live Add-on Batch Timer State (Admin-adjustable, synced with Customer & KDS)
+  const [batchWindowSeconds, setBatchWindowSeconds] = useState<number>(20)
+  const [batchWindowLoading, setBatchWindowLoading] = useState(true)
+  const [batchWindowSaving, setBatchWindowSaving] = useState(false)
+  const [batchWindowError, setBatchWindowError] = useState<string | null>(null)
+  const [batchWindowSavedMsg, setBatchWindowSavedMsg] = useState<string | null>(null)
+
   useEffect(() => {
     let active = true
     fetch('/api/settings/note-points')
@@ -93,10 +101,53 @@ export function SettingsView() {
       .finally(() => {
         if (active) setNotePointsLoading(false)
       })
+
+    fetch('/api/kds/batches', { cache: 'no-store' })
+      .then((res) => res.json())
+      .then((json) => {
+        if (!active) return
+        if (json?.success && typeof json?.windowSeconds === 'number') {
+          setBatchWindowSeconds(json.windowSeconds)
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (active) setBatchWindowLoading(false)
+      })
     return () => {
       active = false
     }
   }, [])
+
+  const persistBatchWindowSeconds = async (nextSeconds: number) => {
+    const clamped = Math.min(300, Math.max(5, Math.round(Number(nextSeconds) || 20)))
+    setBatchWindowSeconds(clamped)
+    setBatchWindowError(null)
+    setBatchWindowSavedMsg(null)
+    setBatchWindowSaving(true)
+    try {
+      const res = await fetch('/api/kds/batches', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          windowSeconds: clamped,
+          restaurantId: notePointsRestaurantId,
+        }),
+      })
+      const json = await res.json().catch(() => ({}))
+      if (!res.ok || !json?.success) {
+        setBatchWindowError(json?.message || 'Failed to save timer setting.')
+        return
+      }
+      setBatchWindowSeconds(json.windowSeconds ?? clamped)
+      setBatchWindowSavedMsg(`Saved! Customers & KDS will now use ${json.windowSeconds ?? clamped}s.`)
+      setTimeout(() => setBatchWindowSavedMsg(null), 3500)
+    } catch {
+      setBatchWindowError('Network error while saving timer setting.')
+    } finally {
+      setBatchWindowSaving(false)
+    }
+  }
 
   const persistNotePoints = async (nextList: string[]) => {
     if (nextList.length === 0) {
@@ -611,6 +662,125 @@ export function SettingsView() {
               <>
                 <Save className="size-3.5" />
                 Save Note Points
+              </>
+            )}
+          </Button>
+        </div>
+      </Card>
+
+      {/* Live Add-on Batch Timer (Admin Control) */}
+      <Card className="p-6 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div className="flex items-start gap-2.5">
+            <Timer className="size-5 text-amber-500 mt-0.5 shrink-0" />
+            <div>
+              <h3 className="text-lg font-semibold">Live Add-on Batch Timer</h3>
+              <p className="text-xs text-muted-foreground mt-0.5">
+                Adjust how long customers see the live +1 add-on countdown after the chef starts cooking. Increase during rush hours or decrease for fast prep.
+              </p>
+            </div>
+          </div>
+          <Badge variant="outline" className="text-xs font-mono font-bold border-amber-500/40 text-amber-600 dark:text-amber-400">
+            {batchWindowLoading ? '...' : `${batchWindowSeconds}s`}
+          </Badge>
+        </div>
+
+        {batchWindowError && (
+          <div className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive flex items-center gap-2">
+            <AlertCircle className="size-3.5 shrink-0" />
+            <span>{batchWindowError}</span>
+          </div>
+        )}
+        {batchWindowSavedMsg && (
+          <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300 flex items-center gap-2">
+            <CheckCircle2 className="size-3.5 shrink-0" />
+            <span>{batchWindowSavedMsg}</span>
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-xs font-medium text-muted-foreground mr-1">Quick Presets:</span>
+          {[10, 15, 20, 30, 45, 60, 90].map((sec) => (
+            <Button
+              key={sec}
+              type="button"
+              size="sm"
+              variant={batchWindowSeconds === sec ? 'default' : 'outline'}
+              disabled={batchWindowLoading || batchWindowSaving}
+              onClick={() => persistBatchWindowSeconds(sec)}
+              className="h-7 px-2.5 text-xs font-semibold cursor-pointer"
+            >
+              {sec}s{sec === 20 ? ' (Default)' : ''}
+            </Button>
+          ))}
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-[1fr_120px] gap-4 items-center pt-1">
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between text-xs text-muted-foreground">
+              <span>5s (Fastest)</span>
+              <span>Current: {batchWindowSeconds} seconds</span>
+              <span>300s (5 min)</span>
+            </div>
+            <input
+              type="range"
+              min={5}
+              max={300}
+              step={5}
+              value={batchWindowSeconds}
+              disabled={batchWindowLoading || batchWindowSaving}
+              onChange={(e) => setBatchWindowSeconds(Number(e.target.value))}
+              className="w-full accent-amber-500 cursor-pointer"
+            />
+          </div>
+          <div>
+            <Label htmlFor="batch-window-seconds" className="text-xs text-muted-foreground">
+              Custom (sec)
+            </Label>
+            <Input
+              id="batch-window-seconds"
+              type="number"
+              min={5}
+              max={300}
+              value={batchWindowSeconds}
+              disabled={batchWindowLoading || batchWindowSaving}
+              onChange={(e) => {
+                const v = Number(e.target.value)
+                if (Number.isFinite(v)) setBatchWindowSeconds(v)
+              }}
+              className="mt-1 h-9 font-mono text-sm"
+            />
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-border/60">
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            onClick={() => persistBatchWindowSeconds(20)}
+            disabled={batchWindowLoading || batchWindowSaving}
+            className="gap-1.5 text-xs text-muted-foreground hover:text-foreground cursor-pointer"
+          >
+            <RotateCcw className="size-3.5" />
+            Reset to 20s
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            onClick={() => persistBatchWindowSeconds(batchWindowSeconds)}
+            disabled={batchWindowLoading || batchWindowSaving}
+            className="gap-1.5 text-xs cursor-pointer"
+          >
+            {batchWindowSaving ? (
+              <>
+                <Loader2 className="size-3.5 animate-spin" />
+                Saving...
+              </>
+            ) : (
+              <>
+                <Save className="size-3.5" />
+                Save Timer
               </>
             )}
           </Button>

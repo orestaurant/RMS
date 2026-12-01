@@ -10,19 +10,28 @@ import {
   addAddonToBatch,
   markBatchReady,
   markBatchServed,
+  getLiveBatchWindowSeconds,
+  updateLiveBatchWindowSeconds,
+  MIN_LIVE_BATCH_WINDOW_SECONDS,
+  MAX_LIVE_BATCH_WINDOW_SECONDS,
 } from '@/lib/live-batch-manager'
 import { getCustomerSession } from '@/lib/customer-auth'
+import { authenticateAdmin } from '@/lib/admin-auth'
 
 export const dynamic = 'force-dynamic'
 export const revalidate = 0
 
 export async function GET() {
   try {
-    const data = getLiveBatches()
+    const [data, windowSeconds] = await Promise.all([
+      Promise.resolve(getLiveBatches()),
+      getLiveBatchWindowSeconds(),
+    ])
     return NextResponse.json(
       {
         success: true,
         serverTime: data.serverTime,
+        windowSeconds,
         batches: data.batches,
       },
       {
@@ -35,6 +44,57 @@ export async function GET() {
     console.error('GET /api/kds/batches error:', error)
     return NextResponse.json(
       { success: false, message: error?.message || 'Failed to fetch live batches' },
+      { status: 500 }
+    )
+  }
+}
+
+export async function PATCH(request: NextRequest) {
+  try {
+    const { auth, errorResponse } = await authenticateAdmin(request)
+    if (!auth) {
+      return NextResponse.json(
+        { success: false, message: errorResponse?.message || 'Admin access required' },
+        { status: errorResponse?.status || 401 }
+      )
+    }
+
+    const body = await request.json().catch(() => ({}))
+    const rawSeconds = Number(body?.windowSeconds)
+    if (
+      !Number.isFinite(rawSeconds) ||
+      rawSeconds < MIN_LIVE_BATCH_WINDOW_SECONDS ||
+      rawSeconds > MAX_LIVE_BATCH_WINDOW_SECONDS
+    ) {
+      return NextResponse.json(
+        {
+          success: false,
+          message: `Timer must be between ${MIN_LIVE_BATCH_WINDOW_SECONDS} and ${MAX_LIVE_BATCH_WINDOW_SECONDS} seconds.`,
+        },
+        { status: 400 }
+      )
+    }
+
+    const updated = await updateLiveBatchWindowSeconds({
+      seconds: rawSeconds,
+      restaurantId: typeof body?.restaurantId === 'string' ? body.restaurantId.trim() : null,
+      organizationId: auth.organizationId,
+    })
+
+    const batchesData = getLiveBatches()
+
+    return NextResponse.json({
+      success: true,
+      message: `Live add-on timer updated to ${updated.seconds} seconds.`,
+      windowSeconds: updated.seconds,
+      restaurantId: updated.restaurantId,
+      serverTime: batchesData.serverTime,
+      batches: batchesData.batches,
+    })
+  } catch (error: any) {
+    console.error('PATCH /api/kds/batches error:', error)
+    return NextResponse.json(
+      { success: false, message: error?.message || 'Failed to update live batch timer' },
       { status: 500 }
     )
   }
@@ -89,10 +149,12 @@ export async function POST(request: NextRequest) {
         cuisine,
       })
 
+      const windowSec = Math.max(1, Math.round((batch.durationMs || 20_000) / 1000))
       return NextResponse.json({
         success: true,
-        message: `20-second live add-on window opened for ${batch.dishName}!`,
+        message: `${windowSec}-second live add-on window opened for ${batch.dishName}!`,
         batch,
+        windowSeconds: windowSec,
         serverTime: Date.now(),
       })
     }

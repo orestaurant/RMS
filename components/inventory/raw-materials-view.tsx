@@ -29,6 +29,10 @@ import {
   FlipHorizontal,
   Loader2,
   ShieldAlert,
+  Phone,
+  UserPlus,
+  Eye,
+  EyeOff,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -67,11 +71,15 @@ export interface RawMaterialItem {
   qrCodeData?: string | null
   vendorId?: string | null
   vendorName?: string
+  vendorPhone?: string
+  vendorService?: string
   status: 'in-stock' | 'low-stock' | 'critical'
   vendor?: {
     id: string
     name: string
     email: string
+    phone?: string
+    service?: string
   } | null
   createdAt?: string
   updatedAt?: string
@@ -82,6 +90,7 @@ export interface VendorOption {
   name: string
   email: string
   phone?: string
+  service?: string
 }
 
 export interface RawMaterialsViewProps {
@@ -226,6 +235,7 @@ export function RawMaterialsView({ initialRole }: RawMaterialsViewProps = {}) {
   // Modals
   const [isAddOpen, setIsAddOpen] = useState(false)
   const [isEditOpen, setIsEditOpen] = useState(false)
+  const [isAddVendorOpen, setIsAddVendorOpen] = useState(false)
   const [activeMaterial, setActiveMaterial] = useState<RawMaterialItem | null>(null)
   const [qrModalItem, setQrModalItem] = useState<RawMaterialItem | null>(null)
   const [isQrOpen, setIsQrOpen] = useState(false)
@@ -257,7 +267,17 @@ export function RawMaterialsView({ initialRole }: RawMaterialsViewProps = {}) {
   const [formVendorId, setFormVendorId] = useState('')
   const [formErrors, setFormErrors] = useState<Record<string, string>>({})
 
-  // Fetch Vendors (not used in Chef view)
+  // Add Vendor Form State
+  const [vendorFormName, setVendorFormName] = useState('')
+  const [vendorFormPhone, setVendorFormPhone] = useState('')
+  const [vendorFormService, setVendorFormService] = useState('')
+  const [vendorFormEmail, setVendorFormEmail] = useState('')
+  const [vendorFormPassword, setVendorFormPassword] = useState('')
+  const [showVendorPassword, setShowVendorPassword] = useState(false)
+  const [vendorSubmitting, setVendorSubmitting] = useState(false)
+  const [vendorFormError, setVendorFormError] = useState<string | null>(null)
+
+  // Fetch Vendors (shared for Admin & Chef)
   const fetchVendors = useCallback(async () => {
     try {
       const res = await fetch('/api/inventory/vendors')
@@ -282,7 +302,7 @@ export function RawMaterialsView({ initialRole }: RawMaterialsViewProps = {}) {
       const params = new URLSearchParams()
       if (debouncedSearch) params.set('search', debouncedSearch)
       if (statusFilter !== 'all') params.set('status', statusFilter)
-      if (!isChef && selectedVendorFilter !== 'all') {
+      if (selectedVendorFilter !== 'all') {
         params.set('vendorId', selectedVendorFilter)
       }
       params.set('page', String(page))
@@ -328,16 +348,17 @@ export function RawMaterialsView({ initialRole }: RawMaterialsViewProps = {}) {
           item.name.toLowerCase().includes(q) ||
           item.sku.toLowerCase().includes(q) ||
           item.location.toLowerCase().includes(q) ||
-          (!isChef && (item.vendorName || item.vendor?.name || '').toLowerCase().includes(q))
+          (item.vendorName || item.vendor?.name || '').toLowerCase().includes(q) ||
+          (item.vendorService || item.vendor?.service || '').toLowerCase().includes(q)
         if (!matchesQuery) return false
       }
       if (statusFilter !== 'all' && item.status !== statusFilter) return false
-      if (!isChef && selectedVendorFilter !== 'all' && item.vendorId !== selectedVendorFilter) {
+      if (selectedVendorFilter !== 'all' && item.vendorId !== selectedVendorFilter) {
         return false
       }
       return true
     },
-    [debouncedSearch, statusFilter, selectedVendorFilter, isChef]
+    [debouncedSearch, statusFilter, selectedVendorFilter]
   )
 
   const updateStatsForChange = useCallback(
@@ -366,13 +387,8 @@ export function RawMaterialsView({ initialRole }: RawMaterialsViewProps = {}) {
 
   useEffect(() => {
     if (!roleReady) return
-    if (isChef) {
-      setVendors([])
-      setSelectedVendorFilter('all')
-      return
-    }
     fetchVendors()
-  }, [roleReady, isChef, fetchVendors])
+  }, [roleReady, fetchVendors])
 
   useEffect(() => {
     fetchMaterials()
@@ -423,16 +439,76 @@ export function RawMaterialsView({ initialRole }: RawMaterialsViewProps = {}) {
     if (formMinThreshold === '' || isNaN(Number(formMinThreshold)) || Number(formMinThreshold) < 0) {
       errors.minThreshold = 'Minimum threshold must be a valid number'
     }
-    if (!isChef && !formVendorId) {
+    if (!formVendorId) {
       errors.vendorId = 'Assigned Vendor is required to enable automated restock alerts'
     }
     setFormErrors(errors)
     return Object.keys(errors).length === 0
   }
 
+  // Open Add Vendor Dialog
+  const handleOpenAddVendor = () => {
+    setVendorFormName('')
+    setVendorFormPhone('')
+    setVendorFormService('')
+    setVendorFormEmail('')
+    setVendorFormPassword('')
+    setShowVendorPassword(false)
+    setVendorFormError(null)
+    setIsAddVendorOpen(true)
+  }
+
+  // Submit Add Vendor
+  const handleCreateVendor = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!vendorFormName.trim() || !vendorFormPhone.trim() || !vendorFormService.trim()) {
+      setVendorFormError('Vendor name, phone number, and service category are required.')
+      return
+    }
+    if (!vendorFormEmail.trim() || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(vendorFormEmail.trim())) {
+      setVendorFormError('Please enter a valid login email address.')
+      return
+    }
+    if (!vendorFormPassword || vendorFormPassword.length < 6) {
+      setVendorFormError('Login password must be at least 6 characters.')
+      return
+    }
+    setVendorSubmitting(true)
+    setVendorFormError(null)
+    try {
+      const res = await fetch('/api/inventory/vendors', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: vendorFormName.trim(),
+          phone: vendorFormPhone.trim(),
+          service: vendorFormService.trim(),
+          email: vendorFormEmail.trim().toLowerCase(),
+          password: vendorFormPassword,
+        }),
+      })
+      const json = await res.json()
+      if (!res.ok || !json.success) {
+        setVendorFormError(json.message || 'Failed to add vendor')
+        return
+      }
+      const createdVendor = json.data as VendorOption
+      setVendors((prev) => [...prev, createdVendor].sort((a, b) => a.name.localeCompare(b.name)))
+      setFormVendorId(createdVendor.id)
+      setIsAddVendorOpen(false)
+      showFeedback(
+        'success',
+        `Vendor "${createdVendor.name}" (${createdVendor.service || 'Supplier'}) added and ready to assign.`
+      )
+    } catch (err: any) {
+      setVendorFormError(err?.message || 'Network error adding vendor')
+    } finally {
+      setVendorSubmitting(false)
+    }
+  }
+
   // Open Add Dialog
   const handleOpenAdd = () => {
-    if (isChef) return
     setFormName('')
     setFormSku(`RM-${Date.now().toString().slice(-5)}`)
     setFormQuantity('20')
@@ -448,7 +524,7 @@ export function RawMaterialsView({ initialRole }: RawMaterialsViewProps = {}) {
   // Submit Add Material
   const handleCreateMaterial = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (isChef || !validateForm()) return
+    if (!validateForm()) return
 
     setSubmitting(true)
     try {
@@ -527,9 +603,7 @@ export function RawMaterialsView({ initialRole }: RawMaterialsViewProps = {}) {
         weightUnit: formWeightUnit,
         location: formLocation.trim(),
         minThreshold: Number(formMinThreshold),
-      }
-      if (!isChef) {
-        payload.vendorId = formVendorId
+        vendorId: formVendorId,
       }
 
       const res = await fetch(`/api/inventory/raw-materials/${activeMaterial.id}`, {
@@ -948,16 +1022,23 @@ export function RawMaterialsView({ initialRole }: RawMaterialsViewProps = {}) {
             <RefreshCw className={cn('size-3.5', refreshing && 'animate-spin')} />
             Refresh
           </Button>
-          {!isChef && (
-            <Button
-              onClick={handleOpenAdd}
-              size="sm"
-              className="h-8 px-3 text-xs gap-1.5 bg-gradient-to-r from-orange-600 to-amber-600 hover:from-orange-700 hover:to-amber-700 text-white font-semibold shadow-xs"
-            >
-              <Plus className="size-3.5" />
-              Add Raw Material
-            </Button>
-          )}
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={handleOpenAddVendor}
+            className="h-8 px-2.5 text-xs gap-1.5"
+          >
+            <UserPlus className="size-3.5" />
+            Add Vendor
+          </Button>
+          <Button
+            onClick={handleOpenAdd}
+            size="sm"
+            className="h-8 px-3 text-xs gap-1.5 bg-gradient-to-r from-orange-600 to-amber-600 hover:from-orange-700 hover:to-amber-700 text-white font-semibold shadow-xs"
+          >
+            <Plus className="size-3.5" />
+            Add Raw Material
+          </Button>
         </div>
       </div>
 
@@ -1140,7 +1221,7 @@ export function RawMaterialsView({ initialRole }: RawMaterialsViewProps = {}) {
           </div>
 
           {/* Vendor Filter Dropdown */}
-          {!isChef && vendors.length > 0 && (
+          {vendors.length > 0 && (
             <select
               value={selectedVendorFilter}
               onChange={(e) => setSelectedVendorFilter(e.target.value)}
@@ -1150,7 +1231,7 @@ export function RawMaterialsView({ initialRole }: RawMaterialsViewProps = {}) {
               <option value="all">All Vendors</option>
               {vendors.map((v) => (
                 <option key={v.id} value={v.id}>
-                  {v.name}
+                  {v.name}{v.service ? ` (${v.service})` : ''}
                 </option>
               ))}
             </select>
@@ -1170,7 +1251,7 @@ export function RawMaterialsView({ initialRole }: RawMaterialsViewProps = {}) {
                 <TableHead className="font-semibold text-xs">Specification</TableHead>
                 <TableHead className="font-semibold text-xs">Location</TableHead>
                 <TableHead className="font-semibold text-xs">Min Threshold</TableHead>
-                {!isChef && <TableHead className="font-semibold text-xs">Assigned Vendor</TableHead>}
+                <TableHead className="font-semibold text-xs whitespace-nowrap">Vendor &amp; Service</TableHead>
                 <TableHead className="font-semibold text-xs text-center">Quick Adjust</TableHead>
                 <TableHead className="font-semibold text-xs text-right">Actions</TableHead>
               </TableRow>
@@ -1179,14 +1260,14 @@ export function RawMaterialsView({ initialRole }: RawMaterialsViewProps = {}) {
               {loading ? (
                 Array.from({ length: 4 }).map((_, i) => (
                   <TableRow key={i}>
-                    <TableCell colSpan={isChef ? 8 : 9} className="py-4">
+                    <TableCell colSpan={9} className="py-4">
                       <div className="h-6 rounded bg-muted/60 shimmer w-full" />
                     </TableCell>
                   </TableRow>
                 ))
               ) : materials.length === 0 ? (
                 <TableRow>
-                  <TableCell colSpan={isChef ? 8 : 9} className="text-center py-12 text-muted-foreground">
+                  <TableCell colSpan={9} className="text-center py-12 text-muted-foreground">
                     <Package className="size-10 mx-auto text-muted-foreground/40 mb-2" />
                     <p className="font-medium text-sm">No raw materials found</p>
                     <p className="text-xs mt-1">
@@ -1280,14 +1361,48 @@ export function RawMaterialsView({ initialRole }: RawMaterialsViewProps = {}) {
                         <span className="text-xs font-mono font-medium">{item.minThreshold}</span>
                       </TableCell>
 
-                      {/* Assigned Vendor */}
-                      {!isChef && (
-                        <TableCell>
-                          <span className="text-xs font-medium text-foreground truncate max-w-[140px] block">
-                            {item.vendorName || item.vendor?.name || 'Unassigned'}
-                          </span>
-                        </TableCell>
-                      )}
+                      {/* Assigned Vendor, Service & Phone */}
+                      <TableCell className="min-w-[160px] max-w-[220px]">
+                        {(() => {
+                          const vName = item.vendorName || item.vendor?.name || 'Unassigned'
+                          const vPhone = item.vendorPhone || item.vendor?.phone || ''
+                          const vService = item.vendorService || item.vendor?.service || ''
+                          const needsReorder = isLow || isCritical
+                          return (
+                            <div className="flex flex-col gap-0.5 leading-tight">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span
+                                  className={cn(
+                                    'text-xs font-semibold truncate',
+                                    needsReorder ? 'text-amber-700 dark:text-amber-300' : 'text-foreground'
+                                  )}
+                                >
+                                  {vName}
+                                </span>
+                                {vService && (
+                                  <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                                    {vService}
+                                  </span>
+                                )}
+                              </div>
+                              {vPhone && (
+                                <a
+                                  href={`tel:${vPhone}`}
+                                  className={cn(
+                                    'inline-flex items-center gap-1 text-[11px] font-medium hover:underline w-fit',
+                                    needsReorder
+                                      ? 'text-rose-600 dark:text-rose-400 font-semibold'
+                                      : 'text-primary'
+                                  )}
+                                >
+                                  <Phone className="size-3 shrink-0" />
+                                  {vPhone}
+                                </a>
+                              )}
+                            </div>
+                          )
+                        })()}
+                      </TableCell>
 
                       {/* Quick Stock Adjust (+ / -) */}
                       <TableCell className="text-center">
@@ -1443,7 +1558,6 @@ export function RawMaterialsView({ initialRole }: RawMaterialsViewProps = {}) {
       )}
 
       {/* ADD RAW MATERIAL MODAL */}
-      {!isChef && (
       <Dialog open={isAddOpen} onOpenChange={setIsAddOpen}>
         <DialogContent className="max-w-lg p-6 bg-card">
           <DialogHeader>
@@ -1613,15 +1727,24 @@ export function RawMaterialsView({ initialRole }: RawMaterialsViewProps = {}) {
                     <option value="">Select Vendor...</option>
                     {vendors.map((v) => (
                       <option key={v.id} value={v.id}>
-                        {v.name} {v.email ? `(${v.email})` : ''}
+                        {v.name}{v.service ? ` · ${v.service}` : ''}{v.phone ? ` (${v.phone})` : ''}
                       </option>
                     ))}
                   </select>
                   <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
                 </div>
-                <p className="text-[11px] text-muted-foreground">
-                  Receives in-app restock request alert
-                </p>
+                <div className="flex items-center justify-between">
+                  <p className="text-[11px] text-muted-foreground">
+                    Receives low-stock restock alerts
+                  </p>
+                  <button
+                    type="button"
+                    onClick={handleOpenAddVendor}
+                    className="text-[11px] font-semibold text-orange-600 hover:underline cursor-pointer"
+                  >
+                    + New Vendor
+                  </button>
+                </div>
                 {formErrors.vendorId && <p className="text-[11px] text-rose-500">{formErrors.vendorId}</p>}
               </div>
             </div>
@@ -1648,7 +1771,6 @@ export function RawMaterialsView({ initialRole }: RawMaterialsViewProps = {}) {
           </form>
         </DialogContent>
       </Dialog>
-      )}
 
       {/* EDIT RAW MATERIAL MODAL */}
       <Dialog open={isEditOpen} onOpenChange={setIsEditOpen}>
@@ -1770,7 +1892,7 @@ export function RawMaterialsView({ initialRole }: RawMaterialsViewProps = {}) {
             </div>
 
             {/* Min Threshold & Vendor */}
-            <div className={cn('grid grid-cols-1 gap-3', !isChef && 'sm:grid-cols-2')}>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="space-y-1.5">
                 <div className="h-5 flex items-center">
                   <Label className="text-xs font-semibold">
@@ -1786,31 +1908,36 @@ export function RawMaterialsView({ initialRole }: RawMaterialsViewProps = {}) {
                   className="h-9 text-sm"
                 />
               </div>
-              {!isChef && (
-                <div className="space-y-1.5">
-                  <div className="h-5 flex items-center">
-                    <Label className="text-xs font-semibold">
-                      Assigned Vendor <span className="text-rose-500">*</span>
-                    </Label>
-                  </div>
-                  <div className="relative">
-                    <select
-                      value={formVendorId}
-                      onChange={(e) => setFormVendorId(e.target.value)}
-                      aria-label="Assigned Vendor"
-                      className="h-9 w-full appearance-none rounded-md border border-input bg-background pl-3 pr-8 text-sm font-normal shadow-xs transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                    >
-                      <option value="">Select Vendor...</option>
-                      {vendors.map((v) => (
-                        <option key={v.id} value={v.id}>
-                          {v.name} {v.email ? `(${v.email})` : ''}
-                        </option>
-                      ))}
-                    </select>
-                    <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
-                  </div>
+              <div className="space-y-1.5">
+                <div className="h-5 flex items-center justify-between">
+                  <Label className="text-xs font-semibold">
+                    Assigned Vendor <span className="text-rose-500">*</span>
+                  </Label>
+                  <button
+                    type="button"
+                    onClick={handleOpenAddVendor}
+                    className="text-[11px] font-semibold text-orange-600 hover:underline cursor-pointer"
+                  >
+                    + New Vendor
+                  </button>
                 </div>
-              )}
+                <div className="relative">
+                  <select
+                    value={formVendorId}
+                    onChange={(e) => setFormVendorId(e.target.value)}
+                    aria-label="Assigned Vendor"
+                    className="h-9 w-full appearance-none rounded-md border border-input bg-background pl-3 pr-8 text-sm font-normal shadow-xs transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  >
+                    <option value="">Select Vendor...</option>
+                    {vendors.map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {v.name}{v.service ? ` · ${v.service}` : ''}{v.phone ? ` (${v.phone})` : ''}
+                      </option>
+                    ))}
+                  </select>
+                  <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
+                </div>
+              </div>
             </div>
 
             <DialogFooter className="pt-2">
@@ -1829,7 +1956,130 @@ export function RawMaterialsView({ initialRole }: RawMaterialsViewProps = {}) {
                 disabled={submitting}
                 className="bg-orange-600 hover:bg-orange-700 text-white font-medium shadow-sm"
               >
-                {submitting ? 'Saving...' : isChef ? 'Update Stock' : 'Save Changes'}
+                {submitting ? 'Saving...' : 'Save Changes'}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* ADD VENDOR & SERVICE MODAL (Admin & Chef) */}
+      <Dialog open={isAddVendorOpen} onOpenChange={setIsAddVendorOpen}>
+        <DialogContent className="max-w-md p-6 bg-card">
+          <DialogHeader>
+            <div className="flex items-center gap-2.5">
+              <div className="p-2 rounded-lg bg-orange-500/10 text-orange-600 shrink-0">
+                <UserPlus className="size-5" />
+              </div>
+              <div>
+                <DialogTitle className="text-lg font-bold">Add Vendor &amp; Service</DialogTitle>
+                <DialogDescription className="text-xs text-muted-foreground mt-0.5">
+                  Register vendor contact details and service category for low-stock alerts.
+                </DialogDescription>
+              </div>
+            </div>
+          </DialogHeader>
+
+          <form onSubmit={handleCreateVendor} className="space-y-3.5 my-2">
+            {vendorFormError && (
+              <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-600 dark:text-rose-400">
+                {vendorFormError}
+              </div>
+            )}
+
+            <div className="space-y-1.5">
+              <Label className="text-xs font-semibold">
+                Vendor Name <span className="text-rose-500">*</span>
+              </Label>
+              <Input
+                placeholder="e.g. Sharma Dairy / Fresh Farm Produce"
+                value={vendorFormName}
+                onChange={(e) => setVendorFormName(e.target.value)}
+                className="h-9 text-sm"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <Label className="text-xs font-semibold">
+                Phone Number <span className="text-rose-500">*</span>
+              </Label>
+              <Input
+                type="tel"
+                placeholder="e.g. +91 98765 43210"
+                value={vendorFormPhone}
+                onChange={(e) => setVendorFormPhone(e.target.value)}
+                className="h-9 text-sm"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <Label className="text-xs font-semibold">
+                Service / Supply Category <span className="text-rose-500">*</span>
+              </Label>
+              <Input
+                placeholder="e.g. Vegetables, Dairy & Milk, Gas, Packaging"
+                value={vendorFormService}
+                onChange={(e) => setVendorFormService(e.target.value)}
+                className="h-9 text-sm"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <Label className="text-xs font-semibold">
+                Login Email <span className="text-rose-500">*</span>
+              </Label>
+              <Input
+                type="email"
+                placeholder="vendor@example.com"
+                value={vendorFormEmail}
+                onChange={(e) => setVendorFormEmail(e.target.value)}
+                className="h-9 text-sm"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <Label className="text-xs font-semibold">
+                Login Password <span className="text-rose-500">*</span>
+              </Label>
+              <div className="relative">
+                <Input
+                  type={showVendorPassword ? 'text' : 'password'}
+                  placeholder="Min 6 characters"
+                  value={vendorFormPassword}
+                  onChange={(e) => setVendorFormPassword(e.target.value)}
+                  className="h-9 pr-9 text-sm"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowVendorPassword((prev) => !prev)}
+                  aria-label={showVendorPassword ? 'Hide password' : 'Show password'}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground cursor-pointer"
+                >
+                  {showVendorPassword ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
+                </button>
+              </div>
+              <p className="text-[11px] text-muted-foreground">
+                Vendor uses this email &amp; password to log into the Vendor Dashboard.
+              </p>
+            </div>
+
+            <DialogFooter className="pt-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setIsAddVendorOpen(false)}
+                disabled={vendorSubmitting}
+              >
+                Cancel
+              </Button>
+              <Button
+                type="submit"
+                size="sm"
+                disabled={vendorSubmitting}
+                className="bg-orange-600 hover:bg-orange-700 text-white font-medium shadow-sm"
+              >
+                {vendorSubmitting ? 'Adding Vendor...' : 'Save Vendor'}
               </Button>
             </DialogFooter>
           </form>

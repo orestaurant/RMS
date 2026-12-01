@@ -49,7 +49,8 @@ export async function GET(request: NextRequest) {
       currentRole === 'INVENTORY_MANAGER' ||
       currentRole === 'ADMIN' ||
       currentRole === 'SUPER_ADMIN' ||
-      currentRole === 'SUPERADMIN'
+      currentRole === 'SUPERADMIN' ||
+      currentRole === 'CHEF'
     ) {
       whereClause.recipientRole = 'INVENTORY_MANAGER'
     }
@@ -77,6 +78,8 @@ export async function GET(request: NextRequest) {
                   id: true,
                   name: true,
                   email: true,
+                  phone: true,
+                  metadata: true,
                 },
               },
             },

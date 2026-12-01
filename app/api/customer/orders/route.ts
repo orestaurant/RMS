@@ -19,7 +19,7 @@ import {
   validateAndClaimDineInTable,
   TableBookingConflictError,
 } from '@/api/services/tables.service'
-import { buildLiveBatchOrderIndex } from '@/lib/live-batch-manager'
+import { buildLiveBatchOrderIndex, getLiveBatchWindowSeconds } from '@/lib/live-batch-manager'
 
 export const dynamic = 'force-dynamic'
 export const revalidate = 0
@@ -440,7 +440,10 @@ export async function GET(request: NextRequest) {
         .catch((err) => console.warn('Could not auto-link orders to customerId:', err))
     }
 
-    const { serverTime, byOrderKey: liveBatchByOrderKey } = buildLiveBatchOrderIndex()
+    const [{ serverTime, byOrderKey: liveBatchByOrderKey }, windowSeconds] = await Promise.all([
+      Promise.resolve(buildLiveBatchOrderIndex()),
+      getLiveBatchWindowSeconds(),
+    ])
 
     const formattedOrders = orders.map((order) => {
       const totalVal = Number(order.total || order.totalAmount || 0)
@@ -656,6 +659,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({
       success: true,
       serverTime,
+      windowSeconds,
       orders: formattedOrders,
       pagination: {
         page,

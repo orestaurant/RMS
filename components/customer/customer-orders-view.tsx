@@ -220,6 +220,7 @@ export function CustomerOrdersView({ hideHeader = false }: CustomerOrdersViewPro
   const [profile, setProfile] = useState<CustomerProfile | null>(null)
   const [orders, setOrders] = useState<CustomerOrder[]>([])
   const [serverDelta, setServerDelta] = useState(0)
+  const [windowSeconds, setWindowSeconds] = useState(20)
   const [initialLoading, setInitialLoading] = useState(true)
   const [isRefreshing, setIsRefreshing] = useState(false)
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null)
@@ -335,6 +336,9 @@ export function CustomerOrdersView({ hideHeader = false }: CustomerOrdersViewPro
         if (typeof ordersData.serverTime === 'number') {
           setServerDelta(ordersData.serverTime - Date.now())
         }
+        if (typeof ordersData.windowSeconds === 'number' && ordersData.windowSeconds >= 5) {
+          setWindowSeconds(ordersData.windowSeconds)
+        }
         const newOrdersStr = JSON.stringify(ordersData.orders)
         if (newOrdersStr !== ordersCacheRef.current) {
           ordersCacheRef.current = newOrdersStr
@@ -353,7 +357,7 @@ export function CustomerOrdersView({ hideHeader = false }: CustomerOrdersViewPro
     }
   }, [router])
 
-  const liveNowMs = useLiveTimerTick(orders, serverDelta)
+  const liveNowMs = useLiveTimerTick(orders, serverDelta, windowSeconds)
   const hasLiveOrQueued = useMemo(
     () =>
       orders.some((o) =>
@@ -796,6 +800,7 @@ export function CustomerOrdersView({ hideHeader = false }: CustomerOrdersViewPro
                             estimatedCompletionTime={order.estimatedCompletionTime}
                             preparedAt={order.preparedAt}
                             liveBatch={order.liveBatch}
+                            defaultWindowSeconds={windowSeconds}
                             appendHref={!isServed ? `/menu?appendOrderId=${order.id}&table=${orderTableParam}` : undefined}
                           />
                         </div>
@@ -1111,6 +1116,7 @@ export function CustomerOrdersView({ hideHeader = false }: CustomerOrdersViewPro
                         estimatedCompletionTime={order.estimatedCompletionTime}
                         preparedAt={order.preparedAt}
                         liveBatch={order.liveBatch}
+                        defaultWindowSeconds={windowSeconds}
                         appendHref={
                           isActiveAppendable
                             ? `/menu?appendOrderId=${order.id}&table=${orderTableParam}`

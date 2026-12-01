@@ -29,6 +29,7 @@ export interface LiveBatch {
   status: 'PREPARING_LOCK_WINDOW' | 'IN_KITCHEN_LOCKED' | 'READY' | 'SERVED'
   startedAt: number
   timerExpiresAt: number
+  durationMs?: number
   totalQuantity: number
   leadTicketId: string
   leadOrderNumber: string
@@ -205,8 +206,11 @@ export function LiveBatchAddonBanner({
         const serverCurrentTime = now + serverDelta
         const remainingMs = Math.max(0, batch.timerExpiresAt - serverCurrentTime)
         const remainingSeconds = Math.ceil(remainingMs / 1000)
+        const batchDurationMs =
+          batch.durationMs || Math.max(1000, batch.timerExpiresAt - batch.startedAt)
+        const batchWindowSec = Math.max(1, Math.round(batchDurationMs / 1000))
         const isLocked = remainingSeconds <= 0 || batch.status !== 'PREPARING_LOCK_WINDOW'
-        const progressPercent = Math.min(100, Math.max(0, (remainingMs / 20000) * 100))
+        const progressPercent = Math.min(100, Math.max(0, (remainingMs / batchDurationMs) * 100))
 
         const isAdding = addingId === batch.id
         const hasFeedback = feedback?.batchId === batch.id
@@ -255,7 +259,7 @@ export function LiveBatchAddonBanner({
                         variant="outline"
                         className="bg-amber-500/20 border-amber-500/50 text-amber-600 dark:text-amber-400 font-extrabold text-[11px] animate-pulse px-2 py-0.5"
                       >
-                        ⚡ 20s LIVE ADD-ON WINDOW
+                        ⚡ {batchWindowSec}s LIVE ADD-ON WINDOW
                       </Badge>
                     ) : (
                       <Badge
@@ -279,7 +283,7 @@ export function LiveBatchAddonBanner({
                         to this active cooking batch.
                       </>
                     ) : (
-                      <>The 20-second grace window has locked. Chef is actively cooking this batch.</>
+                      <>The {batchWindowSec}-second grace window has locked. Chef is actively cooking this batch.</>
                     )}
                   </p>
                 </div>

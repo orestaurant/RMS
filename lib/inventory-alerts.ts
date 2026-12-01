@@ -12,6 +12,8 @@ export interface RawMaterialAlertPayload {
   minThreshold: number
   vendorId?: string | null
   vendorName?: string | null
+  vendorPhone?: string | null
+  vendorService?: string | null
 }
 
 export interface TriggerAlertResult {
@@ -82,10 +84,10 @@ export async function checkAndTriggerLowStockAlert(
           recipientId: true,
         },
       }),
-      targetVendorId && !rawMaterial.vendorName
+      targetVendorId && (!rawMaterial.vendorName || !rawMaterial.vendorPhone)
         ? prisma.user.findUnique({
             where: { id: targetVendorId },
-            select: { name: true },
+            select: { name: true, phone: true, metadata: true },
           })
         : Promise.resolve(null),
       getPrimaryInventoryManagerId(),
@@ -108,7 +110,23 @@ export async function checkAndTriggerLowStockAlert(
       }
     }
 
+    const resolvedMeta =
+      resolvedVendor?.metadata && typeof resolvedVendor.metadata === 'object'
+        ? (resolvedVendor.metadata as Record<string, any>)
+        : {}
     const vendorName = rawMaterial.vendorName || resolvedVendor?.name || 'Unassigned'
+    const vendorPhone = rawMaterial.vendorPhone || resolvedVendor?.phone || null
+    const vendorService =
+      rawMaterial.vendorService ||
+      (typeof resolvedMeta.service === 'string' ? resolvedMeta.service : null)
+
+    const vendorContactSuffix = [
+      vendorName,
+      vendorPhone ? `📞 ${vendorPhone}` : null,
+      vendorService ? `Service: ${vendorService}` : null,
+    ]
+      .filter(Boolean)
+      .join(' · ')
 
     const metadata = {
       materialId: rawMaterial.id,
@@ -121,6 +139,8 @@ export async function checkAndTriggerLowStockAlert(
       location: rawMaterial.location,
       vendorId: targetVendorId,
       vendorName,
+      vendorPhone,
+      vendorService,
     }
 
     // 3. Create only missing active alerts in one atomic round-trip
@@ -135,7 +155,7 @@ export async function checkAndTriggerLowStockAlert(
             recipientRole: 'INVENTORY_MANAGER',
             type: 'LOW_STOCK_ALERT',
             title: `⚠️ Low Stock Alert: ${rawMaterial.name}`,
-            message: `${rawMaterial.name} at ${rawMaterial.location} is at/below threshold (${currentQty} left vs ${minThreshold} minimum). Assigned Vendor: ${vendorName}.`,
+            message: `${rawMaterial.name} at ${rawMaterial.location} is at/below threshold (${currentQty} left vs ${minThreshold} minimum). Vendor: ${vendorContactSuffix}.`,
             rawMaterialId: rawMaterial.id,
             metadata,
             status: 'PENDING',
@@ -179,10 +199,13 @@ export async function checkAndTriggerLowStockAlert(
       addNotification({
         type: 'alert',
         title: `⚠️ Low Inventory: ${rawMaterial.name}`,
-        body: `${rawMaterial.name} is down to ${currentQty} at ${rawMaterial.location}. Restock notification dispatched to ${vendorName}.`,
+        body: `${rawMaterial.name} is down to ${currentQty} at ${rawMaterial.location}. Vendor: ${vendorContactSuffix}.`,
         metadata: {
           materialName: rawMaterial.name,
           sku: rawMaterial.sku,
+          vendorName,
+          vendorPhone,
+          vendorService,
         } as any,
       })
     } catch {

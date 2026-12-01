@@ -266,6 +266,7 @@ export function CustomerDashboardView() {
   const [profile, setProfile] = useState<CustomerProfile | null>(null)
   const [orders, setOrders] = useState<CustomerOrder[]>([])
   const [serverDelta, setServerDelta] = useState(0)
+  const [windowSeconds, setWindowSeconds] = useState(20)
   const [loading, setLoading] = useState(true)
   const [pageLoading, setPageLoading] = useState(false)
   const [showSongModal, setShowSongModal] = useState(false)
@@ -392,6 +393,9 @@ export function CustomerDashboardView() {
             setOrders(strictlyCustomerOrders)
             if (typeof ordersJson.serverTime === 'number') {
               setServerDelta(ordersJson.serverTime - Date.now())
+            }
+            if (typeof ordersJson.windowSeconds === 'number' && ordersJson.windowSeconds >= 5) {
+              setWindowSeconds(ordersJson.windowSeconds)
             }
             if (ordersJson.pagination) {
               setPagination(ordersJson.pagination)
@@ -542,7 +546,7 @@ export function CustomerDashboardView() {
     [orders]
   )
 
-  const liveNowMs = useLiveTimerTick(activeOrders, serverDelta)
+  const liveNowMs = useLiveTimerTick(activeOrders, serverDelta, windowSeconds)
   const hasLiveActiveOrders = activeOrders.length > 0
 
   // Visibility-aware live sync polling (3.5s while active orders exist, 8s when idle)
@@ -1406,6 +1410,7 @@ export function CustomerDashboardView() {
                             estimatedCompletionTime={order.estimatedCompletionTime}
                             preparedAt={order.preparedAt}
                             liveBatch={order.liveBatch}
+                            defaultWindowSeconds={windowSeconds}
                             appendHref={!isServed ? `/menu?appendOrderId=${order.id}&table=${orderTableParam}` : undefined}
                           />
                         </div>

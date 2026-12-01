@@ -30,6 +30,7 @@ const RAW_MATERIAL_SELECT = {
       name: true,
       email: true,
       phone: true,
+      metadata: true,
     },
   },
 } as const
@@ -55,18 +56,17 @@ export async function GET(
     const { id } = await params
     const material = await prisma.rawMaterial.findUnique({
       where: { id },
-      include: isChef
-        ? undefined
-        : {
-            vendor: {
-              select: {
-                id: true,
-                name: true,
-                email: true,
-                phone: true,
-              },
-            },
+      include: {
+        vendor: {
+          select: {
+            id: true,
+            name: true,
+            email: true,
+            phone: true,
+            metadata: true,
           },
+        },
+      },
     })
 
     if (!material) {
@@ -77,7 +77,7 @@ export async function GET(
     }
 
     if (isChef) {
-      const { vendorId: _vId, qrCodeData: _qr, ...chefSafeMaterial } = material
+      const { qrCodeData: _qr, ...chefSafeMaterial } = material
       return NextResponse.json({
         success: true,
         data: chefSafeMaterial,
@@ -129,7 +129,13 @@ export async function PATCH(
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
-    const isChef = (await getRequestRole(request)) === 'CHEF'
+    const role = await getRequestRole(request)
+    if (role && !['ADMIN', 'SUPER_ADMIN', 'SUPERADMIN', 'INVENTORY_MANAGER', 'CHEF'].includes(role)) {
+      return NextResponse.json(
+        { success: false, message: 'Forbidden: You are not permitted to update raw materials' },
+        { status: 403 }
+      )
+    }
     const { id } = await params
     const body = await request.json()
     const {
@@ -142,13 +148,6 @@ export async function PATCH(
       minThreshold,
       vendorId,
     } = body
-
-    if (isChef && vendorId !== undefined) {
-      return NextResponse.json(
-        { success: false, message: 'Forbidden: Chefs are not permitted to reassign vendors' },
-        { status: 403 }
-      )
-    }
 
     const existing = await prisma.rawMaterial.findUnique({
       where: { id },
@@ -197,7 +196,7 @@ export async function PATCH(
         updateData.minThreshold = nextThreshold
       }
     }
-    if (!isChef && typeof vendorId === 'string' && vendorId && vendorId !== existing.vendorId) {
+    if (typeof vendorId === 'string' && vendorId && vendorId !== existing.vendorId) {
       updateData.vendorId = vendorId
     }
 
@@ -232,10 +231,19 @@ export async function PATCH(
       invalidateInventoryLookupCache()
     }
 
+    const updatedMeta =
+      updated.vendor?.metadata && typeof updated.vendor.metadata === 'object'
+        ? (updated.vendor.metadata as Record<string, any>)
+        : {}
+    const vendorService = typeof updatedMeta.service === 'string' ? updatedMeta.service : ''
+    const vendorPhone = updated.vendor?.phone || ''
+
     const alertResult = quantityOrThresholdChanged || updateData.vendorId !== undefined
       ? await checkAndTriggerLowStockAlert({
           ...updated,
           vendorName: updated.vendor?.name || null,
+          vendorPhone: vendorPhone || null,
+          vendorService: vendorService || null,
         })
       : { triggered: false }
 
@@ -248,25 +256,23 @@ export async function PATCH(
 
     const status = computeStockStatus(Number(updated.quantity), Number(updated.minThreshold))
 
-    if (isChef) {
-      const { vendorId: _vId, vendor: _vendor, ...chefSafeUpdated } = updated
-      return NextResponse.json({
-        success: true,
-        message: 'Raw material updated successfully',
-        data: {
-          ...chefSafeUpdated,
-          status,
-        },
-        alertResult: { triggered: alertResult.triggered },
-      })
-    }
-
     return NextResponse.json({
       success: true,
       message: 'Raw material updated successfully',
       data: {
         ...updated,
         vendorName: updated.vendor?.name || 'Unassigned',
+        vendorPhone,
+        vendorService,
+        vendor: updated.vendor
+          ? {
+              id: updated.vendor.id,
+              name: updated.vendor.name,
+              email: updated.vendor.email,
+              phone: vendorPhone,
+              service: vendorService,
+            }
+          : null,
         status,
       },
       alertResult,

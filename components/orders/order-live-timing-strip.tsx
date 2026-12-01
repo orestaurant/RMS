@@ -10,6 +10,7 @@ export interface OrderLiveBatchInfo {
   status: 'PREPARING_LOCK_WINDOW' | 'IN_KITCHEN_LOCKED' | 'READY' | 'SERVED'
   startedAt: number
   timerExpiresAt: number
+  durationMs?: number
   dishName: string
   totalQuantity: number
 }
@@ -22,24 +23,29 @@ export interface OrderTimingLike {
 
 /**
  * Shared single-timer hook for order lists.
- * Runs at 250ms while a 20s live window is open, 1000ms while cooking,
+ * Runs at 250ms while a live add-on window is open, 1000ms while cooking,
  * and pauses completely when idle or when the browser tab is hidden.
  */
-export function useLiveTimerTick(orders: OrderTimingLike[], serverDelta = 0): number {
+export function useLiveTimerTick(
+  orders: OrderTimingLike[],
+  serverDelta = 0,
+  defaultWindowSeconds = 20
+): number {
   const [now, setNow] = useState<number>(() => Date.now())
+  const fallbackWindowMs = Math.max(5, defaultWindowSeconds) * 1000
 
   const hasCookingOrder = orders.some((o) => {
     const st = String(o.status || '').toLowerCase()
     return st === 'preparing' || st === 'cooking'
   })
 
-  const hasOpen20sWindow = orders.some((o) => {
+  const hasOpenWindow = orders.some((o) => {
     const st = String(o.status || '').toLowerCase()
     if (st !== 'preparing' && st !== 'cooking') return false
     if (o.liveBatch?.status === 'PREPARING_LOCK_WINDOW') return true
     if (o.cookingStartedAt) {
       const startMs = new Date(o.cookingStartedAt).getTime()
-      if (Number.isFinite(startMs) && Date.now() + serverDelta < startMs + 20_000) {
+      if (Number.isFinite(startMs) && Date.now() + serverDelta < startMs + fallbackWindowMs) {
         return true
       }
     }
@@ -49,7 +55,7 @@ export function useLiveTimerTick(orders: OrderTimingLike[], serverDelta = 0): nu
   useEffect(() => {
     if (!hasCookingOrder) return
 
-    const tickMs = hasOpen20sWindow ? 250 : 1000
+    const tickMs = hasOpenWindow ? 250 : 1000
     setNow(Date.now())
 
     const interval = setInterval(() => {
@@ -59,7 +65,7 @@ export function useLiveTimerTick(orders: OrderTimingLike[], serverDelta = 0): nu
     }, tickMs)
 
     return () => clearInterval(interval)
-  }, [hasCookingOrder, hasOpen20sWindow])
+  }, [hasCookingOrder, hasOpenWindow])
 
   return now + serverDelta
 }
@@ -80,6 +86,7 @@ interface OrderLiveTimingStripProps {
   preparedAt?: string | null
   liveBatch?: OrderLiveBatchInfo | null
   appendHref?: string
+  defaultWindowSeconds?: number
 }
 
 export const OrderLiveTimingStrip = React.memo(function OrderLiveTimingStrip({
@@ -91,9 +98,11 @@ export const OrderLiveTimingStrip = React.memo(function OrderLiveTimingStrip({
   preparedAt,
   liveBatch,
   appendHref,
+  defaultWindowSeconds = 20,
 }: OrderLiveTimingStripProps) {
   const statusLower = String(status || '').toLowerCase().trim()
   const prepMins = Math.max(1, Number(estimatedPrepMinutes) || 15)
+  const fallbackWindowSec = Math.max(5, Number(defaultWindowSeconds) || 20)
 
   if (['cancelled', 'refunded', 'served', 'completed'].includes(statusLower)) {
     return null
@@ -108,7 +117,7 @@ export const OrderLiveTimingStrip = React.memo(function OrderLiveTimingStrip({
           <span>Est. Preparation Time: ~{prepMins} min</span>
         </div>
         <span className="text-[10px] font-medium text-muted-foreground">
-          20s live add-on timer starts when chef begins cooking
+          {fallbackWindowSec}s live add-on timer starts when chef begins cooking
         </span>
       </div>
     )
@@ -156,14 +165,20 @@ export const OrderLiveTimingStrip = React.memo(function OrderLiveTimingStrip({
     const prepProgress = Math.min(100, Math.max(4, (elapsedSec / totalPrepSec) * 100))
     const isOverdue = remainingPrepSec === 0
 
-    // 20-second add-on window (synced with KDS live batch or fallback to first 20s of cooking)
-    const batchExpiresAt = liveBatch?.timerExpiresAt || safeStartMs + 20_000
-    const remaining20sMs = Math.max(0, batchExpiresAt - nowMs)
-    const remaining20sSec = Math.ceil(remaining20sMs / 1000)
-    const is20sWindowOpen =
-      remaining20sMs > 0 &&
+    // Dynamic live add-on window (synced with KDS live batch or configured default)
+    const batchDurationMs =
+      liveBatch?.durationMs ||
+      (liveBatch?.timerExpiresAt && liveBatch?.startedAt
+        ? Math.max(1000, liveBatch.timerExpiresAt - liveBatch.startedAt)
+        : fallbackWindowSec * 1000)
+    const windowSec = Math.max(1, Math.round(batchDurationMs / 1000))
+    const batchExpiresAt = liveBatch?.timerExpiresAt || safeStartMs + batchDurationMs
+    const remainingWindowMs = Math.max(0, batchExpiresAt - nowMs)
+    const remainingWindowSec = Math.ceil(remainingWindowMs / 1000)
+    const isWindowOpen =
+      remainingWindowMs > 0 &&
       (!liveBatch || liveBatch.status === 'PREPARING_LOCK_WINDOW')
-    const windowProgress = Math.min(100, Math.max(0, (remaining20sMs / 20_000) * 100))
+    const windowProgress = Math.min(100, Math.max(0, (remainingWindowMs / batchDurationMs) * 100))
 
     return (
       <div className="space-y-2">
@@ -206,8 +221,8 @@ export const OrderLiveTimingStrip = React.memo(function OrderLiveTimingStrip({
           </div>
         </div>
 
-        {/* B. 20-Second Live Kitchen Window (Matches KDS 20s Batch Timer) */}
-        {is20sWindowOpen ? (
+        {/* B. Dynamic Live Kitchen Window (Matches KDS Batch Timer) */}
+        {isWindowOpen ? (
           <div className="relative overflow-hidden rounded-xl border border-amber-500/45 bg-amber-500/12 px-3 py-2">
             <div
               className="absolute left-0 top-0 h-0.5 bg-gradient-to-r from-amber-500 to-orange-500 transition-all duration-200 ease-linear"
@@ -219,9 +234,9 @@ export const OrderLiveTimingStrip = React.memo(function OrderLiveTimingStrip({
                   <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-500 opacity-75" />
                   <span className="relative inline-flex rounded-full size-2 bg-amber-500" />
                 </span>
-                <span>20s Add-on Window:</span>
+                <span>{windowSec}s Add-on Window:</span>
                 <span className="font-mono rounded bg-amber-500 text-black px-1.5 py-0.2 text-[10px]">
-                  00:{String(remaining20sSec).padStart(2, '0')}
+                  {formatMinSec(remainingWindowSec)}
                 </span>
               </div>
 
@@ -231,11 +246,11 @@ export const OrderLiveTimingStrip = React.memo(function OrderLiveTimingStrip({
                   className="inline-flex items-center gap-1 rounded-lg bg-amber-500 hover:bg-amber-600 text-black font-extrabold px-2 py-0.5 text-[10px] shadow-2xs transition-colors"
                 >
                   <Plus className="size-3" />
-                  <span>Add ({remaining20sSec}s)</span>
+                  <span>Add ({remainingWindowSec}s)</span>
                 </Link>
               ) : (
                 <span className="text-[10px] font-medium text-amber-800/80 dark:text-amber-200/80">
-                  Tap Add on Live Order within {remaining20sSec}s
+                  Tap Add on Live Order within {remainingWindowSec}s
                 </span>
               )}
             </div>
@@ -244,7 +259,7 @@ export const OrderLiveTimingStrip = React.memo(function OrderLiveTimingStrip({
           <div className="flex items-center justify-between gap-2 rounded-xl border border-border/60 bg-muted/35 px-3 py-1.5 text-[10px] text-muted-foreground">
             <span className="flex items-center gap-1.5 font-semibold">
               <Lock className="size-3 shrink-0" />
-              <span>20s Batch Window Locked — Actively cooking in kitchen</span>
+              <span>{windowSec}s Batch Window Locked — Actively cooking in kitchen</span>
             </span>
             <span className="font-mono font-bold uppercase">Locked</span>
           </div>
