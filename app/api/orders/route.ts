@@ -518,18 +518,30 @@ export async function POST(request: NextRequest) {
     }
 
     let claimedTableRecord: ResolvedTableRecord | null = resolvedTableData
+    const claimedPartyGroup = (claimedTableRecord?.metadata as any)?.partyGroup || null
+    const isPartyGroupOrder = Boolean(
+      claimedPartyGroup &&
+        ((body.partyGroupId && String(body.partyGroupId) === String(claimedPartyGroup.id)) ||
+          (body.partyMemberId &&
+            (String(body.partyMemberId) === String(claimedPartyGroup.hostMemberId) ||
+              (Array.isArray(claimedPartyGroup.members) &&
+                claimedPartyGroup.members.some(
+                  (m: any) => String(m.id) === String(body.partyMemberId)
+                )))))
+    )
 
     if (claimedTableRecord) {
       tableId = claimedTableRecord.id
       finalTableNumber = claimedTableRecord.tableNumber
 
       // Fast-fail for customer orders if table is already occupied or unavailable
+      // (unless this order belongs to an active Party Group on the occupied table)
       if (isDineIn && !isStaffPosOrder) {
         const effectiveStatus = getEffectiveTableStatus(
           claimedTableRecord.status,
           claimedTableRecord.metadata
         )
-        if (effectiveStatus !== 'available') {
+        if (effectiveStatus !== 'available' && !(isPartyGroupOrder && effectiveStatus === 'occupied')) {
           return NextResponse.json(
             {
               success: false,
@@ -859,6 +871,7 @@ export async function POST(request: NextRequest) {
       const partyGroup = (tableWithParty?.metadata as any)?.partyGroup
       if (
         partyGroup &&
+        partyGroup.billingMode !== 'self_pay' &&
         partyGroup.limitType === 'hard' &&
         Number(partyGroup.perPersonLimit) > 0 &&
         body.partyMemberId !== partyGroup.hostMemberId
@@ -892,6 +905,7 @@ export async function POST(request: NextRequest) {
         await validateAndClaimDineInTable(tx, {
           table: claimedTableRecord,
           isStaffPosOrder,
+          allowOccupiedPartyOrder: isPartyGroupOrder,
         })
       }
 

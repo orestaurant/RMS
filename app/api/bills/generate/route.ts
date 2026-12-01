@@ -709,6 +709,11 @@ export async function POST(request: NextRequest) {
           .catch(() => {})
       }
 
+      const fastGrandTotal = Number(existingBill.grandTotal)
+      const fastAmountPaid = Math.min(fastGrandTotal, Math.max(0, Number(existingBill.amountPaid || 0)))
+      const fastBalanceDue = Math.max(0, Math.round((fastGrandTotal - fastAmountPaid) * 100) / 100)
+      const fastMeta = (existingBill.metadata as any) || {}
+
       return NextResponse.json({
         success: true,
         message: 'Active bill retrieved successfully.',
@@ -722,8 +727,12 @@ export async function POST(request: NextRequest) {
           taxAmount: Number(existingBill.taxAmount),
           discountAmount: Number(existingBill.discountAmount),
           tipAmount: Number(existingBill.tipAmount),
-          grandTotal: Number(existingBill.grandTotal),
-          partyThrower: (existingBill.metadata as any)?.partyThrower || null,
+          grandTotal: fastGrandTotal,
+          amountPaid: fastAmountPaid,
+          balanceDue: fastBalanceDue,
+          partyThrower: fastMeta.partyThrower || null,
+          partyGroup: fastMeta.partyGroup || null,
+          memberPayments: Array.isArray(fastMeta.memberPayments) ? fastMeta.memberPayments : [],
         },
       })
     }
@@ -981,6 +990,11 @@ export async function POST(request: NextRequest) {
 
     invalidatePOSTablesCache()
 
+    const finalGrandTotal = Number(finalBill.grandTotal)
+    const finalAmountPaid = Math.min(finalGrandTotal, Math.max(0, Number(finalBill.amountPaid || 0)))
+    const finalBalanceDue = Math.max(0, Math.round((finalGrandTotal - finalAmountPaid) * 100) / 100)
+    const finalMeta = (finalBill.metadata as any) || {}
+
     return NextResponse.json(
       {
         success: true,
@@ -993,8 +1007,12 @@ export async function POST(request: NextRequest) {
           taxAmount: Number(finalBill.taxAmount),
           discountAmount: Number(finalBill.discountAmount),
           tipAmount: Number(finalBill.tipAmount),
-          grandTotal: Number(finalBill.grandTotal),
-          partyThrower: (finalBill.metadata as any)?.partyThrower || null,
+          grandTotal: finalGrandTotal,
+          amountPaid: finalAmountPaid,
+          balanceDue: finalBalanceDue,
+          partyThrower: finalMeta.partyThrower || null,
+          partyGroup: finalMeta.partyGroup || null,
+          memberPayments: Array.isArray(finalMeta.memberPayments) ? finalMeta.memberPayments : [],
         },
       },
       { status: 201 }

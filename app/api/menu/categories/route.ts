@@ -49,6 +49,13 @@ export async function GET(request: NextRequest) {
         id: true,
         name: true,
         description: true,
+        restaurantId: true,
+        restaurant: {
+          select: {
+            id: true,
+            name: true,
+          },
+        },
         displayOrder: true,
         isActive: true,
         status: true,
@@ -80,6 +87,8 @@ export async function GET(request: NextRequest) {
         id: c.id,
         name: c.name,
         description: c.description || '',
+        restaurantId: c.restaurantId,
+        restaurantName: c.restaurant?.name || null,
         displayOrder: c.displayOrder,
         isActive: c.isActive,
         status: c.status,

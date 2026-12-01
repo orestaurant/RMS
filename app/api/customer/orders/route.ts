@@ -3,6 +3,7 @@ import prisma from '@/lib/prisma'
 import { OrderStatusEnum, PaymentStatusEnum, Prisma } from '@prisma/client'
 import { getCustomerSession } from '@/lib/customer-auth'
 import { verifyJWT, getAdminTokenFromRequest } from '@/lib/auth'
+import { normalizePhoneForStorage } from '@/lib/phone'
 import {
   registerActiveLiveOrder,
   getKitchenStation,
@@ -135,27 +136,76 @@ export async function GET(request: NextRequest) {
 
     const sessionCutoff = new Date(Date.now() - 12 * 60 * 60 * 1000)
 
-    // Find active table(s) the customer is seated at
-    const activeCustomerOrders = await prisma.order.findMany({
-      where: {
-        OR: orConditions,
-        deletedAt: null,
-        createdAt: { gte: sessionCutoff },
-        isBilled: false,
-        status: { notIn: ['cancelled', 'CANCELLED', 'refunded'] },
-      },
-      select: {
-        tableId: true,
-      },
-      take: 10,
-    })
+    // Find active table(s) the customer is seated at (via their own orders OR active party groups)
+    const [activeCustomerOrders, candidatePartyTables] = await Promise.all([
+      prisma.order.findMany({
+        where: {
+          OR: orConditions,
+          deletedAt: null,
+          createdAt: { gte: sessionCutoff },
+          isBilled: false,
+          status: { notIn: ['cancelled', 'CANCELLED', 'refunded'] },
+        },
+        select: {
+          tableId: true,
+        },
+        take: 10,
+      }),
+      prisma.restaurantTable.findMany({
+        where: {
+          deletedAt: null,
+          metadata: {
+            path: ['partyGroup'],
+            not: Prisma.JsonNull,
+          },
+        },
+        select: {
+          id: true,
+          tableNumber: true,
+          metadata: true,
+        },
+      }),
+    ])
+
+    const normalizedCustomerPhone = normalizePhoneForStorage(cleanPhone)
+    let matchedPartyGroup: any = null
+    const partyTableIds: string[] = []
+
+    for (const tbl of candidatePartyTables) {
+      const pg = (tbl.metadata as Record<string, any> | null)?.partyGroup
+      if (!pg || typeof pg !== 'object') continue
+      const hostPhoneNorm = normalizePhoneForStorage(pg.hostPhone)
+      const isHostMatch =
+        (pg.hostCustomerId && String(pg.hostCustomerId) === String(customerId)) ||
+        (normalizedCustomerPhone && hostPhoneNorm && hostPhoneNorm === normalizedCustomerPhone)
+      const isMemberMatch =
+        Array.isArray(pg.members) &&
+        pg.members.some((m: any) => {
+          const mPhoneNorm = normalizePhoneForStorage(m?.phone)
+          return (
+            (m?.customerId && String(m.customerId) === String(customerId)) ||
+            (normalizedCustomerPhone && mPhoneNorm && mPhoneNorm === normalizedCustomerPhone)
+          )
+        })
+      if (isHostMatch || isMemberMatch) {
+        partyTableIds.push(tbl.id)
+        if (!matchedPartyGroup) {
+          matchedPartyGroup = {
+            ...pg,
+            tableId: tbl.id,
+            tableNumber: tbl.tableNumber,
+          }
+        }
+      }
+    }
 
     const activeTableIds = Array.from(
-      new Set(
-        activeCustomerOrders
+      new Set([
+        ...activeCustomerOrders
           .map((o) => o.tableId)
-          .filter((id): id is string => Boolean(id))
-      )
+          .filter((id): id is string => Boolean(id)),
+        ...partyTableIds,
+      ])
     )
 
     if (activeTableIds.length > 0) {
@@ -597,6 +647,9 @@ export async function GET(request: NextRequest) {
         liveBatch,
         customerId: order.customerId || customerId,
         customerEmail: order.customer?.email || cleanEmail || null,
+        partyGroupId: (orderMeta.partyGroupId as string) || null,
+        partyMemberId: (orderMeta.partyMemberId as string) || null,
+        partyMemberName: (orderMeta.partyMemberName as string) || null,
         tableId: order.tableId || null,
         tableNumber: resolvedTableNumber,
         branchName: order.branch?.name || 'Main Branch',
@@ -660,6 +713,7 @@ export async function GET(request: NextRequest) {
       success: true,
       serverTime,
       windowSeconds,
+      partyGroup: matchedPartyGroup,
       orders: formattedOrders,
       pagination: {
         page,

@@ -3,6 +3,23 @@ import prisma from '@/lib/prisma'
 import { successResponse, errorResponse } from '@/api/utils/responses'
 import { ValidationError } from '@/api/utils/errors'
 import { invalidatePOSTablesCache } from '@/lib/pos-cache'
+import { getCustomerSession } from '@/lib/customer-auth'
+import { buildTableNumberVariants } from '@/lib/utils'
+
+const isUuid = (val: string) =>
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(val.trim())
+
+function buildTableWhere(idOrNumber: string) {
+  const clean = idOrNumber.trim()
+  if (isUuid(clean)) {
+    return { id: clean, deletedAt: null }
+  }
+  const variants = buildTableNumberVariants(clean)
+  return {
+    OR: variants.map((v) => ({ tableNumber: { equals: v, mode: 'insensitive' as const } })),
+    deletedAt: null,
+  }
+}
 
 export async function GET(
   _request: NextRequest,
@@ -13,10 +30,7 @@ export async function GET(
     if (!id) throw new ValidationError('Table ID is required')
 
     const table = await prisma.restaurantTable.findFirst({
-      where: {
-        OR: [{ id }, { tableNumber: id }],
-        deletedAt: null,
-      },
+      where: buildTableWhere(id),
       select: {
         id: true,
         tableNumber: true,
@@ -60,10 +74,7 @@ export async function PATCH(
     const { action } = body
 
     const table = await prisma.restaurantTable.findFirst({
-      where: {
-        OR: [{ id }, { tableNumber: id }],
-        deletedAt: null,
-      },
+      where: buildTableWhere(id),
       select: { id: true, tableNumber: true, metadata: true },
     })
 
@@ -71,6 +82,7 @@ export async function PATCH(
       return NextResponse.json(errorResponse('Table not found', 'NOT_FOUND'), { status: 404 })
     }
 
+    const session = await getCustomerSession(request).catch(() => null)
     const prevMeta = (table.metadata as Record<string, any>) || {}
     const existingGroup = prevMeta.partyGroup || null
     let nextGroup = existingGroup
@@ -84,6 +96,9 @@ export async function PATCH(
         body.billingMode === 'self_pay' || body.billingMode === 'host_all' ? body.billingMode : 'host_limit'
       const code = String(body.code || Math.floor(1000 + Math.random() * 9000))
       const hostMemberId = String(body.hostMemberId || `host-${Date.now()}`)
+      const hostCustomerId = body.hostCustomerId
+        ? String(body.hostCustomerId)
+        : session?.customerId || null
 
       nextGroup = {
         id: `pg-${Date.now()}`,
@@ -91,6 +106,7 @@ export async function PATCH(
         tableId: table.id,
         tableNumber: table.tableNumber,
         hostMemberId,
+        hostCustomerId,
         hostName,
         hostPhone,
         perPersonLimit,
@@ -100,6 +116,7 @@ export async function PATCH(
         members: [
           {
             id: hostMemberId,
+            customerId: hostCustomerId,
             name: hostName,
             phone: hostPhone,
             isHost: true,
@@ -114,19 +131,29 @@ export async function PATCH(
       const memberName = String(body.memberName || 'Guest').trim().slice(0, 80)
       const memberPhone = String(body.memberPhone || '').trim().slice(0, 20)
       const memberId = String(body.memberId || `guest-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`)
+      const memberCustomerId = body.customerId
+        ? String(body.customerId)
+        : session?.customerId || null
 
       const members = Array.isArray(existingGroup.members) ? [...existingGroup.members] : []
       const existingIdx = members.findIndex(
         (m: any) =>
           m.id === memberId ||
+          (memberCustomerId && m.customerId && m.customerId === memberCustomerId) ||
           (memberPhone && m.phone && m.phone === memberPhone) ||
           m.name.toLowerCase() === memberName.toLowerCase()
       )
       if (existingIdx >= 0) {
-        members[existingIdx] = { ...members[existingIdx], name: memberName, phone: memberPhone || members[existingIdx].phone }
+        members[existingIdx] = {
+          ...members[existingIdx],
+          name: memberName,
+          phone: memberPhone || members[existingIdx].phone,
+          customerId: memberCustomerId || members[existingIdx].customerId || null,
+        }
       } else {
         members.push({
           id: memberId,
+          customerId: memberCustomerId,
           name: memberName,
           phone: memberPhone,
           isHost: false,

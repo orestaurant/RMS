@@ -125,9 +125,10 @@ export async function validateAndClaimDineInTable(
   params: {
     table: ResolvedTableRecord
     isStaffPosOrder: boolean
+    allowOccupiedPartyOrder?: boolean
   }
 ): Promise<void> {
-  const { table, isStaffPosOrder } = params
+  const { table, isStaffPosOrder, allowOccupiedPartyOrder = false } = params
   const existingMeta =
     table.metadata && typeof table.metadata === 'object'
       ? ({ ...(table.metadata as Record<string, any>) } as Record<string, any>)
@@ -154,6 +155,10 @@ export async function validateAndClaimDineInTable(
     return
   }
 
+  if (allowOccupiedPartyOrder && effectiveStatus === 'occupied') {
+    return
+  }
+
   if (effectiveStatus !== 'available') {
     throw new TableBookingConflictError(
       formatUnavailableTableMessage(table.tableNumber, effectiveStatus),
@@ -168,6 +173,21 @@ export async function validateAndClaimDineInTable(
 
   const activeOrderExists = await hasActiveTableOrder(tx, table.id)
   if (activeOrderExists) {
+    if (allowOccupiedPartyOrder) {
+      await tx.restaurantTable
+        .updateMany({
+          where: { id: table.id, status: 'available', deletedAt: null },
+          data: {
+            status: 'occupied',
+            metadata: {
+              ...existingMeta,
+              occupiedSince: occupiedSinceTime,
+            },
+          },
+        })
+        .catch(() => {})
+      return
+    }
     await tx.restaurantTable
       .updateMany({
         where: { id: table.id, status: 'available', deletedAt: null },

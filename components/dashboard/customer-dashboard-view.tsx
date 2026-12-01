@@ -2,6 +2,7 @@
 
 import { useEffect, useState, useCallback, useRef, useMemo } from 'react'
 import Link from 'next/link'
+import { useRouter } from 'next/navigation'
 import {
   ShoppingBag,
   Clock,
@@ -39,6 +40,13 @@ import {
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
 import { useAuthContext } from '@/hooks/useAuthContext'
 import { cn } from '@/lib/utils'
 import { LiveBatchAddonBanner } from '@/components/orders/LiveBatchAddonBanner'
@@ -96,6 +104,7 @@ interface MenuDiscoveryItem {
   name: string
   description?: string
   categoryId?: string
+  restaurantId?: string
   category: string
   price: number
   image?: string
@@ -111,6 +120,8 @@ interface MenuCategoryItem {
   id: string
   name: string
   description?: string
+  restaurantId?: string
+  restaurantName?: string | null
   itemCount?: number
   isActive?: boolean
 }
@@ -262,6 +273,7 @@ function VegNonVegBadge({ isVeg }: { isVeg?: boolean }) {
 }
 
 export function CustomerDashboardView() {
+  const router = useRouter()
   const { auth } = useAuthContext()
   const [profile, setProfile] = useState<CustomerProfile | null>(null)
   const [orders, setOrders] = useState<CustomerOrder[]>([])
@@ -292,6 +304,29 @@ export function CustomerDashboardView() {
   const [discoveryLoading, setDiscoveryLoading] = useState(true)
   const [failedImages, setFailedImages] = useState<Record<string, boolean>>({})
   const cravingsScrollRef = useRef<HTMLDivElement>(null)
+  const [restaurantPicker, setRestaurantPicker] = useState<{
+    open: boolean
+    title: string
+    subtitle: string
+    categoryName?: string
+    dishId?: string
+    appendOrderId?: string
+    appendTableNumber?: string | null
+    matchedRestaurants: Array<{
+      id: string
+      name: string
+      slug: string
+      cuisineType?: string | null
+      address?: string | null
+      logoUrl?: string | null
+      dishCount?: number
+    }>
+  }>({
+    open: false,
+    title: '',
+    subtitle: '',
+    matchedRestaurants: [],
+  })
 
   // Review & 10% Off reward state synced from /api/customer/feedback
   const [reviewDiscountPercent, setReviewDiscountPercent] = useState(10)
@@ -361,13 +396,26 @@ export function CustomerDashboardView() {
         if (ordersRes.ok) {
           const ordersJson = await ordersRes.json()
           if (ordersJson.success && Array.isArray(ordersJson.orders)) {
+            const activePartyGroup = ordersJson.partyGroup || null
+            setDashboardPartyGroup(activePartyGroup)
+
             const targetCustomerId = loadedProfile?.id || auth?.id
             const targetEmail = (loadedProfile?.email || auth?.email || '').toLowerCase().trim()
 
-            // Strict Account-Based Order Filtering:
-            // Strictly exclude any walk-in, anonymous, table-only, or other customers' orders
+            // Strict Account-Based Order Filtering (with Party Group table exception for host/members):
+            // Exclude unrelated walk-in, anonymous, table-only, or other customers' orders
             const strictlyCustomerOrders = ordersJson.orders.filter((order: CustomerOrder) => {
               if (!order) return false
+
+              const isPartyOrder = Boolean(
+                (order as any).partyGroupId ||
+                  (activePartyGroup?.tableNumber &&
+                    order.tableNumber &&
+                    String(order.tableNumber).toLowerCase() === String(activePartyGroup.tableNumber).toLowerCase())
+              )
+              if (isPartyOrder) {
+                return true
+              }
 
               const orderCustId = order.customerId
               const orderCustEmail = (order.customerEmail || '').toLowerCase().trim()
@@ -560,13 +608,14 @@ export function CustomerDashboardView() {
     return () => clearInterval(poll)
   }, [hasLiveActiveOrders, fetchCustomerData])
 
-  const activeTableNumber = useMemo(
-    () => activeOrders.find((o) => o.tableNumber)?.tableNumber || null,
-    [activeOrders]
-  )
-
   // Live Party Group Tracker State
+  const [dashboardPartyGroup, setDashboardPartyGroup] = useState<any>(null)
   const [partyGroup, setPartyGroup] = useState<any>(null)
+
+  const activeTableNumber = useMemo(
+    () => activeOrders.find((o) => o.tableNumber)?.tableNumber || dashboardPartyGroup?.tableNumber || null,
+    [activeOrders, dashboardPartyGroup]
+  )
   const [partyBillStats, setPartyBillStats] = useState<{
     billId?: string
     grandTotal: number
@@ -659,6 +708,114 @@ export function CustomerDashboardView() {
     [activeOrders]
   )
 
+  const buildRestaurantMenuHref = useCallback(
+    (
+      restaurantId: string,
+      opts?: {
+        categoryName?: string
+        dishId?: string
+        appendOrderId?: string
+        appendTableNumber?: string | null
+      }
+    ) => {
+      const params = new URLSearchParams()
+      params.set('restaurantId', restaurantId)
+      if (opts?.categoryName) params.set('category', opts.categoryName)
+      if (opts?.dishId) params.set('dishId', opts.dishId)
+      if (opts?.appendOrderId) {
+        params.set('appendOrderId', opts.appendOrderId)
+        if (opts.appendTableNumber) params.set('table', opts.appendTableNumber)
+      }
+      return `/menu?${params.toString()}`
+    },
+    []
+  )
+
+  const handleCategoryClick = useCallback(
+    (cat: MenuCategoryItem) => {
+      const catNameLower = cat.name.toLowerCase().trim()
+      const linkedIds = new Set<string>()
+      if (cat.restaurantId) linkedIds.add(cat.restaurantId)
+      for (const c of categories) {
+        if (c.name.toLowerCase().trim() === catNameLower && c.restaurantId) {
+          linkedIds.add(c.restaurantId)
+        }
+      }
+      for (const d of featuredDishes) {
+        if ((d.category || '').toLowerCase().trim() === catNameLower && d.restaurantId) {
+          linkedIds.add(d.restaurantId)
+        }
+      }
+      const matched =
+        linkedIds.size > 0
+          ? restaurants.filter((r) => linkedIds.has(r.id))
+          : restaurants
+
+      if (matched.length > 0) {
+        setRestaurantPicker({
+          open: true,
+          title: 'Select Restaurant',
+          subtitle: `"${cat.name}" is linked to a restaurant. Choose one to explore its menu:`,
+          categoryName: cat.name,
+          matchedRestaurants: matched,
+        })
+        return
+      }
+      router.push(`/menu?category=${encodeURIComponent(cat.name)}`)
+    },
+    [categories, featuredDishes, restaurants, router]
+  )
+
+  const handleDishClick = useCallback(
+    (dish: MenuDiscoveryItem) => {
+      const dishNameLower = dish.name.toLowerCase().trim()
+      const linkedIds = new Set<string>()
+      if (dish.restaurantId) linkedIds.add(dish.restaurantId)
+      for (const d of featuredDishes) {
+        if (d.name.toLowerCase().trim() === dishNameLower && d.restaurantId) {
+          linkedIds.add(d.restaurantId)
+        }
+      }
+      const matched =
+        linkedIds.size > 0
+          ? restaurants.filter((r) => linkedIds.has(r.id))
+          : restaurants
+
+      if (matched.length > 0) {
+        setRestaurantPicker({
+          open: true,
+          title: 'Select Restaurant',
+          subtitle: `"${dish.name}" is available at — select a restaurant to continue:`,
+          dishId: dish.id,
+          appendOrderId: firstAppendableOrder?.id,
+          appendTableNumber: firstAppendableOrder?.tableNumber,
+          matchedRestaurants: matched,
+        })
+        return
+      }
+      const fallbackUrl = firstAppendableOrder
+        ? `/menu?appendOrderId=${firstAppendableOrder.id}&dishId=${dish.id}&table=${encodeURIComponent(
+            firstAppendableOrder.tableNumber || ''
+          )}`
+        : `/menu?dishId=${dish.id}`
+      router.push(fallbackUrl)
+    },
+    [featuredDishes, restaurants, firstAppendableOrder, router]
+  )
+
+  const handleMenuShortcutClick = useCallback(() => {
+    if (restaurants.length > 0) {
+      setRestaurantPicker({
+        open: true,
+        title: 'Select Restaurant',
+        subtitle: 'Choose a restaurant to explore its digital menu without table lock:',
+        matchedRestaurants: restaurants,
+      })
+      return
+    }
+    router.push('/menu')
+  }, [restaurants, router])
+
   const feedbackHref = useMemo(() => {
     const params = new URLSearchParams()
     if (activeTableNumber) params.set('table', activeTableNumber)
@@ -682,13 +839,14 @@ export function CustomerDashboardView() {
         setSelectedTableForBill(order.tableNumber || activeTableNumber || '')
       } else {
         const firstOrder = activeOrders[0]
-        const shouldUseSingleOrder = activeOrders.length === 1 || !firstOrder?.tableNumber
+        const isPartyActive = Boolean(partyGroup || dashboardPartyGroup)
+        const shouldUseSingleOrder = !isPartyActive && (activeOrders.length === 1 || !firstOrder?.tableNumber)
         setSelectedOrderIdForBill(shouldUseSingleOrder && firstOrder ? firstOrder.id : null)
-        setSelectedTableForBill(activeTableNumber || '')
+        setSelectedTableForBill(activeTableNumber || dashboardPartyGroup?.tableNumber || '')
       }
       setShowBillModal(true)
     },
-    [activeOrders, activeTableNumber]
+    [activeOrders, activeTableNumber, partyGroup, dashboardPartyGroup]
   )
 
   // Map category names to the first dish image in that category for Zomato-style craving circles
@@ -946,16 +1104,11 @@ export function CustomerDashboardView() {
                 const VisualIcon = visual.Icon
 
                 return (
-                  <Link
+                  <button
                     key={cat.id}
-                    href={
-                      activeTableNumber
-                        ? `/menu?category=${encodeURIComponent(cat.name)}&table=${encodeURIComponent(
-                            activeTableNumber
-                          )}`
-                        : `/menu?category=${encodeURIComponent(cat.name)}`
-                    }
-                    className="group flex flex-col items-center gap-2 shrink-0 w-22 sm:w-24 text-center"
+                    type="button"
+                    onClick={() => handleCategoryClick(cat)}
+                    className="group flex flex-col items-center gap-2 shrink-0 w-22 sm:w-24 text-center cursor-pointer"
                   >
                     <div
                       className={cn(
@@ -980,13 +1133,13 @@ export function CustomerDashboardView() {
                       <p className="text-xs font-bold text-foreground group-hover:text-[#E23744] transition-colors line-clamp-1">
                         {cat.name}
                       </p>
-                      {typeof cat.itemCount === 'number' && cat.itemCount > 0 && (
-                        <p className="text-[10px] text-muted-foreground font-medium">
-                          {cat.itemCount} {cat.itemCount === 1 ? 'dish' : 'dishes'}
+                      {cat.restaurantName && (
+                        <p className="text-[9px] text-muted-foreground/80 truncate max-w-[88px]">
+                          {cat.restaurantName}
                         </p>
                       )}
                     </div>
-                  </Link>
+                  </button>
                 )
               })}
             </div>
@@ -1016,7 +1169,9 @@ export function CustomerDashboardView() {
                   <CardTitle className="text-sm sm:text-base font-extrabold flex items-center gap-2">
                     <span>{partyGroup.hostName}&apos;s Party · Table {activeTableNumber}</span>
                     <Badge variant="outline" className="text-[10px] border-amber-500/40 text-amber-700 dark:text-amber-300">
-                      ₹{partyGroup.perPersonLimit || 0}/person ({partyGroup.limitType === 'hard' ? 'Hard Cap' : 'Soft'})
+                      {partyGroup.billingMode === 'self_pay'
+                        ? 'Everyone Pays Own'
+                        : `₹${partyGroup.perPersonLimit || 0}/person (${partyGroup.limitType === 'hard' ? 'Hard Cap' : 'Soft'})`}
                     </Badge>
                   </CardTitle>
                   <CardDescription className="text-xs">
@@ -1048,7 +1203,7 @@ export function CustomerDashboardView() {
                 </Button>
                 <Button
                   size="sm"
-                  onClick={() => openBillModalForOrder(activeOrders[0])}
+                  onClick={() => openBillModalForOrder()}
                   className="h-8 text-xs font-extrabold rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer"
                 >
                   Pay Share / Bill
@@ -1134,7 +1289,7 @@ export function CustomerDashboardView() {
             {partyMemberBreakdown.length > 0 && (
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
                 {partyMemberBreakdown.map((m) => {
-                  const limit = Number(partyGroup.perPersonLimit || 0)
+                  const limit = partyGroup.billingMode === 'self_pay' ? 0 : Number(partyGroup.perPersonLimit || 0)
                   const overLimit = limit > 0 && m.spent > limit
                   return (
                     <div
@@ -1245,15 +1400,15 @@ export function CustomerDashboardView() {
                   <p className="mt-1 max-w-sm text-xs text-muted-foreground leading-relaxed">
                     Hungry? Browse our digital menu for freshly cooked starters, biryanis, pizzas &amp; desserts — served straight to your table.
                   </p>
-                  <Link href="/menu" className="mt-4">
-                    <Button
-                      size="sm"
-                      className="h-9 gap-2 rounded-xl bg-[#E23744] hover:bg-[#CB202D] text-white px-4 text-xs font-bold shadow-sm shadow-[#E23744]/25 cursor-pointer"
-                    >
-                      <Sparkles className="size-3.5" />
-                      <span>Explore Menu &amp; Order</span>
-                    </Button>
-                  </Link>
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={handleMenuShortcutClick}
+                    className="mt-4 h-9 gap-2 rounded-xl bg-[#E23744] hover:bg-[#CB202D] text-white px-4 text-xs font-bold shadow-sm shadow-[#E23744]/25 cursor-pointer"
+                  >
+                    <Sparkles className="size-3.5" />
+                    <span>Explore Menu &amp; Order</span>
+                  </Button>
                 </div>
               ) : (
                 <div className={cn('space-y-4 transition-opacity duration-200', pageLoading && 'opacity-50 pointer-events-none')}>
@@ -1617,9 +1772,7 @@ export function CustomerDashboardView() {
 
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
                 {restaurants.map((rest) => {
-                  const restMenuHref = activeTableNumber
-                    ? `/menu?restaurantId=${encodeURIComponent(rest.id)}&table=${encodeURIComponent(activeTableNumber)}`
-                    : `/menu?restaurantId=${encodeURIComponent(rest.id)}`
+                  const restMenuHref = `/menu?restaurantId=${encodeURIComponent(rest.id)}`
 
                   return (
                     <Link
@@ -1669,23 +1822,21 @@ export function CustomerDashboardView() {
             <section className="space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <div>
-                  <h2 className="text-base sm:text-lg font-extrabold tracking-tight text-foreground flex items-center gap-2">
-                    <span>Chef&apos;s Picks &amp; Popular Today</span>
-                    <Badge className="bg-[#E23744]/10 text-[#E23744] dark:text-rose-400 border-[#E23744]/20 text-[10px] font-bold">
-                      Freshly Prepared
-                    </Badge>
+                  <h2 className="text-base sm:text-lg font-extrabold tracking-tight text-foreground">
+                    Popular Dishes
                   </h2>
                   <p className="text-xs text-muted-foreground">
                     Guest-favorite dishes ready to order directly to your table
                   </p>
                 </div>
-                <Link
-                  href="/menu"
-                  className="inline-flex items-center gap-1 text-xs font-bold text-[#E23744] hover:text-[#CB202D] transition-colors shrink-0"
+                <button
+                  type="button"
+                  onClick={handleMenuShortcutClick}
+                  className="inline-flex items-center gap-1 text-xs font-bold text-[#E23744] hover:text-[#CB202D] transition-colors shrink-0 cursor-pointer"
                 >
                   <span>See full menu</span>
                   <ArrowUpRight className="size-3.5" />
-                </Link>
+                </button>
               </div>
 
               {discoveryLoading ? (
@@ -1700,19 +1851,12 @@ export function CustomerDashboardView() {
                     const showDishImg = Boolean(dish.image && !failedImages[`dish-${dish.id}`])
                     const visual = getCategoryVisual(dish.category || '')
                     const DishIcon = visual.Icon
-                    const orderLink = firstAppendableOrder
-                      ? `/menu?appendOrderId=${firstAppendableOrder.id}&dishId=${dish.id}&table=${encodeURIComponent(
-                          firstAppendableOrder.tableNumber || ''
-                        )}`
-                      : activeTableNumber
-                        ? `/menu?dishId=${dish.id}&table=${encodeURIComponent(activeTableNumber)}`
-                        : `/menu?dishId=${dish.id}`
-
                     return (
-                      <Link
+                      <button
                         key={dish.id}
-                        href={orderLink}
-                        className="group flex flex-col overflow-hidden rounded-2xl border border-border/70 bg-card shadow-xs hover:shadow-lg hover:border-[#E23744]/40 hover:-translate-y-0.5 transition-all duration-200"
+                        type="button"
+                        onClick={() => handleDishClick(dish)}
+                        className="group flex flex-col text-left overflow-hidden rounded-2xl border border-border/70 bg-card shadow-xs hover:shadow-lg hover:border-[#E23744]/40 hover:-translate-y-0.5 transition-all duration-200 cursor-pointer"
                       >
                         {/* Dish Cover Image with Zomato Rating & Prep Time Overlay */}
                         <div className={cn('relative h-32 w-full overflow-hidden bg-gradient-to-br', visual.gradient)}>
@@ -1781,7 +1925,7 @@ export function CustomerDashboardView() {
                             </span>
                           </div>
                         </div>
-                      </Link>
+                      </button>
                     )
                   })}
                 </div>
@@ -1922,11 +2066,12 @@ export function CustomerDashboardView() {
 
               {/* Compact 2-up Grid: Digital Menu & Order Receipts */}
               <div className="grid grid-cols-2 gap-2.5 pt-1">
-                <Link
-                  href="/menu"
-                  className="group flex flex-col justify-between gap-2.5 rounded-xl border border-border/70 bg-muted/20 p-3.5 hover:border-orange-500/40 hover:bg-orange-500/[0.05] transition-all"
+                <button
+                  type="button"
+                  onClick={handleMenuShortcutClick}
+                  className="group flex flex-col justify-between gap-2.5 rounded-xl border border-border/70 bg-muted/20 p-3.5 hover:border-orange-500/40 hover:bg-orange-500/[0.05] transition-all text-left cursor-pointer"
                 >
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between w-full">
                     <div className="size-8 rounded-lg bg-orange-500/15 text-orange-600 dark:text-orange-400 flex items-center justify-center">
                       <UtensilsCrossed className="size-4" />
                     </div>
@@ -1936,7 +2081,7 @@ export function CustomerDashboardView() {
                     <p className="text-xs font-bold text-foreground">Digital Menu</p>
                     <p className="text-[10px] text-muted-foreground mt-0.5">Dishes &amp; prices</p>
                   </div>
-                </Link>
+                </button>
 
                 <Link
                   href="/customer-orders"
@@ -1981,6 +2126,81 @@ export function CustomerDashboardView() {
         tableNumber={activeTableNumber || 'Guest'}
         guestName={customerName}
       />
+
+      {/* Restaurant Selection Modal when clicking linked dish/category/menu */}
+      <Dialog
+        open={restaurantPicker.open}
+        onOpenChange={(open) =>
+          setRestaurantPicker((prev) => ({ ...prev, open }))
+        }
+      >
+        <DialogContent className="sm:max-w-md rounded-3xl p-5 sm:p-6">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-base sm:text-lg font-extrabold">
+              <div className="size-8 rounded-xl bg-[#E23744]/10 text-[#E23744] flex items-center justify-center shrink-0">
+                <Store className="size-4" />
+              </div>
+              <span>{restaurantPicker.title || 'Select Restaurant'}</span>
+            </DialogTitle>
+            <DialogDescription className="text-xs text-muted-foreground">
+              {restaurantPicker.subtitle}
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="space-y-2.5 max-h-[60vh] overflow-y-auto pt-1">
+            {restaurantPicker.matchedRestaurants.map((rest) => {
+              const targetHref = buildRestaurantMenuHref(rest.id, {
+                categoryName: restaurantPicker.categoryName,
+                dishId: restaurantPicker.dishId,
+                appendOrderId: restaurantPicker.appendOrderId,
+                appendTableNumber: restaurantPicker.appendTableNumber,
+              })
+              return (
+                <button
+                  key={rest.id}
+                  type="button"
+                  onClick={() => {
+                    setRestaurantPicker((prev) => ({ ...prev, open: false }))
+                    router.push(targetHref)
+                  }}
+                  className="w-full flex items-center justify-between gap-3 p-3.5 rounded-2xl border border-border/70 bg-card hover:border-[#E23744]/50 hover:bg-[#E23744]/[0.03] transition-all text-left cursor-pointer group"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    {rest.logoUrl ? (
+                      <img
+                        src={rest.logoUrl}
+                        alt={rest.name}
+                        className="size-11 rounded-xl object-cover border border-border/60 shrink-0"
+                      />
+                    ) : (
+                      <div className="size-11 rounded-xl bg-[#E23744]/10 text-[#E23744] flex items-center justify-center shrink-0 border border-[#E23744]/20">
+                        <Store className="size-5" />
+                      </div>
+                    )}
+                    <div className="min-w-0">
+                      <p className="text-sm font-extrabold text-foreground group-hover:text-[#E23744] transition-colors truncate">
+                        {rest.name}
+                      </p>
+                      <p className="text-[11px] text-muted-foreground truncate">
+                        {[
+                          rest.cuisineType,
+                          typeof rest.dishCount === 'number' ? `${rest.dishCount} dishes` : null,
+                        ]
+                          .filter(Boolean)
+                          .join(' · ') || 'Explore menu'}
+                      </p>
+                    </div>
+                  </div>
+                  <span className="shrink-0 inline-flex items-center gap-1 h-8 px-3 rounded-xl text-xs font-bold bg-[#E23744]/10 text-[#E23744] group-hover:bg-[#E23744] group-hover:text-white transition-colors">
+                    Select
+                    <ArrowRight className="size-3.5" />
+                  </span>
+                </button>
+              )
+            })}
+          </div>
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }

@@ -27,6 +27,7 @@ export const revalidate = 0
 export async function GET(request: NextRequest) {
   try {
     const requestedBranchId = request.nextUrl.searchParams.get('branchId')
+    const requestedRestaurantId = request.nextUrl.searchParams.get('restaurantId')
     const isPublicAvailability = request.nextUrl.searchParams.get('public') === '1'
     const authContext = extractAuthContext(request)
     const tenantContext = extractTenantContext(authContext)
@@ -49,6 +50,16 @@ export async function GET(request: NextRequest) {
         organizationId = branch.organizationId
         setCachedBranchMeta(branch)
       }
+    } else if (requestedRestaurantId) {
+      const restBranch = await prisma.branch.findFirst({
+        where: { restaurantId: requestedRestaurantId },
+        orderBy: { isPrimary: 'desc' },
+        select: { id: true, organizationId: true, restaurantId: true },
+      })
+      if (restBranch) {
+        branchId = restBranch.id
+        organizationId = restBranch.organizationId
+      }
     } else if (!branchId) {
       const primaryBranch = await prisma.branch.findFirst({
         orderBy: { isPrimary: 'desc' },
@@ -63,7 +74,7 @@ export async function GET(request: NextRequest) {
       }
     }
 
-    const cacheKey = `${isPublicAvailability ? 'pub' : 'staff'}:${organizationId}:${branchId}`
+    const cacheKey = `${isPublicAvailability ? 'pub' : 'staff'}:${organizationId}:${requestedRestaurantId || branchId}`
     const cachedTables = getTablesViewCache(cacheKey, 4000)
     if (cachedTables) {
       return NextResponse.json(cachedTables, {
@@ -77,11 +88,16 @@ export async function GET(request: NextRequest) {
     const sessionCutoff = new Date(Date.now() - 12 * 60 * 60 * 1000)
     const [tables, requestedBills] = await Promise.all([
       prisma.restaurantTable.findMany({
-        where: {
-          organizationId,
-          branchId,
-          deletedAt: null,
-        },
+        where: requestedRestaurantId
+          ? {
+              restaurantId: requestedRestaurantId,
+              deletedAt: null,
+            }
+          : {
+              organizationId,
+              branchId,
+              deletedAt: null,
+            },
         select: {
           id: true,
           tableNumber: true,

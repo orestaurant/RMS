@@ -44,6 +44,8 @@ export interface CachedCategory {
   id: string
   name: string
   description: string
+  restaurantId?: string
+  restaurantName?: string | null
   displayOrder: number
   isActive: boolean
   status: string

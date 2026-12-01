@@ -67,6 +67,13 @@ import { Badge } from '@/components/ui/badge'
 import { Card, CardContent } from '@/components/ui/card'
 import { Textarea } from '@/components/ui/textarea'
 import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
+import {
   cn,
   findMatchingTable,
   formatUnavailableTableMessage,
@@ -227,6 +234,7 @@ export function CustomerMenu() {
   const [selectedTableId, setSelectedTableId] = useState<string | null>(null)
   const [isTableLocked, setIsTableLocked] = useState<boolean>(false)
   const [showTableModal, setShowTableModal] = useState<boolean>(false)
+  const [showCartTablePicker, setShowCartTablePicker] = useState<boolean>(false)
   const [manualTableInput, setManualTableInput] = useState<string>('')
   const [liveTables, setLiveTables] = useState<
     Array<{
@@ -567,8 +575,6 @@ export function CustomerMenu() {
     } else if (savedTable && savedTable.trim()) {
       setTableNumber(savedTable.trim())
       setIsTableLocked(true)
-    } else if (!isDriveInParam && initialMode !== 'drive_in') {
-      setShowTableModal(true)
     }
   }, [searchParams])
 
@@ -639,7 +645,10 @@ export function CustomerMenu() {
   // Fetch real-time restaurant table statuses so customers only book available tables
   const loadLiveTables = useCallback(async () => {
     try {
-      const res = await fetch('/api/tables?public=1', { cache: 'no-store' })
+      const tableUrl = urlRestaurantId
+        ? `/api/tables?public=1&restaurantId=${encodeURIComponent(urlRestaurantId)}`
+        : '/api/tables?public=1'
+      const res = await fetch(tableUrl, { cache: 'no-store' })
       if (!res.ok) return
       const json = await res.json()
       if (json.success && Array.isArray(json.data)) {
@@ -650,7 +659,7 @@ export function CustomerMenu() {
     } finally {
       setTablesLoading(false)
     }
-  }, [])
+  }, [urlRestaurantId])
 
   const diningTables = useMemo(
     () => liveTables.filter((t) => t.tableNumber.trim().toLowerCase() !== 'takeaway'),
@@ -667,17 +676,37 @@ export function CustomerMenu() {
     [diningTables]
   )
 
+  const urlPartyCode = searchParams?.get('party')
+  const isPartyTableSession = Boolean(
+    urlPartyCode ||
+      (partyGroup &&
+        (partyMemberId ||
+          (partyGroup.tableNumber &&
+            matchedSelectedTable?.tableNumber &&
+            partyGroup.tableNumber.toLowerCase() === matchedSelectedTable.tableNumber.toLowerCase())))
+  )
+
   const isSelectedTableUnavailable = Boolean(
     orderMode === 'dine_in' &&
       !isAppendMode &&
       tableNumber &&
       matchedSelectedTable &&
-      !isTableAvailableStatus(matchedSelectedTable.status)
+      !isTableAvailableStatus(matchedSelectedTable.status) &&
+      !(isPartyTableSession && String(matchedSelectedTable.status).toLowerCase() === 'occupied')
   )
 
   // Clear or warn immediately when pre-selected/cached table is occupied or unavailable
+  // (Skip clearing for active Party Group sessions so QR-scanning guests stay locked on the party table)
   useEffect(() => {
     if (orderMode !== 'dine_in' || isAppendMode || !tableNumber || !matchedSelectedTable) return
+
+    if (isPartyTableSession && String(matchedSelectedTable.status).toLowerCase() === 'occupied') {
+      if (selectedTableId !== matchedSelectedTable.id) {
+        setSelectedTableId(matchedSelectedTable.id)
+      }
+      setTableSelectionError(null)
+      return
+    }
 
     if (!isTableAvailableStatus(matchedSelectedTable.status)) {
       const msg = formatUnavailableTableMessage(
@@ -692,11 +721,10 @@ export function CustomerMenu() {
       if (typeof window !== 'undefined') {
         localStorage.removeItem('rms_customer_table')
       }
-      setShowTableModal(true)
     } else if (selectedTableId !== matchedSelectedTable.id) {
       setSelectedTableId(matchedSelectedTable.id)
     }
-  }, [orderMode, isAppendMode, tableNumber, matchedSelectedTable, selectedTableId])
+  }, [orderMode, isAppendMode, tableNumber, matchedSelectedTable, selectedTableId, isPartyTableSession])
 
   // Restore saved party member identity & sync active partyGroup for the selected table
   useEffect(() => {
@@ -718,6 +746,18 @@ export function CustomerMenu() {
       const json = await res.json()
       if (json?.success && json.data?.partyGroup) {
         setPartyGroup(json.data.partyGroup)
+        const resolvedTblNum = json.data.tableNumber || json.data.partyGroup.tableNumber
+        const resolvedTblId = json.data.tableId || json.data.partyGroup.tableId
+        if (resolvedTblNum && !tableNumber) {
+          setTableNumber(resolvedTblNum)
+          setIsTableLocked(true)
+          if (typeof window !== 'undefined') {
+            localStorage.setItem('rms_customer_table', resolvedTblNum)
+          }
+        }
+        if (resolvedTblId && selectedTableId !== resolvedTblId) {
+          setSelectedTableId(resolvedTblId)
+        }
         const urlPartyCode = searchParams?.get('party')
         const savedId = typeof window !== 'undefined' ? localStorage.getItem('rms_party_member_id') : ''
         const alreadyMember =
@@ -769,9 +809,10 @@ export function CustomerMenu() {
         body: JSON.stringify({
           action: 'create',
           hostMemberId,
+          hostCustomerId: customerAuth?.id || undefined,
           hostName: partyHostName.trim(),
           hostPhone: partyHostPhone.trim(),
-          perPersonLimit: Number(partyLimitInput) || 200,
+          perPersonLimit: partyBillingMode === 'self_pay' ? 0 : (Number(partyLimitInput) || 200),
           limitType: partyLimitType,
           billingMode: partyBillingMode,
         }),
@@ -780,6 +821,16 @@ export function CustomerMenu() {
       if (!res.ok || !json.success) throw new Error(json.message || 'Failed to create party group')
       const created = json.data.partyGroup
       setPartyGroup(created)
+      if (created?.tableNumber) {
+        setTableNumber(created.tableNumber)
+        setIsTableLocked(true)
+        if (typeof window !== 'undefined') {
+          localStorage.setItem('rms_customer_table', created.tableNumber)
+        }
+      }
+      if (created?.tableId) {
+        setSelectedTableId(created.tableId)
+      }
       setPartyMemberId(hostMemberId)
       setPartyMemberName(partyHostName.trim())
       if (typeof window !== 'undefined') {
@@ -846,6 +897,7 @@ export function CustomerMenu() {
       const json = await res.json()
       if (!res.ok || !json.success) throw new Error(json.message || 'Failed to update mode')
       setPartyGroup(json.data.partyGroup)
+      if (nextMode === 'self_pay') setIsEditingPartyLimit(false)
     } catch (err: any) {
       setPartyError(err.message || 'Could not update party mode')
     } finally {
@@ -1032,6 +1084,7 @@ export function CustomerMenu() {
         localStorage.setItem('rms_customer_order_mode', 'dine_in')
       }
       setShowTableModal(false)
+      setShowCartTablePicker(false)
     },
     []
   )
@@ -1524,8 +1577,9 @@ export function CustomerMenu() {
       }
     } else if (!isAppendMode) {
       if (!tableNumber) {
-        setShowTableModal(true)
-        setOrderError('Please select an available dine-in table before placing your order.')
+        setShowCartTablePicker(true)
+        setIsCartOpen(true)
+        setOrderError('Please select an available table above before confirming your order.')
         return
       }
       if (isSelectedTableUnavailable && matchedSelectedTable) {
@@ -1535,7 +1589,8 @@ export function CustomerMenu() {
         )
         setTableSelectionError(msg)
         setOrderError(msg)
-        setShowTableModal(true)
+        setShowCartTablePicker(true)
+        setIsCartOpen(true)
         return
       }
     }
@@ -1664,7 +1719,8 @@ export function CustomerMenu() {
           if (typeof window !== 'undefined') {
             localStorage.removeItem('rms_customer_table')
           }
-          setShowTableModal(true)
+          setShowCartTablePicker(true)
+          setIsCartOpen(true)
         }
         throw new Error(json.message || 'Failed to place order. Please try again.')
       }
@@ -1916,13 +1972,20 @@ export function CustomerMenu() {
             </Button>
 
             {/* Party Group / Host Limit Button (Dine-In) */}
-            {orderMode === 'dine_in' && tableNumber && (
+            {orderMode === 'dine_in' && (
               <Button
                 variant="outline"
                 size="sm"
                 onClick={() => {
                   setPartyError(null)
                   setIsEditingPartyLimit(false)
+                  loadLiveTables()
+                  if (!partyHostName && customerAuth?.name) {
+                    setPartyHostName(customerAuth.name)
+                  }
+                  if (!partyHostPhone && customerWhatsappPhone) {
+                    setPartyHostPhone(customerWhatsappPhone)
+                  }
                   if (partyGroup) {
                     setEditPartyLimitInput(String(partyGroup.perPersonLimit ?? 200))
                     setEditPartyLimitType(partyGroup.limitType === 'hard' ? 'hard' : 'soft')
@@ -1943,7 +2006,9 @@ export function CustomerMenu() {
                 <Users className="size-3.5" />
                 <span className="hidden sm:inline">
                   {partyGroup
-                    ? `Party · ₹${partyGroup.perPersonLimit || 0}/p`
+                    ? partyGroup.billingMode === 'self_pay'
+                      ? 'Party · Self-Pay'
+                      : `Party · ₹${partyGroup.perPersonLimit || 0}/p`
                     : 'Party Host'}
                 </span>
                 {partyGroup && partyMemberId && (
@@ -2701,7 +2766,7 @@ export function CustomerMenu() {
                       variant="outline"
                       className="w-full h-9 sm:h-9.5 rounded-xl font-semibold text-xs gap-1.5 border border-amber-500/40 bg-amber-500/5 text-amber-700 dark:text-amber-300 hover:bg-amber-500/15 shadow-2xs cursor-pointer transition-all active:scale-[0.98] px-2.5 truncate"
                       onClick={() => {
-                        if (tableOrders.length === 1) {
+                        if (tableOrders.length === 1 && !partyGroup) {
                           setSelectedOrderIdForBill(tableOrders[0].fullId || tableOrders[0].id || tableOrders[0].orderNumber)
                         } else {
                           setSelectedOrderIdForBill(null)
@@ -2719,7 +2784,7 @@ export function CustomerMenu() {
                       variant="default"
                       className="w-full h-9 sm:h-9.5 rounded-xl font-bold text-xs bg-emerald-600 hover:bg-emerald-700 text-white gap-1.5 shadow-2xs shadow-emerald-600/20 cursor-pointer transition-all active:scale-[0.98] px-2.5 truncate"
                       onClick={() => {
-                        if (tableOrders.length === 1) {
+                        if (tableOrders.length === 1 && !partyGroup) {
                           setSelectedOrderIdForBill(tableOrders[0].fullId || tableOrders[0].id || tableOrders[0].orderNumber)
                         } else {
                           setSelectedOrderIdForBill(null)
@@ -3734,39 +3799,142 @@ export function CustomerMenu() {
               </div>
             ) : (
               <div className="p-4 bg-primary/5 border-b border-primary/10 space-y-2.5">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
                     {tableNumber && !isSelectedTableUnavailable ? (
-                      <Lock className="size-4 text-emerald-600 dark:text-emerald-400" />
+                      <Lock className="size-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
                     ) : (
-                      <AlertCircle className="size-4 text-amber-500" />
+                      <AlertCircle className="size-4 text-amber-500 shrink-0" />
                     )}
-                    <div>
-                      <p className="text-[11px] text-muted-foreground font-medium">Ordering For</p>
-                      <p className="text-sm font-extrabold text-foreground">
-                        {tableNumber ? displayTableBadge : 'Select Available Table'}
+                    <div className="min-w-0">
+                      <p className="text-[11px] text-muted-foreground font-medium">
+                        {isAppendMode ? 'Appending to Table' : 'Select Available Table'}
+                      </p>
+                      <p className="text-sm font-extrabold text-foreground truncate">
+                        {tableNumber && !isSelectedTableUnavailable
+                          ? displayTableBadge
+                          : 'Choose a table to confirm order'}
                       </p>
                     </div>
                   </div>
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex items-center gap-1.5 shrink-0">
                     {tableNumber && !isSelectedTableUnavailable && (
-                      <Badge variant="outline" className="text-[10px] bg-background text-muted-foreground">
+                      <Badge variant="outline" className="text-[10px] bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30">
                         Available
                       </Badge>
                     )}
-                    <Button
-                      variant={tableNumber && !isSelectedTableUnavailable ? 'ghost' : 'outline'}
-                      size="sm"
-                      onClick={() => {
-                        setManualTableInput(tableNumber)
-                        setShowTableModal(true)
-                      }}
-                      className="h-6 text-[10px] px-2 text-primary hover:bg-primary/10 cursor-pointer"
-                    >
-                      {tableNumber && !isSelectedTableUnavailable ? 'Change' : 'Select Table'}
-                    </Button>
+                    {!isAppendMode && (
+                      <Button
+                        type="button"
+                        variant={tableNumber && !isSelectedTableUnavailable ? 'ghost' : 'outline'}
+                        size="sm"
+                        onClick={() => {
+                          loadLiveTables()
+                          setShowCartTablePicker((prev) => !prev)
+                        }}
+                        className="h-6 text-[10px] px-2 text-primary hover:bg-primary/10 cursor-pointer"
+                      >
+                        {tableNumber && !isSelectedTableUnavailable
+                          ? showCartTablePicker
+                            ? 'Done'
+                            : 'Change'
+                          : showCartTablePicker
+                          ? 'Hide'
+                          : 'Tables'}
+                      </Button>
+                    )}
                   </div>
                 </div>
+
+                {/* Inline Available Table Selector inside Cart */}
+                {!isAppendMode && (!tableNumber || isSelectedTableUnavailable || showCartTablePicker) && (
+                  <div className="rounded-xl border border-border/80 bg-card p-2.5 space-y-2">
+                    <div className="flex items-center justify-between px-0.5">
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
+                        Available Tables ({availableDiningTables.length})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => loadLiveTables()}
+                        className="text-[10px] font-bold text-primary hover:underline inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <RefreshCw className="size-2.5" />
+                        Refresh
+                      </button>
+                    </div>
+
+                    {tableSelectionError && (
+                      <p className="text-[11px] text-destructive font-medium px-0.5">
+                        {tableSelectionError}
+                      </p>
+                    )}
+
+                    {tablesLoading && diningTables.length === 0 ? (
+                      <p className="text-[11px] text-muted-foreground py-2 text-center">
+                        Loading available tables...
+                      </p>
+                    ) : availableDiningTables.length > 0 ? (
+                      <div className="grid grid-cols-3 gap-1.5 max-h-36 overflow-y-auto pr-0.5">
+                        {availableDiningTables.map((t) => {
+                          const isSelected =
+                            Boolean(tableNumber) &&
+                            (selectedTableId === t.id ||
+                              t.tableNumber.toLowerCase() === tableNumber.toLowerCase())
+                          return (
+                            <button
+                              key={t.id}
+                              type="button"
+                              onClick={() => selectAvailableTable(t.tableNumber, t.id)}
+                              className={cn(
+                                'flex flex-col items-start px-2 py-1.5 rounded-lg border text-left transition-all cursor-pointer',
+                                isSelected
+                                  ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
+                                  : 'bg-emerald-500/5 hover:bg-emerald-500/15 text-foreground border-emerald-500/30'
+                              )}
+                            >
+                              <span className="text-[11px] font-extrabold truncate w-full">
+                                {t.tableNumber}
+                              </span>
+                              <span
+                                className={cn(
+                                  'text-[9px]',
+                                  isSelected ? 'text-white/85' : 'text-muted-foreground'
+                                )}
+                              >
+                                {t.capacity} seats
+                              </span>
+                            </button>
+                          )
+                        })}
+                      </div>
+                    ) : diningTables.length > 0 ? (
+                      <p className="text-[11px] text-amber-600 dark:text-amber-400 font-semibold py-1.5 text-center">
+                        All dine-in tables are currently occupied. Please wait or switch to Car Drive-In.
+                      </p>
+                    ) : (
+                      <div className="flex flex-wrap gap-1.5">
+                        {['1', '2', '3', '4', '5', '6', '7', '8'].map((t) => {
+                          const isSelected = tableNumber === t
+                          return (
+                            <button
+                              key={t}
+                              type="button"
+                              onClick={() => selectAvailableTable(t)}
+                              className={cn(
+                                'px-2.5 py-1 text-[11px] font-bold rounded-lg border transition-all cursor-pointer',
+                                isSelected
+                                  ? 'bg-emerald-600 text-white border-emerald-600'
+                                  : 'bg-muted/60 hover:bg-muted text-foreground border-border/70'
+                              )}
+                            >
+                              Table {t}
+                            </button>
+                          )
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {/* Highway / Food Cart Drive-in Callout Button */}
                 <button
@@ -4183,6 +4351,7 @@ export function CustomerMenu() {
                   const partyLimitVal = Number(partyGroup?.perPersonLimit || 0)
                   const isHardCapBlocked =
                     Boolean(partyGroup) &&
+                    partyGroup.billingMode !== 'self_pay' &&
                     partyGroup.limitType === 'hard' &&
                     partyLimitVal > 0 &&
                     !isPartyHost &&
@@ -4390,9 +4559,13 @@ export function CustomerMenu() {
             </DialogTitle>
             <DialogDescription className="text-xs">
               {partyModalTab === 'host'
-                ? 'Set a per-person spending limit and generate a Group QR for friends to scan & order under you.'
+                ? partyBillingMode === 'self_pay'
+                  ? 'Generate a Group QR for friends to scan, order under their own name, and pay their own share.'
+                  : 'Set a per-person spending limit and generate a Group QR for friends to scan & order under you.'
                 : partyModalTab === 'join'
-                  ? `Limit: ₹${partyGroup?.perPersonLimit || 0}/person · Orders stay tagged to your name.`
+                  ? partyGroup?.billingMode === 'self_pay'
+                    ? 'Everyone pays their own share · Orders stay tagged to your name.'
+                    : `Limit: ₹${partyGroup?.perPersonLimit || 0}/person · Orders stay tagged to your name.`
                   : `${String(tableNumber).toLowerCase().startsWith('table') ? tableNumber : `Table ${tableNumber}`} · ${partyGroup?.members?.length || 1} member(s) joined`}
             </DialogDescription>
           </DialogHeader>
@@ -4405,6 +4578,83 @@ export function CustomerMenu() {
 
           {partyModalTab === 'host' && (
             <div className="space-y-3 pt-1">
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <label className="text-xs font-bold text-foreground">Select Table *</label>
+                  {tableNumber && (
+                    <span className="text-[11px] font-bold text-emerald-600 dark:text-emerald-400">
+                      {String(tableNumber).toLowerCase().startsWith('table') ? tableNumber : `Table ${tableNumber}`}
+                    </span>
+                  )}
+                </div>
+                {diningTables.length > 0 ? (() => {
+                  const selectableTables = diningTables.filter(
+                    (t) =>
+                      isTableAvailableStatus(t.status) ||
+                      matchedSelectedTable?.id === t.id ||
+                      (tableNumber && t.tableNumber.trim().toLowerCase() === tableNumber.trim().toLowerCase())
+                  )
+                  return (
+                    <Select
+                      value={matchedSelectedTable?.tableNumber || tableNumber || ''}
+                      onValueChange={(val) => {
+                        if (!val) return
+                        const picked = diningTables.find(
+                          (t) => t.tableNumber.trim().toLowerCase() === String(val).trim().toLowerCase()
+                        )
+                        if (picked) {
+                          setTableNumber(picked.tableNumber)
+                          setSelectedTableId(picked.id)
+                          setIsTableLocked(true)
+                          setTableSelectionError(null)
+                          setPartyError(null)
+                          if (typeof window !== 'undefined') {
+                            localStorage.setItem('rms_customer_table', picked.tableNumber)
+                          }
+                        }
+                      }}
+                    >
+                      <SelectTrigger className="w-full h-9.5 text-xs font-semibold rounded-xl bg-background border-border">
+                        <SelectValue placeholder={selectableTables.length > 0 ? 'Choose an available table...' : 'No available tables right now'} />
+                      </SelectTrigger>
+                      <SelectContent className="rounded-xl">
+                        {selectableTables.length > 0 ? (
+                          selectableTables.map((t) => {
+                            const label = String(t.tableNumber).toLowerCase().startsWith('table')
+                              ? t.tableNumber
+                              : `Table ${t.tableNumber}`
+                            return (
+                              <SelectItem key={t.id} value={t.tableNumber} className="text-xs font-medium">
+                                {label} {t.capacity ? `· ${t.capacity} seats` : ''}
+                              </SelectItem>
+                            )
+                          })
+                        ) : (
+                          <div className="px-3 py-2 text-xs text-muted-foreground">
+                            All tables are currently occupied
+                          </div>
+                        )}
+                      </SelectContent>
+                    </Select>
+                  )
+                })() : (
+                  <Input
+                    placeholder="Enter Table Number (e.g. Table 5) *"
+                    value={tableNumber}
+                    onChange={(e) => {
+                      const val = e.target.value
+                      setTableNumber(val)
+                      setSelectedTableId(null)
+                      setPartyError(null)
+                      if (typeof window !== 'undefined' && val.trim()) {
+                        localStorage.setItem('rms_customer_table', val.trim())
+                      }
+                    }}
+                    className="h-9 text-xs rounded-xl"
+                  />
+                )}
+              </div>
+
               <div className="grid grid-cols-2 gap-2">
                 <Input
                   placeholder="Host Name *"
@@ -4420,57 +4670,61 @@ export function CustomerMenu() {
                 />
               </div>
 
-              <div className="space-y-1.5">
-                <label className="text-xs font-bold text-foreground">Limit per person (₹)</label>
-                <div className="flex items-center gap-1.5">
-                  {['200', '300', '500', '1000'].map((amt) => (
+              {partyBillingMode === 'host_limit' && (
+                <>
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-bold text-foreground">Limit per person (₹)</label>
+                    <div className="flex items-center gap-1.5">
+                      {['200', '300', '500', '1000'].map((amt) => (
+                        <button
+                          key={amt}
+                          type="button"
+                          onClick={() => setPartyLimitInput(amt)}
+                          className={cn(
+                            'px-2.5 py-1.5 rounded-lg text-xs font-bold border cursor-pointer',
+                            partyLimitInput === amt
+                              ? 'bg-primary text-primary-foreground border-primary'
+                              : 'bg-muted/40 border-border text-foreground'
+                          )}
+                        >
+                          ₹{amt}
+                        </button>
+                      ))}
+                      <Input
+                        type="number"
+                        value={partyLimitInput}
+                        onChange={(e) => setPartyLimitInput(e.target.value)}
+                        className="h-8 w-20 text-xs rounded-lg"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
                     <button
-                      key={amt}
                       type="button"
-                      onClick={() => setPartyLimitInput(amt)}
+                      onClick={() => setPartyLimitType('soft')}
                       className={cn(
-                        'px-2.5 py-1.5 rounded-lg text-xs font-bold border cursor-pointer',
-                        partyLimitInput === amt
-                          ? 'bg-primary text-primary-foreground border-primary'
-                          : 'bg-muted/40 border-border text-foreground'
+                        'p-2.5 rounded-xl border text-left text-xs cursor-pointer',
+                        partyLimitType === 'soft' ? 'border-primary bg-primary/10' : 'border-border'
                       )}
                     >
-                      ₹{amt}
+                      <p className="font-bold">Soft Limit</p>
+                      <p className="text-[10px] text-muted-foreground">Extra above ₹{partyLimitInput} is self-paid</p>
                     </button>
-                  ))}
-                  <Input
-                    type="number"
-                    value={partyLimitInput}
-                    onChange={(e) => setPartyLimitInput(e.target.value)}
-                    className="h-8 w-20 text-xs rounded-lg"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={() => setPartyLimitType('soft')}
-                  className={cn(
-                    'p-2.5 rounded-xl border text-left text-xs cursor-pointer',
-                    partyLimitType === 'soft' ? 'border-primary bg-primary/10' : 'border-border'
-                  )}
-                >
-                  <p className="font-bold">Soft Limit</p>
-                  <p className="text-[10px] text-muted-foreground">Extra above ₹{partyLimitInput} is self-paid</p>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setPartyLimitType('hard')}
-                  className={cn(
-                    'p-2.5 rounded-xl border text-left text-xs cursor-pointer',
-                    partyLimitType === 'hard' ? 'border-primary bg-primary/10' : 'border-border'
-                  )}
-                >
-                  <p className="font-bold">Hard Cap</p>
-                  <p className="text-[10px] text-muted-foreground">Block orders above ₹{partyLimitInput}</p>
-                </button>
-              </div>
+                    <button
+                      type="button"
+                      onClick={() => setPartyLimitType('hard')}
+                      className={cn(
+                        'p-2.5 rounded-xl border text-left text-xs cursor-pointer',
+                        partyLimitType === 'hard' ? 'border-primary bg-primary/10' : 'border-border'
+                      )}
+                    >
+                      <p className="font-bold">Hard Cap</p>
+                      <p className="text-[10px] text-muted-foreground">Block orders above ₹{partyLimitInput}</p>
+                    </button>
+                  </div>
+                </>
+              )}
 
               <div className="grid grid-cols-2 gap-2">
                 <button
@@ -4511,7 +4765,9 @@ export function CustomerMenu() {
             <div className="space-y-3 pt-1">
               <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs space-y-1">
                 <p className="font-bold text-amber-700 dark:text-amber-300">
-                  Host: {partyGroup.hostName} · Limit ₹{partyGroup.perPersonLimit}/person ({partyGroup.limitType === 'hard' ? 'Hard Cap' : 'Soft'})
+                  {partyGroup.billingMode === 'self_pay'
+                    ? `Host: ${partyGroup.hostName} · Everyone Pays Own`
+                    : `Host: ${partyGroup.hostName} · Limit ₹${partyGroup.perPersonLimit}/person (${partyGroup.limitType === 'hard' ? 'Hard Cap' : 'Soft'})`}
                 </p>
                 <p className="text-[11px] text-muted-foreground">
                   Mode: {partyGroup.billingMode === 'self_pay' ? 'Everyone pays their own share' : `Host covers up to ₹${partyGroup.perPersonLimit}`}
@@ -4553,7 +4809,8 @@ export function CustomerMenu() {
           {partyModalTab === 'qr' && partyGroup && (
             <div className="space-y-3 pt-1 text-center">
               {typeof window !== 'undefined' && (() => {
-                const inviteUrl = `${window.location.origin}/menu?table=${encodeURIComponent(tableNumber)}&party=${encodeURIComponent(partyGroup.code)}`
+                const qrTable = partyGroup.tableNumber || tableNumber
+                const inviteUrl = `${window.location.origin}/menu?table=${encodeURIComponent(qrTable)}&party=${encodeURIComponent(partyGroup.code)}`
                 return (
                   <>
                     <div className="p-3 rounded-2xl bg-muted/40 border border-border inline-block mx-auto">
@@ -4612,22 +4869,24 @@ export function CustomerMenu() {
                   </div>
                   {isPartyHost && (
                     <div className="flex items-center gap-1.5 shrink-0">
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        disabled={partyActionLoading}
-                        onClick={() => {
-                          setEditPartyLimitInput(String(partyGroup.perPersonLimit ?? 200))
-                          setEditPartyLimitType(partyGroup.limitType === 'hard' ? 'hard' : 'soft')
-                          setIsEditingPartyLimit((prev) => !prev)
-                        }}
-                        className="h-8 px-2 text-[11px] font-bold rounded-lg cursor-pointer gap-1"
-                        title="Change per-person limit"
-                      >
-                        <Edit3 className="size-3" />
-                        <span>Edit</span>
-                      </Button>
+                      {partyGroup.billingMode !== 'self_pay' && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={partyActionLoading}
+                          onClick={() => {
+                            setEditPartyLimitInput(String(partyGroup.perPersonLimit ?? 200))
+                            setEditPartyLimitType(partyGroup.limitType === 'hard' ? 'hard' : 'soft')
+                            setIsEditingPartyLimit((prev) => !prev)
+                          }}
+                          className="h-8 px-2 text-[11px] font-bold rounded-lg cursor-pointer gap-1"
+                          title="Change per-person limit"
+                        >
+                          <Edit3 className="size-3" />
+                          <span>Edit</span>
+                        </Button>
+                      )}
                       <Button
                         type="button"
                         size="sm"
@@ -4644,7 +4903,7 @@ export function CustomerMenu() {
                   )}
                 </div>
 
-                {isPartyHost && isEditingPartyLimit && (
+                {isPartyHost && partyGroup.billingMode !== 'self_pay' && isEditingPartyLimit && (
                   <div className="pt-2 border-t border-border/70 space-y-2">
                     <div className="flex items-center gap-1.5 flex-wrap">
                       {['200', '300', '500', '1000'].map((amt) => (
