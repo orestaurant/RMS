@@ -116,3 +116,55 @@ export function formatUnavailableTableMessage(tableNumber: string, status: strin
       return `${label} is not available for booking right now. Please select an available table.`
   }
 }
+
+export const CUSTOMER_CACHE_KEYS = {
+  PROFILE: 'rms_cust_profile_v1',
+  ORDERS: 'rms_cust_orders_v1',
+  ACTIVE_ORDERS: 'rms_cust_active_orders_v1',
+  DASHBOARD_SUMMARY: 'rms_cust_dash_summary_v1',
+  DISCOVERY: 'rms_cust_discovery_v1',
+} as const
+
+interface CustomerCachedEnvelope<T> {
+  ts: number
+  customerId?: string
+  data: T
+}
+
+export function readCustomerClientCache<T>(
+  key: string,
+  opts?: { maxAgeMs?: number; customerId?: string }
+): T | null {
+  if (typeof window === 'undefined') return null
+  try {
+    const raw = window.sessionStorage.getItem(key)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as CustomerCachedEnvelope<T>
+    if (!parsed || typeof parsed.ts !== 'number') return null
+    if (opts?.maxAgeMs && Date.now() - parsed.ts > opts.maxAgeMs) return null
+    if (opts?.customerId && parsed.customerId && parsed.customerId !== opts.customerId) {
+      return null
+    }
+    return parsed.data ?? null
+  } catch {
+    return null
+  }
+}
+
+export function writeCustomerClientCache<T>(
+  key: string,
+  data: T,
+  customerId?: string
+): void {
+  if (typeof window === 'undefined') return
+  try {
+    const envelope: CustomerCachedEnvelope<T> = {
+      ts: Date.now(),
+      ...(customerId ? { customerId } : {}),
+      data,
+    }
+    window.sessionStorage.setItem(key, JSON.stringify(envelope))
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
+}

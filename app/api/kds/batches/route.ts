@@ -21,12 +21,11 @@ import { authenticateAdmin } from '@/lib/admin-auth'
 export const dynamic = 'force-dynamic'
 export const revalidate = 0
 
-export async function GET() {
+export async function GET(request: NextRequest) {
   try {
-    const [data, windowSeconds] = await Promise.all([
-      Promise.resolve(getLiveBatches()),
-      getLiveBatchWindowSeconds(),
-    ])
+    const restaurantId = new URL(request.url).searchParams.get('restaurantId')
+    const data = getLiveBatches()
+    const windowSeconds = await getLiveBatchWindowSeconds(restaurantId)
     return NextResponse.json(
       {
         success: true,
@@ -138,6 +137,7 @@ export async function POST(request: NextRequest) {
       const batch = await startLiveBatch({
         ticketId,
         orderId,
+        restaurantId: typeof body.restaurantId === 'string' ? body.restaurantId : undefined,
         orderNumber: orderNumber || ticketId,
         tableNumber: tableNumber || '1',
         customerName,

@@ -235,6 +235,7 @@ export async function PATCH(
       startLiveBatch({
         ticketId: existing.orderNumber || existing.id,
         orderId: existing.id,
+        restaurantId: existing.restaurantId,
         orderNumber: existing.orderNumber,
         tableNumber: existing.table?.tableNumber || metaObj.tableNumber || '1',
         customerName: metaObj.customerName || 'Guest',

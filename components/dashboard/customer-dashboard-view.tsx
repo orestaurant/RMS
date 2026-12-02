@@ -48,7 +48,12 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { useAuthContext } from '@/hooks/useAuthContext'
-import { cn } from '@/lib/utils'
+import {
+  cn,
+  CUSTOMER_CACHE_KEYS,
+  readCustomerClientCache,
+  writeCustomerClientCache,
+} from '@/lib/utils'
 import { LiveBatchAddonBanner } from '@/components/orders/LiveBatchAddonBanner'
 import {
   OrderLiveTimingStrip,
@@ -286,6 +291,7 @@ export function CustomerDashboardView() {
   const [selectedOrderIdForBill, setSelectedOrderIdForBill] = useState<string | null>(null)
   const [selectedTableForBill, setSelectedTableForBill] = useState<string>('')
   const profileRef = useRef<CustomerProfile | null>(null)
+  const hasHydratedDashboardRef = useRef(false)
 
   // Menu discovery state (for Zomato-style "What's on your mind?" & "Chef's Picks")
   const [categories, setCategories] = useState<MenuCategoryItem[]>([])
@@ -354,12 +360,11 @@ export function CustomerDashboardView() {
   const fetchCustomerData = useCallback(
     async (isPageChange = false, silent = false) => {
       try {
-        if (!silent) {
-          if (isPageChange) {
-            setPageLoading(true)
-          } else {
-            setLoading(true)
-          }
+        const shouldShowBlockingLoader = !silent && !isPageChange && !hasHydratedDashboardRef.current
+        if (shouldShowBlockingLoader) {
+          setLoading(true)
+        } else if (!silent && isPageChange) {
+          setPageLoading(true)
         }
         const currentCustId = auth?.id || profileRef.current?.id
         const queryParams = new URLSearchParams()
@@ -376,7 +381,9 @@ export function CustomerDashboardView() {
         queryParams.set('includeSummary', 'true')
 
         const ordersUrl = `/api/customer/orders?${queryParams.toString()}`
-        const skipMeFetch = isPageChange || (silent && Boolean(profileRef.current))
+        const skipMeFetch =
+          isPageChange ||
+          (Boolean(profileRef.current) && (!currentCustId || profileRef.current?.id === currentCustId))
 
         const [meRes, ordersRes] = await Promise.all([
           skipMeFetch ? Promise.resolve(null) : fetch('/api/customer/auth/me', { cache: 'no-store' }),
@@ -390,6 +397,11 @@ export function CustomerDashboardView() {
             loadedProfile = meJson.customer
             profileRef.current = meJson.customer
             setProfile(meJson.customer)
+            writeCustomerClientCache(
+              CUSTOMER_CACHE_KEYS.PROFILE,
+              meJson.customer,
+              meJson.customer.id
+            )
           }
         }
 
@@ -439,6 +451,12 @@ export function CustomerDashboardView() {
             })
 
             setOrders(strictlyCustomerOrders)
+            hasHydratedDashboardRef.current = true
+            writeCustomerClientCache(
+              CUSTOMER_CACHE_KEYS.ACTIVE_ORDERS,
+              strictlyCustomerOrders,
+              targetCustomerId
+            )
             if (typeof ordersJson.serverTime === 'number') {
               setServerDelta(ordersJson.serverTime - Date.now())
             }
@@ -453,6 +471,14 @@ export function CustomerDashboardView() {
             }
             if (ordersJson.summary) {
               setSummary(ordersJson.summary)
+              writeCustomerClientCache(
+                CUSTOMER_CACHE_KEYS.DASHBOARD_SUMMARY,
+                {
+                  summary: ordersJson.summary,
+                  pagination: ordersJson.pagination || null,
+                },
+                targetCustomerId
+              )
             }
           } else if (!silent) {
             setOrders([])
@@ -475,12 +501,59 @@ export function CustomerDashboardView() {
     [auth?.id, auth?.email, currentPage, pageSize]
   )
 
+  // Hydrate dashboard state immediately from sessionStorage cache for 0ms perceived load
+  useEffect(() => {
+    const cid = auth?.id
+    const cachedProfile = readCustomerClientCache<CustomerProfile>(CUSTOMER_CACHE_KEYS.PROFILE, {
+      maxAgeMs: 5 * 60_000,
+      customerId: cid,
+    })
+    const cachedOrders = readCustomerClientCache<CustomerOrder[]>(CUSTOMER_CACHE_KEYS.ACTIVE_ORDERS, {
+      maxAgeMs: 2 * 60_000,
+      customerId: cid,
+    })
+    const cachedDash = readCustomerClientCache<{ summary: OrderSummary; pagination: PaginationMeta | null }>(
+      CUSTOMER_CACHE_KEYS.DASHBOARD_SUMMARY,
+      { maxAgeMs: 2 * 60_000, customerId: cid }
+    )
+    if (cachedProfile) {
+      profileRef.current = cachedProfile
+      setProfile(cachedProfile)
+    }
+    if (cachedOrders) {
+      setOrders(cachedOrders)
+      hasHydratedDashboardRef.current = true
+      setLoading(false)
+    }
+    if (cachedDash?.summary) {
+      setSummary(cachedDash.summary)
+      if (cachedDash.pagination) setPagination(cachedDash.pagination)
+    }
+
+    const cachedDiscovery = readCustomerClientCache<{
+      categories: MenuCategoryItem[]
+      featuredDishes: MenuDiscoveryItem[]
+      restaurants: any[]
+    }>(CUSTOMER_CACHE_KEYS.DISCOVERY, { maxAgeMs: 5 * 60_000 })
+    if (cachedDiscovery) {
+      if (Array.isArray(cachedDiscovery.categories)) setCategories(cachedDiscovery.categories)
+      if (Array.isArray(cachedDiscovery.featuredDishes)) setFeaturedDishes(cachedDiscovery.featuredDishes)
+      if (Array.isArray(cachedDiscovery.restaurants)) setRestaurants(cachedDiscovery.restaurants)
+      setDiscoveryLoading(false)
+    }
+  }, [auth?.id])
+
   // Fetch menu categories & trending dishes for Zomato-style discovery
   useEffect(() => {
     let active = true
     const loadMenuDiscovery = async () => {
       try {
-        setDiscoveryLoading(true)
+        const hasCachedDiscovery = Boolean(
+          readCustomerClientCache(CUSTOMER_CACHE_KEYS.DISCOVERY, { maxAgeMs: 5 * 60_000 })
+        )
+        if (!hasCachedDiscovery) {
+          setDiscoveryLoading(true)
+        }
         const [catRes, itemsRes, restRes] = await Promise.all([
           fetch('/api/menu/categories', { cache: 'no-store' }),
           fetch('/api/menu/items?available=true&limit=24', { cache: 'no-store' }),
@@ -488,31 +561,44 @@ export function CustomerDashboardView() {
         ])
         if (!active) return
 
+        let nextRestaurants: any[] = []
+        let nextCategories: MenuCategoryItem[] = []
+        let nextDishes: MenuDiscoveryItem[] = []
+
         if (restRes.ok) {
           const restJson = await restRes.json()
           if (restJson.success && Array.isArray(restJson.data)) {
-            setRestaurants(restJson.data)
+            nextRestaurants = restJson.data
+            setRestaurants(nextRestaurants)
           }
         }
 
         if (catRes.ok) {
           const catJson = await catRes.json()
           if (catJson.success && Array.isArray(catJson.data)) {
-            setCategories(
-              catJson.data.filter(
-                (c: MenuCategoryItem) =>
-                  c.isActive !== false &&
-                  (c.itemCount === undefined || c.itemCount > 0)
-              )
+            nextCategories = catJson.data.filter(
+              (c: MenuCategoryItem) =>
+                c.isActive !== false &&
+                (c.itemCount === undefined || c.itemCount > 0)
             )
+            setCategories(nextCategories)
           }
         }
 
         if (itemsRes.ok) {
           const itemsJson = await itemsRes.json()
           if (itemsJson.success && Array.isArray(itemsJson.data)) {
-            setFeaturedDishes(itemsJson.data.filter((d: MenuDiscoveryItem) => d.isAvailable !== false))
+            nextDishes = itemsJson.data.filter((d: MenuDiscoveryItem) => d.isAvailable !== false)
+            setFeaturedDishes(nextDishes)
           }
+        }
+
+        if (nextCategories.length > 0 || nextDishes.length > 0 || nextRestaurants.length > 0) {
+          writeCustomerClientCache(CUSTOMER_CACHE_KEYS.DISCOVERY, {
+            categories: nextCategories,
+            featuredDishes: nextDishes,
+            restaurants: nextRestaurants,
+          })
         }
       } catch (e) {
         console.warn('Could not load menu discovery highlights:', e)
@@ -616,92 +702,23 @@ export function CustomerDashboardView() {
     () => activeOrders.find((o) => o.tableNumber)?.tableNumber || dashboardPartyGroup?.tableNumber || null,
     [activeOrders, dashboardPartyGroup]
   )
-  const [partyBillStats, setPartyBillStats] = useState<{
-    billId?: string
-    grandTotal: number
-    amountPaid: number
-    balanceDue: number
-    memberPayments: Array<{ memberId?: string | null; memberName: string; amount: number }>
-  } | null>(null)
-  const [showPartyQrInDash, setShowPartyQrInDash] = useState(false)
-  const [partyModeSwitching, setPartyModeSwitching] = useState(false)
-  const [partyLinkCopiedDash, setPartyLinkCopiedDash] = useState(false)
-
   const fetchPartyDashData = useCallback(async () => {
     if (!activeTableNumber) {
       setPartyGroup(null)
-      setPartyBillStats(null)
       return
     }
     try {
-      const [tableRes, billRes] = await Promise.all([
-        fetch(`/api/tables/${encodeURIComponent(activeTableNumber)}`),
-        activeOrders[0]?.billId ? fetch(`/api/bills/${activeOrders[0].billId}`) : Promise.resolve(null),
-      ])
+      const tableRes = await fetch(`/api/tables/${encodeURIComponent(activeTableNumber)}`)
       const tableJson = await tableRes.json().catch(() => null)
       if (tableJson?.success) setPartyGroup(tableJson.data?.partyGroup || null)
-
-      if (billRes) {
-        const billJson = await billRes.json().catch(() => null)
-        if (billJson?.success && billJson.data) {
-          setPartyBillStats({
-            billId: billJson.data.id,
-            grandTotal: Number(billJson.data.grandTotal || 0),
-            amountPaid: Number(billJson.data.amountPaid || 0),
-            balanceDue: Number(billJson.data.balanceDue ?? billJson.data.grandTotal ?? 0),
-            memberPayments: Array.isArray(billJson.data.memberPayments) ? billJson.data.memberPayments : [],
-          })
-        }
-      }
     } catch {
       // silent
     }
-  }, [activeTableNumber, activeOrders])
+  }, [activeTableNumber])
 
   useEffect(() => {
     fetchPartyDashData()
   }, [fetchPartyDashData])
-
-  const partyMemberBreakdown = useMemo(() => {
-    if (!partyGroup) return []
-    const members = Array.isArray(partyGroup.members) ? partyGroup.members : []
-    const map = new Map<string, { id: string; name: string; isHost: boolean; spent: number; paid: number }>()
-    for (const m of members) {
-      map.set(m.id, { id: m.id, name: m.name, isHost: Boolean(m.isHost), spent: 0, paid: 0 })
-    }
-    for (const ord of activeOrders as any[]) {
-      if (ord.status === 'cancelled') continue
-      const mId = ord.partyMemberId || partyGroup.hostMemberId
-      const mName = ord.partyMemberName || partyGroup.hostName || 'Guest'
-      const cur = map.get(mId) || { id: mId, name: mName, isHost: mId === partyGroup.hostMemberId, spent: 0, paid: 0 }
-      cur.spent += Number(ord.totalAmount || ord.total || 0)
-      map.set(mId, cur)
-    }
-    for (const mp of partyBillStats?.memberPayments || []) {
-      if (mp.memberId && map.has(mp.memberId)) {
-        const cur = map.get(mp.memberId)!
-        cur.paid += Number(mp.amount || 0)
-      }
-    }
-    return Array.from(map.values())
-  }, [partyGroup, activeOrders, partyBillStats])
-
-  const handleTogglePartyMode = async () => {
-    if (!activeTableNumber || !partyGroup) return
-    setPartyModeSwitching(true)
-    try {
-      const nextMode = partyGroup.billingMode === 'self_pay' ? 'host_limit' : 'self_pay'
-      const res = await fetch(`/api/tables/${encodeURIComponent(activeTableNumber)}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'update_mode', billingMode: nextMode }),
-      })
-      const json = await res.json()
-      if (json?.success) setPartyGroup(json.data.partyGroup)
-    } finally {
-      setPartyModeSwitching(false)
-    }
-  }
 
   const firstAppendableOrder = useMemo(
     () => activeOrders.find((o) => String(o.status || '').toLowerCase() !== 'served'),
@@ -1154,181 +1171,6 @@ export function CustomerDashboardView() {
           customerName={customerName}
           onOrderPlaced={fetchCustomerData}
         />
-      )}
-
-      {/* ── 4b. Live Party Group & Split Tracker (Only when Party Group is active) ── */}
-      {partyGroup && activeTableNumber && (
-        <Card className="overflow-hidden rounded-2xl border-amber-500/35 bg-gradient-to-br from-amber-500/[0.06] via-card to-emerald-500/[0.04] shadow-sm">
-          <CardHeader className="pb-3 px-5 pt-4 border-b border-border/60">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-2.5">
-                <div className="flex size-9 items-center justify-center rounded-xl bg-amber-500/15 text-amber-600 dark:text-amber-400">
-                  <Crown className="size-4.5" />
-                </div>
-                <div>
-                  <CardTitle className="text-sm sm:text-base font-extrabold flex items-center gap-2">
-                    <span>{partyGroup.hostName}&apos;s Party · Table {activeTableNumber}</span>
-                    <Badge variant="outline" className="text-[10px] border-amber-500/40 text-amber-700 dark:text-amber-300">
-                      {partyGroup.billingMode === 'self_pay'
-                        ? 'Everyone Pays Own'
-                        : `₹${partyGroup.perPersonLimit || 0}/person (${partyGroup.limitType === 'hard' ? 'Hard Cap' : 'Soft'})`}
-                    </Badge>
-                  </CardTitle>
-                  <CardDescription className="text-xs">
-                    {partyGroup.billingMode === 'self_pay'
-                      ? 'Mode: Everyone pays their own share (unpaid balance stays on Host)'
-                      : `Mode: Host covers up to ₹${partyGroup.perPersonLimit || 0}/person`}
-                  </CardDescription>
-                </div>
-              </div>
-
-              <div className="flex items-center gap-2">
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => setShowPartyQrInDash((v) => !v)}
-                  className="h-8 text-xs font-bold rounded-xl gap-1.5 cursor-pointer"
-                >
-                  <QrCode className="size-3.5" />
-                  <span>{showPartyQrInDash ? 'Hide QR' : 'Group QR'}</span>
-                </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={partyModeSwitching}
-                  onClick={handleTogglePartyMode}
-                  className="h-8 text-xs font-bold rounded-xl cursor-pointer"
-                >
-                  {partyGroup.billingMode === 'self_pay' ? 'Switch to Host Limit' : 'Switch to Self-Pay'}
-                </Button>
-                <Button
-                  size="sm"
-                  onClick={() => openBillModalForOrder()}
-                  className="h-8 text-xs font-extrabold rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer"
-                >
-                  Pay Share / Bill
-                </Button>
-              </div>
-            </div>
-          </CardHeader>
-
-          <CardContent className="p-4 sm:p-5 space-y-4">
-            {/* Live Total / Paid / Remaining Minus Strip */}
-            <div className="grid grid-cols-3 gap-2.5">
-              <div className="p-3 rounded-xl bg-background/80 border border-border/70">
-                <p className="text-[10px] font-semibold text-muted-foreground uppercase">Total Group Bill</p>
-                <p className="text-sm sm:text-base font-black font-mono mt-0.5">
-                  ₹{(partyBillStats?.grandTotal ?? activeOrders.reduce((s, o) => s + Number(o.totalAmount || 0), 0)).toFixed(0)}
-                </p>
-              </div>
-              <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/25">
-                <p className="text-[10px] font-semibold text-emerald-700 dark:text-emerald-400 uppercase">Paid by Friends</p>
-                <p className="text-sm sm:text-base font-black font-mono text-emerald-600 dark:text-emerald-400 mt-0.5">
-                  -₹{(partyBillStats?.amountPaid ?? 0).toFixed(0)}
-                </p>
-              </div>
-              <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30">
-                <p className="text-[10px] font-semibold text-amber-700 dark:text-amber-300 uppercase">Remaining Due</p>
-                <p className="text-sm sm:text-base font-black font-mono text-amber-700 dark:text-amber-300 mt-0.5">
-                  ₹{(partyBillStats?.balanceDue ?? activeOrders.reduce((s, o) => s + Number(o.totalAmount || 0), 0)).toFixed(0)}
-                </p>
-              </div>
-            </div>
-
-            {showPartyQrInDash && typeof window !== 'undefined' && (() => {
-              const inviteUrl = `${window.location.origin}/menu?table=${encodeURIComponent(activeTableNumber)}&party=${encodeURIComponent(partyGroup.code)}`
-              return (
-                <div className="p-3 rounded-xl bg-muted/40 border border-border flex flex-col sm:flex-row sm:items-center gap-4">
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img
-                    src={`https://api.qrserver.com/v1/create-qr-code/?size=140x140&data=${encodeURIComponent(inviteUrl)}`}
-                    alt="Party Group QR"
-                    className="size-24 rounded-lg bg-white p-1 shrink-0"
-                  />
-                  <div className="text-xs space-y-2 flex-1 min-w-0">
-                    <div>
-                      <p className="font-bold">
-                        Invite Friends to {String(activeTableNumber).toLowerCase().startsWith('table') ? activeTableNumber : `Table ${activeTableNumber}`}
-                      </p>
-                      <p className="text-muted-foreground">
-                        Friends scan this QR or open the link to order under {partyGroup.hostName} (Code: <span className="font-mono font-bold">{partyGroup.code}</span>).
-                      </p>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <input
-                        type="text"
-                        readOnly
-                        value={inviteUrl}
-                        onClick={(e) => (e.target as HTMLInputElement).select()}
-                        className="flex-1 min-w-0 h-8 px-2.5 rounded-lg bg-background border border-border text-[11px] font-mono text-muted-foreground outline-none truncate"
-                      />
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant={partyLinkCopiedDash ? 'default' : 'outline'}
-                        onClick={() => {
-                          navigator.clipboard?.writeText(inviteUrl)
-                          setPartyLinkCopiedDash(true)
-                          setTimeout(() => setPartyLinkCopiedDash(false), 2000)
-                        }}
-                        className={cn(
-                          'h-8 px-2.5 rounded-lg text-[11px] font-bold gap-1 shrink-0 cursor-pointer',
-                          partyLinkCopiedDash && 'bg-emerald-600 hover:bg-emerald-700 text-white'
-                        )}
-                      >
-                        {partyLinkCopiedDash ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
-                        <span>{partyLinkCopiedDash ? 'Copied!' : 'Copy Link'}</span>
-                      </Button>
-                    </div>
-                  </div>
-                </div>
-              )
-            })()}
-
-            {/* Member-wise Live Breakdown */}
-            {partyMemberBreakdown.length > 0 && (
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-                {partyMemberBreakdown.map((m) => {
-                  const limit = partyGroup.billingMode === 'self_pay' ? 0 : Number(partyGroup.perPersonLimit || 0)
-                  const overLimit = limit > 0 && m.spent > limit
-                  return (
-                    <div
-                      key={m.id}
-                      className="flex items-center justify-between p-2.5 rounded-xl bg-background/70 border border-border/70 text-xs"
-                    >
-                      <div className="min-w-0">
-                        <p className="font-bold truncate">
-                          {m.name} {m.isHost ? '(Host)' : ''}
-                        </p>
-                        <p className="text-[10px] text-muted-foreground">
-                          Ordered: ₹{m.spent.toFixed(0)}
-                          {overLimit ? ` · +₹${(m.spent - limit).toFixed(0)} over limit` : ''}
-                        </p>
-                      </div>
-                      <Badge
-                        variant="outline"
-                        className={cn(
-                          'text-[10px] font-bold shrink-0',
-                          m.paid >= m.spent && m.spent > 0
-                            ? 'border-emerald-500/40 text-emerald-600'
-                            : overLimit
-                              ? 'border-rose-500/40 text-rose-600'
-                              : 'border-amber-500/40 text-amber-600'
-                        )}
-                      >
-                        {m.paid >= m.spent && m.spent > 0
-                          ? 'Paid'
-                          : m.paid > 0
-                            ? `Paid ₹${m.paid.toFixed(0)}`
-                            : 'Unpaid'}
-                      </Badge>
-                    </div>
-                  )
-                })}
-              </div>
-            )}
-          </CardContent>
-        </Card>
       )}
 
       {/* ── 5. Main Content Grid: Live Tracker (2/3) + Quick Services (1/3) ──── */}

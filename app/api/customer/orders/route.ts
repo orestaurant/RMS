@@ -25,6 +25,33 @@ import { buildLiveBatchOrderIndex, getLiveBatchWindowSeconds } from '@/lib/live-
 export const dynamic = 'force-dynamic'
 export const revalidate = 0
 
+type PartyTableRow = { id: string; tableNumber: string; metadata: Prisma.JsonValue }
+let partyTablesCache: { data: PartyTableRow[]; expiresAt: number } | null = null
+const PARTY_TABLES_CACHE_TTL_MS = 4000
+
+async function getCandidatePartyTables(): Promise<PartyTableRow[]> {
+  const now = Date.now()
+  if (partyTablesCache && partyTablesCache.expiresAt > now) {
+    return partyTablesCache.data
+  }
+  const data = await prisma.restaurantTable.findMany({
+    where: {
+      deletedAt: null,
+      metadata: {
+        path: ['partyGroup'],
+        not: Prisma.JsonNull,
+      },
+    },
+    select: {
+      id: true,
+      tableNumber: true,
+      metadata: true,
+    },
+  })
+  partyTablesCache = { data, expiresAt: now + PARTY_TABLES_CACHE_TTL_MS }
+  return data
+}
+
 /**
  * GET /api/customer/orders
  * Return all orders belonging exclusively to the logged-in customer account.
@@ -151,20 +178,7 @@ export async function GET(request: NextRequest) {
         },
         take: 10,
       }),
-      prisma.restaurantTable.findMany({
-        where: {
-          deletedAt: null,
-          metadata: {
-            path: ['partyGroup'],
-            not: Prisma.JsonNull,
-          },
-        },
-        select: {
-          id: true,
-          tableNumber: true,
-          metadata: true,
-        },
-      }),
+      getCandidatePartyTables(),
     ])
 
     const normalizedCustomerPhone = normalizePhoneForStorage(cleanPhone)
@@ -278,6 +292,7 @@ export async function GET(request: NextRequest) {
           isBilled: true,
           billId: true,
           tableId: true,
+          restaurantId: true,
           customerId: true,
           vehicleNumber: true,
           notes: true,
@@ -453,7 +468,9 @@ export async function GET(request: NextRequest) {
       includeSummary
         ? Promise.all([
             prisma.order.count({ where: validNonCancelledWhere }),
-            prisma.order.count({ where: activeTrackerWhere }),
+            isPaginated && scopeParam === 'active'
+              ? Promise.resolve(-1)
+              : prisma.order.count({ where: activeTrackerWhere }),
             prisma.order.count({
               where: {
                 ...baseWhere,
@@ -462,13 +479,17 @@ export async function GET(request: NextRequest) {
             }),
             prisma.order.aggregate({
               where: {
-                ...validNonCancelledWhere,
-                OR: [
-                  { paymentStatus: 'completed' },
-                  { bill: { status: 'PAID' } },
-                  { bill: { paymentStatus: 'completed' } },
-                  { tableBill: { status: 'PAID' } },
-                  { tableBill: { paymentStatus: 'completed' } },
+                AND: [
+                  validNonCancelledWhere,
+                  {
+                    OR: [
+                      { paymentStatus: 'completed' },
+                      { bill: { status: 'PAID' } },
+                      { bill: { paymentStatus: 'completed' } },
+                      { tableBill: { status: 'PAID' } },
+                      { tableBill: { paymentStatus: 'completed' } },
+                    ],
+                  },
                 ],
               },
               _sum: { totalAmount: true },
@@ -490,10 +511,9 @@ export async function GET(request: NextRequest) {
         .catch((err) => console.warn('Could not auto-link orders to customerId:', err))
     }
 
-    const [{ serverTime, byOrderKey: liveBatchByOrderKey }, windowSeconds] = await Promise.all([
-      Promise.resolve(buildLiveBatchOrderIndex()),
-      getLiveBatchWindowSeconds(),
-    ])
+    const primaryRestaurantId = orders.find((o) => o.restaurantId)?.restaurantId || null
+    const { serverTime, byOrderKey: liveBatchByOrderKey } = buildLiveBatchOrderIndex()
+    const windowSeconds = await getLiveBatchWindowSeconds(primaryRestaurantId)
 
     const formattedOrders = orders.map((order) => {
       const totalVal = Number(order.total || order.totalAmount || 0)
@@ -727,7 +747,7 @@ export async function GET(request: NextRequest) {
         ? {
             summary: {
               totalOrders: summaryData[0],
-              activeOrdersCount: summaryData[1],
+              activeOrdersCount: summaryData[1] >= 0 ? summaryData[1] : effectiveTotal,
               completedOrdersCount: summaryData[2],
               totalSpent: Number(summaryData[3]._sum?.totalAmount || 0),
             },

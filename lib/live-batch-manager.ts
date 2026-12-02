@@ -40,6 +40,7 @@ export interface BatchAllocation {
 
 export interface LiveBatch {
   id: string
+  restaurantId?: string
   dishName: string
   menuItemId?: string
   station: string
@@ -67,11 +68,12 @@ export interface LiveBatch {
 export const DEFAULT_LIVE_BATCH_WINDOW_SECONDS = 20
 export const MIN_LIVE_BATCH_WINDOW_SECONDS = 5
 export const MAX_LIVE_BATCH_WINDOW_SECONDS = 300
-const WINDOW_CACHE_TTL_MS = 10_000
+const WINDOW_CACHE_TTL_MS = 60_000
 
 const globalForLiveBatches = globalThis as unknown as {
   __rms_live_batches__?: Map<string, LiveBatch>
   __rms_live_window_cache__?: Map<string, { seconds: number; expiresAt: number }>
+  __rms_live_window_inflight__?: Map<string, Promise<number>>
 }
 
 const windowCache =
@@ -80,6 +82,10 @@ const windowCache =
     string,
     { seconds: number; expiresAt: number }
   >())
+
+const inflightWindowReads =
+  globalForLiveBatches.__rms_live_window_inflight__ ??
+  (globalForLiveBatches.__rms_live_window_inflight__ = new Map<string, Promise<number>>())
 
 export function sanitizeLiveBatchWindowSeconds(value: unknown): number {
   const num = typeof value === 'number' ? value : Number(value)
@@ -101,11 +107,19 @@ export function setCachedLiveBatchWindowSeconds(seconds: number, restaurantId?: 
 
 export function invalidateLiveBatchWindowCache() {
   windowCache.clear()
+  inflightWindowReads.clear()
+}
+
+function extractWindowSecondsFromSetupData(data: unknown): number | null {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null
+  const raw = (data as Record<string, unknown>).liveBatchWindowSeconds
+  if (raw === undefined || raw === null) return null
+  return sanitizeLiveBatchWindowSeconds(raw)
 }
 
 /**
- * Reads the configured live add-on batch window (in seconds) with a 30s in-memory cache
- * for sub-millisecond hot-path reads during batch creation & KDS polling.
+ * Reads the configured live add-on batch window (in seconds) with a 60s in-memory cache
+ * and in-flight deduplication for sub-millisecond hot-path reads during batch creation & polling.
  */
 export async function getLiveBatchWindowSeconds(restaurantId?: string | null): Promise<number> {
   const cacheKey = restaurantId || 'default'
@@ -114,41 +128,60 @@ export async function getLiveBatchWindowSeconds(restaurantId?: string | null): P
     return cached.seconds
   }
 
-  try {
-    let targetRestaurantId = restaurantId || null
-    if (!targetRestaurantId) {
-      const firstRestaurant = await prisma.restaurant.findFirst({
-        where: { deletedAt: null },
-        orderBy: { createdAt: 'asc' },
-        select: { id: true },
-      })
-      targetRestaurantId = firstRestaurant?.id || null
-    }
-
-    const settings = targetRestaurantId
-      ? await prisma.restaurantSettings.findUnique({
-          where: { restaurantId: targetRestaurantId },
-          select: { restaurantId: true, aiSetupData: true },
-        })
-      : await prisma.restaurantSettings.findFirst({
-          where: { deletedAt: null },
-          orderBy: { updatedAt: 'desc' },
-          select: { restaurantId: true, aiSetupData: true },
-        })
-
-    const data = settings?.aiSetupData
-    let resolved = DEFAULT_LIVE_BATCH_WINDOW_SECONDS
-    if (data && typeof data === 'object' && !Array.isArray(data)) {
-      const raw = (data as Record<string, unknown>).liveBatchWindowSeconds
-      if (raw !== undefined && raw !== null) {
-        resolved = sanitizeLiveBatchWindowSeconds(raw)
-      }
-    }
-    setCachedLiveBatchWindowSeconds(resolved, settings?.restaurantId || restaurantId)
-    return resolved
-  } catch {
-    return DEFAULT_LIVE_BATCH_WINDOW_SECONDS
+  const inflight = inflightWindowReads.get(cacheKey)
+  if (inflight) {
+    return inflight
   }
+
+  const readPromise = (async () => {
+    try {
+      if (restaurantId) {
+        const settings = await prisma.restaurantSettings.findUnique({
+          where: { restaurantId },
+          select: { restaurantId: true, aiSetupData: true },
+        })
+        const extracted = extractWindowSecondsFromSetupData(settings?.aiSetupData)
+        const resolved = extracted ?? DEFAULT_LIVE_BATCH_WINDOW_SECONDS
+        const expiresAt = Date.now() + WINDOW_CACHE_TTL_MS
+        windowCache.set(restaurantId, { seconds: resolved, expiresAt })
+        if (extracted !== null) {
+          windowCache.set('default', { seconds: resolved, expiresAt })
+        }
+        return resolved
+      }
+
+      // No restaurantId provided: prefer the most recently updated settings that explicitly
+      // configured liveBatchWindowSeconds so multi-restaurant setups never fall back to an
+      // unconfigured older restaurant.
+      const recentSettings = await prisma.restaurantSettings.findMany({
+        where: { deletedAt: null },
+        orderBy: { updatedAt: 'desc' },
+        take: 10,
+        select: { restaurantId: true, aiSetupData: true },
+      })
+
+      let resolved = DEFAULT_LIVE_BATCH_WINDOW_SECONDS
+      let matchedRestaurantId: string | null = null
+      for (const s of recentSettings) {
+        const extracted = extractWindowSecondsFromSetupData(s.aiSetupData)
+        if (extracted !== null) {
+          resolved = extracted
+          matchedRestaurantId = s.restaurantId
+          break
+        }
+      }
+
+      setCachedLiveBatchWindowSeconds(resolved, matchedRestaurantId)
+      return resolved
+    } catch {
+      return DEFAULT_LIVE_BATCH_WINDOW_SECONDS
+    } finally {
+      inflightWindowReads.delete(cacheKey)
+    }
+  })()
+
+  inflightWindowReads.set(cacheKey, readPromise)
+  return readPromise
 }
 
 /**
@@ -213,11 +246,12 @@ export async function updateLiveBatchWindowSeconds(params: {
   invalidateLiveBatchWindowCache()
   setCachedLiveBatchWindowSeconds(sanitized, restaurant.id)
 
-  // Also sync any currently active / cooking batches so Admin's adjustment
-  // reflects immediately on both KDS and Customer Live Tracker!
+  // Also sync any currently active / cooking batches for this restaurant so Admin's
+  // adjustment reflects immediately on both KDS and Customer Live Tracker!
   const now = Date.now()
   const newDurationMs = sanitized * 1000
   for (const batch of liveBatches.values()) {
+    if (batch.restaurantId && batch.restaurantId !== restaurant.id) continue
     if (batch.status === 'PREPARING_LOCK_WINDOW' || batch.status === 'IN_KITCHEN_LOCKED') {
       batch.durationMs = newDurationMs
       batch.timerExpiresAt = batch.startedAt + newDurationMs
@@ -332,6 +366,7 @@ export function buildLiveBatchOrderIndex(): {
 export async function startLiveBatch(params: {
   ticketId: string
   orderId?: string
+  restaurantId?: string | null
   orderNumber: string
   tableNumber: string | number
   customerName?: string
@@ -395,13 +430,14 @@ export async function startLiveBatch(params: {
   }
 
   // 2. Create fresh Live Batch using admin-configured window duration
-  const windowSeconds = await getLiveBatchWindowSeconds()
+  const windowSeconds = await getLiveBatchWindowSeconds(params.restaurantId)
   const durationMs = windowSeconds * 1000
   const batchId = `batch_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`
   const timerExpiresAt = now + durationMs
 
   const newBatch: LiveBatch = {
     id: batchId,
+    restaurantId: params.restaurantId || undefined,
     dishName: params.dishName,
     menuItemId: params.menuItemId,
     station: params.station || 'Main Kitchen',
@@ -504,10 +540,11 @@ export async function addAddonToBatch(params: {
     invalidateKDSCache()
     invalidateLiveOrdersCache()
 
+    const batchSec = Math.max(1, Math.round((targetBatch.durationMs || 20_000) / 1000))
     return {
       success: false,
       reason: 'LOCKED',
-      message: 'The 20-second live add-on window for this batch has closed. Your order is queued for the next batch.',
+      message: `The ${batchSec}-second live add-on window for this batch has closed. Your order is queued for the next batch.`,
     }
   }
 

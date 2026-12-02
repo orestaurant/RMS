@@ -36,6 +36,11 @@ import {
 import { SongRequestModal } from '@/components/customer/song-request-modal'
 import { CustomerBillModal } from '@/components/billing/customer-bill-modal'
 import { CustomerReceiptModal, type OrderReceiptData } from '@/components/customer/customer-receipt-modal'
+import {
+  CUSTOMER_CACHE_KEYS,
+  readCustomerClientCache,
+  writeCustomerClientCache,
+} from '@/lib/utils'
 
 interface CustomerProfile {
   id: string
@@ -246,6 +251,39 @@ export function CustomerOrdersView({ hideHeader = false }: CustomerOrdersViewPro
 
   const isInitialMountRef = useRef(true)
   const ordersCacheRef = useRef<string>('')
+  const hasLoadedFullOrdersRef = useRef(false)
+  const profileLoadedRef = useRef(false)
+
+  // Hydrate immediately from shared client cache so clicking "Live Orders" renders in 0ms
+  useEffect(() => {
+    const cachedProfile = readCustomerClientCache<CustomerProfile>(CUSTOMER_CACHE_KEYS.PROFILE, {
+      maxAgeMs: 5 * 60_000,
+    })
+    if (cachedProfile) {
+      setProfile(cachedProfile)
+      profileLoadedRef.current = true
+    }
+
+    const cachedFull = readCustomerClientCache<CustomerOrder[]>(CUSTOMER_CACHE_KEYS.ORDERS, {
+      maxAgeMs: 2 * 60_000,
+      customerId: cachedProfile?.id,
+    })
+    const cachedActive = readCustomerClientCache<CustomerOrder[]>(CUSTOMER_CACHE_KEYS.ACTIVE_ORDERS, {
+      maxAgeMs: 2 * 60_000,
+      customerId: cachedProfile?.id,
+    })
+
+    const initialCached =
+      statusFilter === 'tracker' ? (cachedActive || cachedFull) : cachedFull
+    if (initialCached) {
+      ordersCacheRef.current = JSON.stringify(initialCached)
+      setOrders(initialCached)
+      setInitialLoading(false)
+      if (cachedFull && initialCached === cachedFull) {
+        hasLoadedFullOrdersRef.current = true
+      }
+    }
+  }, [])
 
   // Sync with ?view=live navigation or Live Orders header click
   useEffect(() => {
@@ -305,18 +343,24 @@ export function CustomerOrdersView({ hideHeader = false }: CustomerOrdersViewPro
   }, [filteredOrders, currentPage, ordersPerPage])
 
   // Fetch customer profile & orders
-  const loadData = useCallback(async (isSilent = false) => {
+  const loadData = useCallback(async (isSilent = false, forceFull = false) => {
     try {
-      if (!isSilent && isInitialMountRef.current) {
+      const hasCachedOrders = ordersCacheRef.current.length > 0
+      if (!isSilent && isInitialMountRef.current && !hasCachedOrders) {
         setInitialLoading(true)
-      } else if (!isSilent) {
+      } else if (!isSilent && !hasCachedOrders) {
         setIsRefreshing(true)
       }
 
-      const fetchMe = isInitialMountRef.current || !isSilent
+      const fetchMe = !profileLoadedRef.current && (isInitialMountRef.current || !isSilent)
+      const useFastActivePath = !forceFull && statusFilter === 'tracker'
+      const ordersEndpoint = useFastActivePath
+        ? '/api/customer/orders?scope=active&limit=25'
+        : '/api/customer/orders?limit=50'
+
       const [meRes, ordersRes] = await Promise.all([
         fetchMe ? fetch('/api/customer/auth/me', { cache: 'no-store' }) : Promise.resolve(null),
-        fetch('/api/customer/orders', { cache: 'no-store' }),
+        fetch(ordersEndpoint, { cache: 'no-store' }),
       ])
 
       if ((meRes && meRes.status === 401) || ordersRes.status === 401) {
@@ -324,10 +368,18 @@ export function CustomerOrdersView({ hideHeader = false }: CustomerOrdersViewPro
         return
       }
 
+      let resolvedCustId: string | undefined
       if (meRes) {
         const meData = await meRes.json()
         if (meData.success && meData.customer) {
           setProfile(meData.customer)
+          profileLoadedRef.current = true
+          resolvedCustId = meData.customer.id
+          writeCustomerClientCache(
+            CUSTOMER_CACHE_KEYS.PROFILE,
+            meData.customer,
+            meData.customer.id
+          )
         }
       }
 
@@ -344,6 +396,20 @@ export function CustomerOrdersView({ hideHeader = false }: CustomerOrdersViewPro
           ordersCacheRef.current = newOrdersStr
           setOrders(ordersData.orders)
         }
+        if (useFastActivePath) {
+          writeCustomerClientCache(
+            CUSTOMER_CACHE_KEYS.ACTIVE_ORDERS,
+            ordersData.orders,
+            resolvedCustId
+          )
+        } else {
+          hasLoadedFullOrdersRef.current = true
+          writeCustomerClientCache(
+            CUSTOMER_CACHE_KEYS.ORDERS,
+            ordersData.orders,
+            resolvedCustId
+          )
+        }
       }
     } catch (err: unknown) {
       console.error('Failed to load customer orders data:', err)
@@ -355,7 +421,7 @@ export function CustomerOrdersView({ hideHeader = false }: CustomerOrdersViewPro
       setIsRefreshing(false)
       isInitialMountRef.current = false
     }
-  }, [router])
+  }, [router, statusFilter])
 
   const liveNowMs = useLiveTimerTick(orders, serverDelta, windowSeconds)
   const hasLiveOrQueued = useMemo(

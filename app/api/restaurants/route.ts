@@ -4,6 +4,9 @@ import prisma from '@/lib/prisma'
 export const dynamic = 'force-dynamic'
 export const revalidate = 0
 
+let restaurantsListCache: { data: any[]; expiresAt: number } | null = null
+const RESTAURANTS_CACHE_TTL_MS = 30_000
+
 function toSlug(name: string): string {
   const base = name
     .toLowerCase()
@@ -56,6 +59,18 @@ export async function GET(request: NextRequest) {
       })
     }
 
+    if (restaurantsListCache && restaurantsListCache.expiresAt > Date.now()) {
+      return NextResponse.json(
+        {
+          success: true,
+          data: restaurantsListCache.data,
+        },
+        {
+          headers: { 'X-Restaurants-Cache': 'HIT' },
+        }
+      )
+    }
+
     const restaurants = await prisma.restaurant.findMany({
       where: {
         deletedAt: null,
@@ -84,19 +99,26 @@ export async function GET(request: NextRequest) {
       orderBy: { name: 'asc' },
     })
 
+    const formatted = restaurants.map((r) => ({
+      id: r.id,
+      name: r.name,
+      slug: r.slug,
+      cuisineType: r.cuisineType,
+      address: r.address,
+      logoUrl: r.logoUrl,
+      status: r.status,
+      organizationId: r.organizationId,
+      dishCount: r._count.menuItems,
+    }))
+
+    restaurantsListCache = {
+      data: formatted,
+      expiresAt: Date.now() + RESTAURANTS_CACHE_TTL_MS,
+    }
+
     return NextResponse.json({
       success: true,
-      data: restaurants.map((r) => ({
-        id: r.id,
-        name: r.name,
-        slug: r.slug,
-        cuisineType: r.cuisineType,
-        address: r.address,
-        logoUrl: r.logoUrl,
-        status: r.status,
-        organizationId: r.organizationId,
-        dishCount: r._count.menuItems,
-      })),
+      data: formatted,
     })
   } catch (error) {
     console.error('Error fetching restaurants:', error)

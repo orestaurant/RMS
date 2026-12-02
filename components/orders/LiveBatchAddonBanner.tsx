@@ -166,10 +166,16 @@ export function LiveBatchAddonBanner({
       const data = await res.json()
 
       if (res.status === 409 || data.reason === 'LOCKED') {
+        const winSec = Math.max(
+          1,
+          Math.round(
+            (batch.durationMs || Math.max(1000, batch.timerExpiresAt - batch.startedAt)) / 1000
+          )
+        )
         setFeedback({
           batchId: batch.id,
           type: 'locked',
-          message: 'The 20s window closed! Item routed to standard cooking queue.',
+          message: `The ${winSec}s window closed! Item routed to standard cooking queue.`,
         })
         fetchBatches()
       } else if (!res.ok || !data.success) {
@@ -302,7 +308,10 @@ export function LiveBatchAddonBanner({
                 >
                   <div className="flex items-center gap-1 text-sm">
                     <Clock className="size-3.5" />
-                    <span>00:{remainingSeconds.toString().padStart(2, '0')}</span>
+                    <span>
+                      {Math.floor(remainingSeconds / 60).toString().padStart(2, '0')}:
+                      {(remainingSeconds % 60).toString().padStart(2, '0')}
+                    </span>
                   </div>
                   <span className="text-[9px] uppercase tracking-wider font-semibold opacity-80">
                     {!isLocked ? 'Remaining' : 'Locked'}
@@ -337,7 +346,7 @@ export function LiveBatchAddonBanner({
                       disabled={isAdding}
                       onClick={() => handleAddOne(batch, true)}
                       className="h-10 px-3 text-xs font-bold border-amber-500/50 text-amber-600 dark:text-amber-400 hover:bg-amber-500/10 gap-1 cursor-pointer"
-                      title="Bypass 20s lock restriction and add directly to chef's batch"
+                      title={`Bypass ${batchWindowSec}s lock restriction and add directly to chef's batch`}
                     >
                       <Plus className="size-3.5" />
                       <span>Bypass & Add (+1)</span>

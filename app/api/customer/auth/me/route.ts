@@ -37,33 +37,35 @@ export async function GET(request: NextRequest) {
       )
     }
 
-    // Check review submission and discount claim status
-    let feedback = null
-    try {
-      feedback = await prisma.customerFeedback.findFirst({
-        where: {
-          OR: [
-            { customerId: customer.id },
-            ...(customer.email ? [{ customerEmail: customer.email }] : []),
-          ],
-          deletedAt: null,
-        },
-        select: {
-          id: true,
-          discountCode: true,
-          discountClaimed: true,
-          rating: true,
-          comment: true,
-          createdAt: true,
-        },
-        orderBy: { createdAt: 'desc' },
-      })
-    } catch (e) {
-      console.warn('Could not read customer feedback in /me:', e)
-    }
+    // Fetch review status & sync order stats in parallel to minimize latency
+    const [feedback, syncedStats] = await Promise.all([
+      prisma.customerFeedback
+        .findFirst({
+          where: {
+            OR: [
+              { customerId: customer.id },
+              ...(customer.email ? [{ customerEmail: customer.email }] : []),
+            ],
+            deletedAt: null,
+          },
+          select: {
+            id: true,
+            discountCode: true,
+            discountClaimed: true,
+            rating: true,
+            comment: true,
+            createdAt: true,
+          },
+          orderBy: { createdAt: 'desc' },
+        })
+        .catch((e) => {
+          console.warn('Could not read customer feedback in /me:', e)
+          return null
+        }),
+      syncCustomerOrderStats(customer.id),
+    ])
 
-    // Sync & compute actual non-deleted orders count and total spent
-    const { totalOrders, totalSpent } = await syncCustomerOrderStats(customer.id)
+    const { totalOrders, totalSpent } = syncedStats
     const isFirstOrder = totalOrders === 0
 
     return NextResponse.json({

@@ -68,6 +68,8 @@ export async function syncCustomerOrderStats(customerId: string): Promise<{ tota
             { paymentStatus: 'completed' },
             { bill: { status: 'PAID' } },
             { bill: { paymentStatus: 'completed' } },
+            { tableBill: { status: 'PAID' } },
+            { tableBill: { paymentStatus: 'completed' } },
           ],
         },
         _sum: { totalAmount: true },
@@ -76,13 +78,16 @@ export async function syncCustomerOrderStats(customerId: string): Promise<{ tota
 
     const totalSpent = Number(paidStats._sum?.totalAmount || 0)
 
-    await prisma.customer.update({
-      where: { id: customerId },
-      data: {
-        totalOrders,
-        totalSpent,
-      },
-    }).catch(() => {})
+    // Persist synced counters in background without blocking the API response
+    prisma.customer
+      .update({
+        where: { id: customerId },
+        data: {
+          totalOrders,
+          totalSpent,
+        },
+      })
+      .catch(() => {})
 
     return { totalOrders, totalSpent }
   } catch (err) {
