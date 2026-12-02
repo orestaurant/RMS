@@ -86,6 +86,7 @@ export interface CustomerMenuItem {
   name: string
   description?: string
   categoryId: string
+  restaurantId?: string
   category: string
   price: number
   image?: string
@@ -612,8 +613,14 @@ export function CustomerMenu() {
     }
   }, [searchParams])
 
+  const loadMenuAbortRef = useRef<AbortController | null>(null)
+
   // Fetch Menu Items & Categories (scoped to urlRestaurantId when present)
   const loadMenu = useCallback(async () => {
+    loadMenuAbortRef.current?.abort()
+    const controller = new AbortController()
+    loadMenuAbortRef.current = controller
+
     try {
       setLoading(true)
       setFetchError(null)
@@ -623,17 +630,18 @@ export function CustomerMenu() {
         : ''
 
       const requests: Promise<Response>[] = [
-        fetch(`/api/menu/items${restQuery}`, { cache: 'no-store' }),
-        fetch(`/api/menu/categories${restQuery}`, { cache: 'no-store' }),
+        fetch(`/api/menu/items${restQuery}`, { cache: 'no-store', signal: controller.signal }),
+        fetch(`/api/menu/categories${restQuery}`, { cache: 'no-store', signal: controller.signal }),
         fetch(
           urlRestaurantId
             ? `/api/restaurants?id=${encodeURIComponent(urlRestaurantId)}`
             : '/api/restaurants',
-          { cache: 'no-store' }
+          { cache: 'no-store', signal: controller.signal }
         ),
       ]
 
       const [itemsRes, catRes, restRes] = await Promise.all(requests)
+      if (controller.signal.aborted) return
 
       const itemsJson = await itemsRes.json()
       const catJson = await catRes.json()
@@ -675,10 +683,13 @@ export function CustomerMenu() {
         setCategories(cleanCategories)
       }
     } catch (err: any) {
+      if (err?.name === 'AbortError') return
       console.error('Error loading menu:', err)
       setFetchError(err.message || 'Failed to connect to menu server')
     } finally {
-      setLoading(false)
+      if (loadMenuAbortRef.current === controller) {
+        setLoading(false)
+      }
     }
   }, [urlRestaurantId])
 
@@ -828,7 +839,7 @@ export function CustomerMenu() {
       if (json?.success && json.data?.partyGroup) {
         const group = json.data.partyGroup
         setPartyGroup(group)
-        const resolvedRestId = json.data.restaurantId || group.restaurantId
+        const resolvedRestId = group.restaurantId || json.data.restaurantId
         if (resolvedRestId && !urlRestaurantId) {
           const nextParams = new URLSearchParams(searchParams?.toString() || '')
           nextParams.set('restaurantId', resolvedRestId)
@@ -2007,8 +2018,15 @@ export function CustomerMenu() {
   const filteredItems = useMemo(() => {
     const trimmedQuery = searchQuery.trim().toLowerCase()
     const selectedCatLower = selectedCategory.toLowerCase()
+    const scopedRestId =
+      urlRestaurantId || (!showAllDishesWithoutRest ? activeRestaurant?.id : '') || ''
 
     const matched = menuItems.filter((item) => {
+      // Strict restaurant scope guard (prevents cross-restaurant items during transitions)
+      if (scopedRestId && item.restaurantId && item.restaurantId !== scopedRestId) {
+        return false
+      }
+
       // Exact dish selection from top search dropdown
       if (selectedDishId) {
         if (item.id !== selectedDishId) return false
@@ -2048,7 +2066,16 @@ export function CustomerMenu() {
     }
 
     return matched
-  }, [menuItems, selectedCategory, dietaryFilter, searchQuery, selectedDishId])
+  }, [
+    menuItems,
+    selectedCategory,
+    dietaryFilter,
+    searchQuery,
+    selectedDishId,
+    urlRestaurantId,
+    activeRestaurant?.id,
+    showAllDishesWithoutRest,
+  ])
 
   // Reset pagination to page 1 on filter/search change
   useEffect(() => {
@@ -5467,9 +5494,9 @@ export function CustomerMenu() {
               {typeof window !== 'undefined' && (() => {
                 const qrTable = partyGroup.tableNumber || tableNumber
                 const qrRestaurantId =
-                  partyGroup.restaurantId ||
                   urlRestaurantId ||
                   activeRestaurant?.id ||
+                  partyGroup.restaurantId ||
                   matchedSelectedTable?.restaurantId ||
                   ''
                 const qrParams = new URLSearchParams()

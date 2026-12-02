@@ -196,18 +196,18 @@ export async function GET(request: NextRequest) {
           reservations: isPublicAvailability
             ? false
             : {
-                where: {
-                  status: { in: ['confirmed', 'pending', 'checked_in'] },
-                },
-                orderBy: { reservationTime: 'asc' },
-                take: 1,
-                select: {
-                  id: true,
-                  guestName: true,
-                  numberOfGuests: true,
-                  reservationTime: true,
-                },
+              where: {
+                status: { in: ['confirmed', 'pending', 'checked_in'] },
               },
+              orderBy: { reservationTime: 'asc' },
+              take: 1,
+              select: {
+                id: true,
+                guestName: true,
+                numberOfGuests: true,
+                reservationTime: true,
+              },
+            },
         },
         orderBy: [
           { section: 'asc' },
@@ -219,32 +219,32 @@ export async function GET(request: NextRequest) {
       queryTables(
         requestedRestaurantId
           ? {
-              OR: [
-                { restaurantId: requestedRestaurantId },
-                ...(branchId ? [{ branchId }] : []),
-              ],
-              deletedAt: null,
-            }
+            OR: [
+              { restaurantId: requestedRestaurantId },
+              ...(branchId ? [{ branchId }] : []),
+            ],
+            deletedAt: null,
+          }
           : {
-              organizationId,
-              branchId,
-              deletedAt: null,
-            }
+            organizationId,
+            branchId,
+            deletedAt: null,
+          }
       ),
       isPublicAvailability
         ? Promise.resolve([])
         : prisma.bill.findMany({
-            where: {
-              branchId,
-              deletedAt: null,
-              OR: [{ status: 'REQUESTED' }, { billStatus: 'requested' }],
-            },
-            select: {
-              tableId: true,
-              table: { select: { tableNumber: true } },
-            },
-            take: 50,
-          }),
+          where: {
+            branchId,
+            deletedAt: null,
+            OR: [{ status: 'REQUESTED' }, { billStatus: 'requested' }],
+          },
+          select: {
+            tableId: true,
+            table: { select: { tableNumber: true } },
+          },
+          take: 50,
+        }),
     ])
 
     let tables = rawTables
@@ -339,18 +339,18 @@ export async function GET(request: NextRequest) {
         waiterId: meta.waiterId || undefined,
         occupiedSince: isOccupied
           ? (activeOrder?.createdAt
-              ? new Date(activeOrder.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false })
-              : meta.occupiedSince || undefined)
+            ? new Date(activeOrder.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false })
+            : meta.occupiedSince || undefined)
           : undefined,
         guestCount: isOccupied ? (meta.guestCount || undefined) : undefined,
         order: (isOccupied && activeOrder) ? { id: activeOrder.orderNumber, status: activeOrder.status } : undefined,
         billRequested,
         activeReservation: activeRes
           ? {
-              guestName: activeRes.guestName,
-              guestCount: activeRes.numberOfGuests,
-              time: new Date(activeRes.reservationTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false }),
-            }
+            guestName: activeRes.guestName,
+            guestCount: activeRes.numberOfGuests,
+            time: new Date(activeRes.reservationTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false }),
+          }
           : undefined,
         x: t.xPosition ? Number(t.xPosition) : 0,
         y: t.yPosition ? Number(t.yPosition) : 0,

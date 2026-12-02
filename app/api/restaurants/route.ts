@@ -20,6 +20,19 @@ export async function GET(request: NextRequest) {
   try {
     const id = request.nextUrl.searchParams.get('id')
     if (id) {
+      if (restaurantsListCache && restaurantsListCache.expiresAt > Date.now()) {
+        const cachedRest = restaurantsListCache.data.find((r) => r.id === id) || null
+        return NextResponse.json(
+          {
+            success: true,
+            data: cachedRest,
+          },
+          {
+            headers: { 'X-Restaurants-Cache': 'HIT' },
+          }
+        )
+      }
+
       const restaurant = await prisma.restaurant.findFirst({
         where: {
           id,

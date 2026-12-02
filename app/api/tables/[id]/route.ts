@@ -36,7 +36,7 @@ export async function GET(
     const restaurantId = request.nextUrl.searchParams.get('restaurantId')
     const partyCode = request.nextUrl.searchParams.get('party')
 
-    const candidates = await prisma.restaurantTable.findMany({
+    let candidates = await prisma.restaurantTable.findMany({
       where: buildTableWhere(id, restaurantId),
       select: {
         id: true,
@@ -48,6 +48,23 @@ export async function GET(
       },
       take: 10,
     })
+
+    // Fallback: if table is a shared floor table belonging to another restaurantId in DB,
+    // allow matching by exact partyCode so QR-scanning guests always resolve their party table.
+    if (candidates.length === 0 && partyCode && restaurantId && !isUuid(id)) {
+      candidates = await prisma.restaurantTable.findMany({
+        where: buildTableWhere(id, null),
+        select: {
+          id: true,
+          restaurantId: true,
+          tableNumber: true,
+          status: true,
+          capacity: true,
+          metadata: true,
+        },
+        take: 10,
+      })
+    }
 
     const table =
       (partyCode
@@ -62,14 +79,15 @@ export async function GET(
     }
 
     const meta = (table.metadata as Record<string, any>) || {}
+    const partyGroup = meta.partyGroup || null
     return NextResponse.json(
       successResponse({
         id: table.id,
-        restaurantId: table.restaurantId,
+        restaurantId: partyGroup?.restaurantId || table.restaurantId,
         tableNumber: table.tableNumber,
         status: table.status,
         capacity: table.capacity,
-        partyGroup: meta.partyGroup || null,
+        partyGroup,
       })
     )
   } catch (error: any) {
@@ -202,10 +220,13 @@ export async function PATCH(
         ? String(body.hostCustomerId)
         : session?.customerId || null
 
+      const effectiveRestaurantId =
+        (restaurantId && restaurantId.trim()) || table.restaurantId
+
       nextGroup = {
         id: `pg-${Date.now()}`,
         code,
-        restaurantId: table.restaurantId,
+        restaurantId: effectiveRestaurantId,
         tableId: table.id,
         tableNumber: table.tableNumber,
         hostMemberId,

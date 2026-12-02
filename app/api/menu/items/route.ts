@@ -151,8 +151,14 @@ export async function GET(request: NextRequest) {
       }
     }
 
-    // 3. In-memory live inventory annotation (<1ms on cached snapshot) & filtering
-    const annotatedItems = await annotateMenuItemsWithStockStatus(allItems, organizationId)
+    // 3. Scope to requested restaurant/branch BEFORE stock annotation for faster response
+    const scopedItems =
+      restaurantId && (explicitRestId || branchId)
+        ? allItems.filter((i) => i.restaurantId === restaurantId)
+        : allItems
+
+    // 4. In-memory live inventory annotation (<1ms on cached snapshot) & filtering
+    const annotatedItems = await annotateMenuItemsWithStockStatus(scopedItems, organizationId)
     let filtered = annotatedItems.map(({ recipe, ...publicItem }) =>
       includeRecipe
         ? {
@@ -161,10 +167,6 @@ export async function GET(request: NextRequest) {
           }
         : publicItem
     )
-
-    if (restaurantId && (explicitRestId || branchId)) {
-      filtered = filtered.filter((i) => i.restaurantId === restaurantId)
-    }
 
     if (onlyAvailable) {
       filtered = filtered.filter((i) => i.isAvailable !== false)
