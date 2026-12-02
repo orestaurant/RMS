@@ -574,6 +574,7 @@ export function TablesView() {
   const initialTables = getInitialCachedTables(cacheKey)
 
   const restaurantName = auth?.restaurantName || 'RestoSphere'
+  const restaurantId = auth?.restaurantId || ''
   const isWaiter = (auth?.role || '').toLowerCase() === 'waiter'
   const role = auth?.role || 'WAITER'
   const userRoleUpper = String(auth?.role || '').toUpperCase()
@@ -1020,7 +1021,10 @@ export function TablesView() {
   // Send Table / Order Booking QR (WhatsApp or Web Share trigger)
   const handleShareBookingQR = useCallback((tableNum: string | number) => {
     const origin = typeof window !== 'undefined' ? window.location.origin : 'https://restosphere.com'
-    const link = `${origin}/menu?table=${encodeURIComponent(tableNum)}`
+    const params = new URLSearchParams()
+    if (restaurantId) params.set('restaurantId', restaurantId)
+    params.set('table', String(tableNum))
+    const link = `${origin}/menu?${params.toString()}`
     const msg = encodeURIComponent(
       `Welcome to ${restaurantName}! Scan or click this link to access digital menu and place table bookings & dish orders for Table ${tableNum}:\n${link}`
     )
@@ -1036,7 +1040,7 @@ export function TablesView() {
     } else {
       window.open(`https://wa.me/?text=${msg}`, '_blank')
     }
-  }, [restaurantName])
+  }, [restaurantName, restaurantId])
 
   const handleOpenMenuModal = useCallback((tbl: TableData) => setMenuTableTarget(tbl), [])
   const handleOpenBillModal = useCallback((tbl: TableData) => setSettlementTarget(tbl), [])
@@ -1198,6 +1202,7 @@ export function TablesView() {
           onClose={() => setQrOpen(false)}
           initialTable={qrTable}
           restaurantName={restaurantName}
+          restaurantId={restaurantId}
         />
       )}
 

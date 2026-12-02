@@ -40,6 +40,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { cn } from '@/lib/utils'
+import { useAuthContext } from '@/hooks/useAuthContext'
 
 export interface RecipeRow {
   ingredientName: string
@@ -123,6 +124,10 @@ const CURATED_FOOD_PHOTOS = [
 ]
 
 export function MenuManagement() {
+  const { auth } = useAuthContext()
+  const userRoleUpper = String(auth?.role || '').toUpperCase()
+  const isSuperAdmin = userRoleUpper === 'SUPER_ADMIN' || userRoleUpper === 'SUPERADMIN'
+
   const [items, setItems] = useState<MenuItem[]>([])
   const [categories, setCategories] = useState<MenuCategory[]>([])
   const [restaurants, setRestaurants] = useState<Array<{ id: string; name: string; cuisineType?: string | null }>>([])
@@ -992,6 +997,7 @@ export function MenuManagement() {
 
   const handleCreateRestaurant = async (e: React.FormEvent) => {
     e.preventDefault()
+    if (!isSuperAdmin) return
     if (!restNameInput.trim()) {
       setRestError('Restaurant name is required.')
       return
@@ -1487,19 +1493,21 @@ export function MenuManagement() {
             Customer View
           </Button>
 
-          {/* Add Restaurant Button */}
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => {
-              setRestError(null)
-              setAddRestOpen(true)
-            }}
-            className="gap-1.5 h-9 text-xs font-semibold cursor-pointer"
-          >
-            <Store className="size-4" />
-            Add Restaurant
-          </Button>
+          {/* Add Restaurant Button (Super Admin Only) */}
+          {isSuperAdmin && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                setRestError(null)
+                setAddRestOpen(true)
+              }}
+              className="gap-1.5 h-9 text-xs font-semibold cursor-pointer"
+            >
+              <Store className="size-4" />
+              Add Restaurant
+            </Button>
+          )}
 
           {/* Add Category Button */}
           <Button
@@ -2430,94 +2438,96 @@ export function MenuManagement() {
         </DialogContent>
       </Dialog>
 
-      {/* ─── ADD RESTAURANT DIALOG ──────────────────────────────── */}
-      <Dialog
-        open={addRestOpen}
-        onOpenChange={(open) => {
-          setAddRestOpen(open)
-          if (!open) setRestError(null)
-        }}
-      >
-        <DialogContent className="sm:max-w-md">
-          <DialogHeader>
-            <DialogTitle>Add Restaurant</DialogTitle>
-            <DialogDescription>
-              Add a restaurant name so it appears in the Customer Dashboard and search bar.
-            </DialogDescription>
-          </DialogHeader>
+      {/* ─── ADD RESTAURANT DIALOG (Super Admin Only) ───────────── */}
+      {isSuperAdmin && (
+        <Dialog
+          open={addRestOpen}
+          onOpenChange={(open) => {
+            setAddRestOpen(open)
+            if (!open) setRestError(null)
+          }}
+        >
+          <DialogContent className="sm:max-w-md">
+            <DialogHeader>
+              <DialogTitle>Add Restaurant</DialogTitle>
+              <DialogDescription>
+                Add a restaurant name so it appears in the Customer Dashboard and search bar.
+              </DialogDescription>
+            </DialogHeader>
 
-          <form onSubmit={handleCreateRestaurant} className="space-y-4 py-2">
-            {restError && (
-              <div className="flex items-start gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
-                <AlertCircle className="size-4 shrink-0 mt-0.5" />
-                <span>{restError}</span>
+            <form onSubmit={handleCreateRestaurant} className="space-y-4 py-2">
+              {restError && (
+                <div className="flex items-start gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+                  <AlertCircle className="size-4 shrink-0 mt-0.5" />
+                  <span>{restError}</span>
+                </div>
+              )}
+
+              <div className="space-y-1.5">
+                <Label htmlFor="rest-name" className="text-xs font-medium">
+                  Restaurant Name *
+                </Label>
+                <Input
+                  id="rest-name"
+                  value={restNameInput}
+                  onChange={(e) => setRestNameInput(e.target.value)}
+                  placeholder="e.g. Spice Garden"
+                  required
+                  className="h-9 text-sm"
+                />
               </div>
-            )}
 
-            <div className="space-y-1.5">
-              <Label htmlFor="rest-name" className="text-xs font-medium">
-                Restaurant Name *
-              </Label>
-              <Input
-                id="rest-name"
-                value={restNameInput}
-                onChange={(e) => setRestNameInput(e.target.value)}
-                placeholder="e.g. Spice Garden"
-                required
-                className="h-9 text-sm"
-              />
-            </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="rest-cuisine" className="text-xs font-medium">
+                  Cuisine Type <span className="text-muted-foreground font-normal">(Optional)</span>
+                </Label>
+                <Input
+                  id="rest-cuisine"
+                  value={restCuisineInput}
+                  onChange={(e) => setRestCuisineInput(e.target.value)}
+                  placeholder="e.g. North Indian, Chinese"
+                  className="h-9 text-sm"
+                />
+              </div>
 
-            <div className="space-y-1.5">
-              <Label htmlFor="rest-cuisine" className="text-xs font-medium">
-                Cuisine Type <span className="text-muted-foreground font-normal">(Optional)</span>
-              </Label>
-              <Input
-                id="rest-cuisine"
-                value={restCuisineInput}
-                onChange={(e) => setRestCuisineInput(e.target.value)}
-                placeholder="e.g. North Indian, Chinese"
-                className="h-9 text-sm"
-              />
-            </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="rest-address" className="text-xs font-medium">
+                  Address / Location <span className="text-muted-foreground font-normal">(Optional)</span>
+                </Label>
+                <Input
+                  id="rest-address"
+                  value={restAddressInput}
+                  onChange={(e) => setRestAddressInput(e.target.value)}
+                  placeholder="e.g. MG Road, Bengaluru"
+                  className="h-9 text-sm"
+                />
+              </div>
 
-            <div className="space-y-1.5">
-              <Label htmlFor="rest-address" className="text-xs font-medium">
-                Address / Location <span className="text-muted-foreground font-normal">(Optional)</span>
-              </Label>
-              <Input
-                id="rest-address"
-                value={restAddressInput}
-                onChange={(e) => setRestAddressInput(e.target.value)}
-                placeholder="e.g. MG Road, Bengaluru"
-                className="h-9 text-sm"
-              />
-            </div>
-
-            <DialogFooter>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={() => setAddRestOpen(false)}
-                disabled={restSaving}
-              >
-                Cancel
-              </Button>
-              <Button type="submit" size="sm" disabled={restSaving}>
-                {restSaving ? (
-                  <>
-                    <Loader2 className="size-3.5 animate-spin mr-1.5" />
-                    Saving...
-                  </>
-                ) : (
-                  'Save Restaurant'
-                )}
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
+              <DialogFooter>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setAddRestOpen(false)}
+                  disabled={restSaving}
+                >
+                  Cancel
+                </Button>
+                <Button type="submit" size="sm" disabled={restSaving}>
+                  {restSaving ? (
+                    <>
+                      <Loader2 className="size-3.5 animate-spin mr-1.5" />
+                      Saving...
+                    </>
+                  ) : (
+                    'Save Restaurant'
+                  )}
+                </Button>
+              </DialogFooter>
+            </form>
+          </DialogContent>
+        </Dialog>
+      )}
 
       {/* ─── ADD / MANAGE CATEGORY DIALOG ────────────────────────── */}
       <Dialog

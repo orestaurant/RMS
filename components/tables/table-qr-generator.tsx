@@ -26,6 +26,7 @@ interface TableQRGeneratorProps {
   isOpen?: boolean
   onClose?: () => void
   restaurantName?: string
+  restaurantId?: string
 }
 
 export function TableQRGenerator({
@@ -33,6 +34,7 @@ export function TableQRGenerator({
   isOpen = true,
   onClose,
   restaurantName = 'RestoSphere',
+  restaurantId = '',
 }: TableQRGeneratorProps) {
   const [mode, setMode] = useState<'single' | 'batch'>('single')
   const [tableNumber, setTableNumber] = useState<string>(String(initialTable))
@@ -70,7 +72,11 @@ export function TableQRGenerator({
   const getTargetUrl = (table: string | number) => {
     const cleanTable = String(table).trim()
     const base = hostUrl && hostUrl.trim() ? hostUrl.trim().replace(/\/$/, '') : 'http://localhost:3000'
-    return `${base}/menu?table=${encodeURIComponent(cleanTable)}&theme=light`
+    const params = new URLSearchParams()
+    if (restaurantId) params.set('restaurantId', restaurantId)
+    params.set('table', cleanTable)
+    params.set('theme', 'light')
+    return `${base}/menu?${params.toString()}`
   }
 
   const formatTableBadge = (tbl: string | number) => {

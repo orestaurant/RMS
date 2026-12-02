@@ -192,6 +192,7 @@ export async function PATCH(
       const hostName = String(body.hostName || 'Party Host').trim().slice(0, 80)
       const hostPhone = String(body.hostPhone || '').trim().slice(0, 20)
       const perPersonLimit = Math.max(0, Number(body.perPersonLimit) || 0)
+      const expectedGuestCount = Math.max(1, Math.min(500, Math.floor(Number(body.expectedGuestCount) || 1)))
       const limitType = body.limitType === 'hard' ? 'hard' : 'soft'
       const billingMode =
         body.billingMode === 'self_pay' || body.billingMode === 'host_all' ? body.billingMode : 'host_limit'
@@ -212,6 +213,7 @@ export async function PATCH(
         hostName,
         hostPhone,
         perPersonLimit,
+        expectedGuestCount,
         limitType,
         billingMode,
         createdAt: new Date().toISOString(),
@@ -271,6 +273,9 @@ export async function PATCH(
         ...existingGroup,
         ...(body.billingMode ? { billingMode: body.billingMode } : {}),
         ...(body.perPersonLimit !== undefined ? { perPersonLimit: Math.max(0, Number(body.perPersonLimit) || 0) } : {}),
+        ...(body.expectedGuestCount !== undefined
+          ? { expectedGuestCount: Math.max(1, Math.min(500, Math.floor(Number(body.expectedGuestCount) || 1))) }
+          : {}),
         ...(body.limitType ? { limitType: body.limitType === 'hard' ? 'hard' : 'soft' } : {}),
       }
     } else if (action === 'leave') {

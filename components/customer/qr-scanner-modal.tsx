@@ -50,16 +50,22 @@ export function parseScannedQrToMenuUrl(rawData: string): { table: string; targe
       : null
 
     if (urlObj) {
-      const tableParam = urlObj.searchParams.get('table')
-      if (tableParam) {
-        return { table: tableParam, targetUrl: `/menu?table=${encodeURIComponent(tableParam)}` }
-      }
+      const tableParam = urlObj.searchParams.get('table') || urlObj.searchParams.get('tableNumber')
+      const hasMenuContext =
+        urlObj.pathname.includes('/menu') ||
+        Boolean(tableParam) ||
+        urlObj.searchParams.has('restaurantId') ||
+        urlObj.searchParams.has('party')
 
-      // Check if path includes /menu
-      if (urlObj.pathname.includes('/menu')) {
+      if (hasMenuContext) {
+        const preservedParams = new URLSearchParams(urlObj.searchParams.toString())
+        if (tableParam && !preservedParams.has('table')) {
+          preservedParams.set('table', tableParam)
+        }
+        const qs = preservedParams.toString()
         return {
-          table: '1',
-          targetUrl: `${urlObj.pathname}${urlObj.search || ''}`,
+          table: tableParam || '1',
+          targetUrl: qs ? `/menu?${qs}` : '/menu',
         }
       }
     }
@@ -67,11 +73,11 @@ export function parseScannedQrToMenuUrl(rawData: string): { table: string; targe
     // Not a URL string
   }
 
-  // 2. Check query string format like "table=2" or "table=VIP-1"
-  const tableMatch = trimmed.match(/table=([^&]+)/i)
-  if (tableMatch && tableMatch[1]) {
-    const tbl = decodeURIComponent(tableMatch[1].trim())
-    return { table: tbl, targetUrl: `/menu?table=${encodeURIComponent(tbl)}` }
+  // 2. Check query string format like "table=2" or "restaurantId=...&table=VIP-1&party=1234"
+  if (trimmed.includes('=') && /(?:^|[?&])(?:table|restaurantId|party)=/i.test(trimmed)) {
+    const qsParams = new URLSearchParams(trimmed.replace(/^\?/, ''))
+    const tbl = qsParams.get('table') || qsParams.get('tableNumber') || '1'
+    return { table: tbl, targetUrl: `/menu?${qsParams.toString()}` }
   }
 
   // 3. Check text patterns like "Table 4", "Table-02", "T-3", "T5", "3"

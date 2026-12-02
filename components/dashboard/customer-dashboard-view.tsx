@@ -19,7 +19,6 @@ import {
   Copy,
   Check,
   Music,
-  IndianRupee,
   CheckCircle2,
   ArrowUpRight,
   ChevronLeft,
@@ -948,17 +947,7 @@ export function CustomerDashboardView() {
       .slice(0, 4)
   }, [featuredDishes, discoveryFilter])
 
-  // Lifetime KPI totals from server summary (fallback to local calculation if summary absent)
-  const totalOrdersCount = summary ? summary.totalOrders : orders.length
-  const completedOrdersCount = summary
-    ? summary.completedOrdersCount
-    : orders.filter((o) => ['served', 'completed'].includes(String(o.status).toLowerCase())).length
   const activeOrdersTotalCount = summary ? summary.activeOrdersCount : pagination.total || activeOrders.length
-  const totalSpentAmount = summary
-    ? summary.totalSpent
-    : orders
-        .filter((o) => ['completed', 'paid', 'settled'].includes(String(o.paymentStatus || '').toLowerCase()))
-        .reduce((sum, o) => sum + (Number(o.total || o.totalAmount) || 0), 0)
 
   const scrollCravings = (direction: 'left' | 'right') => {
     if (!cravingsScrollRef.current) return
@@ -993,23 +982,38 @@ export function CustomerDashboardView() {
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-              <Link
-                href={
-                  firstAppendableOrder
-                    ? `/menu?appendOrderId=${firstAppendableOrder.id}&table=${encodeURIComponent(
-                        firstAppendableOrder.tableNumber || '1'
-                      )}`
-                    : restaurants.length === 1
-                    ? `/menu?restaurantId=${encodeURIComponent(restaurants[0].id)}`
-                    : '/menu'
-                }
-              >
-                <Button className="h-10 rounded-xl bg-[#E23744] hover:bg-[#CB202D] text-white font-bold text-xs sm:text-sm px-4 shadow-md shadow-[#E23744]/30 border border-rose-400/30 cursor-pointer gap-2 transition-all hover:scale-[1.01]">
+              {firstAppendableOrder ? (
+                <Link
+                  href={`/menu?appendOrderId=${firstAppendableOrder.id}&table=${encodeURIComponent(
+                    firstAppendableOrder.tableNumber || '1'
+                  )}`}
+                >
+                  <Button className="h-10 rounded-xl bg-[#E23744] hover:bg-[#CB202D] text-white font-bold text-xs sm:text-sm px-4 shadow-md shadow-[#E23744]/30 border border-rose-400/30 cursor-pointer gap-2 transition-all hover:scale-[1.01]">
+                    <UtensilsCrossed className="size-4" />
+                    <span>Order More Dishes</span>
+                    <ArrowRight className="size-3.5" />
+                  </Button>
+                </Link>
+              ) : (
+                <Button
+                  type="button"
+                  onClick={() => {
+                    setDiscoveryFilter(null)
+                    if (exploreRestaurantsRef.current) {
+                      exploreRestaurantsRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' })
+                    } else if (restaurants.length === 1) {
+                      router.push(buildRestaurantMenuHref(restaurants[0].id))
+                    } else {
+                      router.push('/menu')
+                    }
+                  }}
+                  className="h-10 rounded-xl bg-[#E23744] hover:bg-[#CB202D] text-white font-bold text-xs sm:text-sm px-4 shadow-md shadow-[#E23744]/30 border border-rose-400/30 cursor-pointer gap-2 transition-all hover:scale-[1.01]"
+                >
                   <UtensilsCrossed className="size-4" />
-                  <span>{firstAppendableOrder ? 'Order More Dishes' : 'Explore Digital Menu'}</span>
+                  <span>Explore Restaurants</span>
                   <ArrowRight className="size-3.5" />
                 </Button>
-              </Link>
+              )}
 
               <Button
                 variant="outline"
@@ -1023,106 +1027,6 @@ export function CustomerDashboardView() {
               </Button>
             </div>
           </div>
-        </div>
-
-        {/* ── 2. Elevated 3-Stat Dining Summary Strip ────────────────────────── */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
-          {loading ? (
-            Array.from({ length: 3 }).map((_, i) => (
-              <div
-                key={i}
-                className="rounded-2xl border border-border/60 bg-card p-4 shadow-xs flex items-center justify-between h-[96px]"
-              >
-                <div className="space-y-2">
-                  <div className="h-3 w-20 rounded shimmer" />
-                  <div className="h-7 w-24 rounded shimmer" />
-                </div>
-                <div className="size-11 rounded-2xl shimmer" />
-              </div>
-            ))
-          ) : (
-            <>
-              {/* Card 1: All Orders */}
-              <Link
-                href="/customer-orders"
-                className="group relative flex items-center justify-between gap-3 p-4 sm:p-5 rounded-2xl border border-border/70 bg-card shadow-[0_4px_20px_-6px_rgba(0,0,0,0.06)] hover:border-[#E23744]/40 hover:shadow-md hover:-translate-y-0.5 transition-all duration-200 overflow-hidden"
-              >
-                <div className="absolute inset-y-0 left-0 w-1 bg-gradient-to-b from-[#E23744] to-rose-400 opacity-80 group-hover:opacity-100 transition-opacity" />
-                <div className="space-y-1 pl-1.5 min-w-0">
-                  <div className="flex items-center gap-2">
-                    <span className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground group-hover:text-[#E23744] transition-colors">
-                      All Orders
-                    </span>
-                    <Badge className="bg-rose-500/10 text-[#E23744] dark:text-rose-400 border-rose-500/20 text-[10px] font-semibold px-1.5 py-0 h-4">
-                      Lifetime
-                    </Badge>
-                  </div>
-                  <div className="flex items-baseline gap-2">
-                    <span className="text-2xl sm:text-3xl font-extrabold tracking-tight text-foreground tabular-nums">
-                      {totalOrdersCount}
-                    </span>
-                    <span className="text-xs text-muted-foreground truncate">dining orders</span>
-                  </div>
-                </div>
-                <div className="size-11 rounded-2xl bg-rose-500/10 text-[#E23744] dark:text-rose-400 flex items-center justify-center shrink-0 group-hover:bg-[#E23744] group-hover:text-white transition-all duration-200">
-                  <ShoppingBag className="size-5" />
-                </div>
-              </Link>
-
-              {/* Card 2: Total Spent */}
-              <Link
-                href="/customer-orders"
-                className="group relative flex items-center justify-between gap-3 p-4 sm:p-5 rounded-2xl border border-border/70 bg-card shadow-[0_4px_20px_-6px_rgba(0,0,0,0.06)] hover:border-emerald-500/40 hover:shadow-md hover:-translate-y-0.5 transition-all duration-200 overflow-hidden"
-              >
-                <div className="absolute inset-y-0 left-0 w-1 bg-gradient-to-b from-[#24963F] to-emerald-400 opacity-80 group-hover:opacity-100 transition-opacity" />
-                <div className="space-y-1 pl-1.5 min-w-0">
-                  <div className="flex items-center gap-2">
-                    <span className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground group-hover:text-[#24963F] dark:group-hover:text-emerald-400 transition-colors">
-                      Total Spent
-                    </span>
-                    <Badge className="bg-emerald-500/10 text-[#24963F] dark:text-emerald-400 border-emerald-500/20 text-[10px] font-semibold px-1.5 py-0 h-4">
-                      Settled
-                    </Badge>
-                  </div>
-                  <div className="flex items-baseline gap-1.5">
-                    <span className="text-2xl sm:text-3xl font-extrabold tracking-tight text-foreground tabular-nums">
-                      ₹{totalSpentAmount.toLocaleString('en-IN')}
-                    </span>
-                  </div>
-                </div>
-                <div className="size-11 rounded-2xl bg-emerald-500/10 text-[#24963F] dark:text-emerald-400 flex items-center justify-center shrink-0 group-hover:bg-[#24963F] group-hover:text-white transition-all duration-200">
-                  <IndianRupee className="size-5" />
-                </div>
-              </Link>
-
-              {/* Card 3: Completed Orders */}
-              <Link
-                href="/customer-orders"
-                className="group relative flex items-center justify-between gap-3 p-4 sm:p-5 rounded-2xl border border-border/70 bg-card shadow-[0_4px_20px_-6px_rgba(0,0,0,0.06)] hover:border-amber-500/40 hover:shadow-md hover:-translate-y-0.5 transition-all duration-200 overflow-hidden"
-              >
-                <div className="absolute inset-y-0 left-0 w-1 bg-gradient-to-b from-amber-500 to-orange-400 opacity-80 group-hover:opacity-100 transition-opacity" />
-                <div className="space-y-1 pl-1.5 min-w-0">
-                  <div className="flex items-center gap-2">
-                    <span className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground group-hover:text-amber-600 dark:group-hover:text-amber-400 transition-colors">
-                      Completed
-                    </span>
-                    <Badge className="bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/20 text-[10px] font-semibold px-1.5 py-0 h-4">
-                      Served
-                    </Badge>
-                  </div>
-                  <div className="flex items-baseline gap-2">
-                    <span className="text-2xl sm:text-3xl font-extrabold tracking-tight text-foreground tabular-nums">
-                      {completedOrdersCount}
-                    </span>
-                    <span className="text-xs text-muted-foreground truncate">meals enjoyed</span>
-                  </div>
-                </div>
-                <div className="size-11 rounded-2xl bg-amber-500/10 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0 group-hover:bg-amber-500 group-hover:text-white transition-all duration-200">
-                  <CheckCircle2 className="size-5" />
-                </div>
-              </Link>
-            </>
-          )}
         </div>
       </section>
 

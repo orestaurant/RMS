@@ -24,8 +24,67 @@ import { ACTIVE_ORDER_DB_STATUSES, getEffectiveTableStatus, normalizeTableLookup
 export const dynamic = 'force-dynamic'
 export const revalidate = 0
 
+interface WaitlistEntry {
+  id: string
+  ticketNumber: string
+  restaurantId: string
+  customerName: string
+  customerPhone: string
+  partySize: number
+  status: 'waiting' | 'notified' | 'seated' | 'cancelled'
+  createdAt: string
+}
+
+const WAITLIST_CACHE_TTL_MS = 5_000
+const waitlistCache = new Map<string, { entries: WaitlistEntry[]; expiresAt: number }>()
+
+async function resolveWaitlistRestaurant(restaurantId?: string | null) {
+  if (restaurantId && restaurantId.trim()) {
+    return prisma.restaurant.findFirst({
+      where: { id: restaurantId.trim(), deletedAt: null },
+      select: { id: true, metadata: true },
+    })
+  }
+  return prisma.restaurant.findFirst({
+    where: { deletedAt: null, status: 'active' },
+    select: { id: true, metadata: true },
+    orderBy: { createdAt: 'asc' },
+  })
+}
+
+function buildWaitlistSummary(entries: WaitlistEntry[], entryId?: string | null) {
+  const queue = entries.filter((e) => e.status === 'waiting' || e.status === 'notified')
+  const idx = entryId ? queue.findIndex((e) => e.id === entryId) : -1
+  const entry = idx >= 0 ? queue[idx] : null
+  const position = idx >= 0 ? idx + 1 : null
+  return {
+    entry,
+    position,
+    totalWaiting: queue.length,
+    estimatedWaitMinutes: position ? position * 10 : queue.length * 10 + 10,
+  }
+}
+
 export async function GET(request: NextRequest) {
   try {
+    if (request.nextUrl.searchParams.get('waitlist') === '1') {
+      const reqRestId = request.nextUrl.searchParams.get('restaurantId')
+      const entryId = request.nextUrl.searchParams.get('entryId')
+      if (reqRestId) {
+        const hit = waitlistCache.get(reqRestId)
+        if (hit && hit.expiresAt > Date.now()) {
+          return NextResponse.json(successResponse({ restaurantId: reqRestId, ...buildWaitlistSummary(hit.entries, entryId) }))
+        }
+      }
+      const restaurant = await resolveWaitlistRestaurant(reqRestId)
+      if (!restaurant) {
+        return NextResponse.json(errorResponse('Restaurant not found', 'NOT_FOUND'), { status: 404 })
+      }
+      const meta = (restaurant.metadata as Record<string, any>) || {}
+      const rawEntries: WaitlistEntry[] = Array.isArray(meta.waitlist) ? meta.waitlist : []
+      waitlistCache.set(restaurant.id, { entries: rawEntries, expiresAt: Date.now() + WAITLIST_CACHE_TTL_MS })
+      return NextResponse.json(successResponse({ restaurantId: restaurant.id, ...buildWaitlistSummary(rawEntries, entryId) }))
+    }
     const requestedBranchId = request.nextUrl.searchParams.get('branchId')
     const requestedRestaurantId = request.nextUrl.searchParams.get('restaurantId')
     const isPublicAvailability = request.nextUrl.searchParams.get('public') === '1'
@@ -326,9 +385,54 @@ export async function GET(request: NextRequest) {
 
 export async function POST(request: NextRequest) {
   try {
+    const body = await request.json()
+
+    if (body?.waitlistAction === 'join') {
+      const customerName = String(body.customerName || '').trim().slice(0, 80)
+      const customerPhone = String(body.customerPhone || '').trim().slice(0, 20)
+      const partySize = Math.max(1, Math.min(100, Math.floor(Number(body.partySize) || 2)))
+      const reqRestId = typeof body.restaurantId === 'string' ? body.restaurantId : null
+      if (!customerName) {
+        return NextResponse.json(errorResponse('Please enter your name to join the waitlist', 'VALIDATION_ERROR'), { status: 400 })
+      }
+      const restaurant = await resolveWaitlistRestaurant(reqRestId)
+      if (!restaurant) {
+        return NextResponse.json(errorResponse('Restaurant not found', 'NOT_FOUND'), { status: 404 })
+      }
+      const meta = (restaurant.metadata as Record<string, any>) || {}
+      const existingList: WaitlistEntry[] = Array.isArray(meta.waitlist) ? [...meta.waitlist] : []
+      const activeQueue = existingList.filter((e) => e.status === 'waiting' || e.status === 'notified')
+      const duplicate = activeQueue.find(
+        (e) =>
+          (customerPhone && e.customerPhone && e.customerPhone === customerPhone) ||
+          e.customerName.toLowerCase() === customerName.toLowerCase()
+      )
+      if (duplicate) {
+        waitlistCache.set(restaurant.id, { entries: existingList, expiresAt: Date.now() + WAITLIST_CACHE_TTL_MS })
+        return NextResponse.json(successResponse({ restaurantId: restaurant.id, ...buildWaitlistSummary(existingList, duplicate.id) }))
+      }
+      const nextSeq = (Number(meta.waitlistSeq) || activeQueue.length) + 1
+      const newEntry: WaitlistEntry = {
+        id: `wl-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        ticketNumber: `W-${100 + nextSeq}`,
+        restaurantId: restaurant.id,
+        customerName,
+        customerPhone,
+        partySize,
+        status: 'waiting',
+        createdAt: new Date().toISOString(),
+      }
+      const updatedWaitlist = [...existingList.slice(-99), newEntry]
+      await prisma.restaurant.update({
+        where: { id: restaurant.id },
+        data: { metadata: { ...meta, waitlistSeq: nextSeq, waitlist: updatedWaitlist } as any },
+      })
+      waitlistCache.set(restaurant.id, { entries: updatedWaitlist, expiresAt: Date.now() + WAITLIST_CACHE_TTL_MS })
+      return NextResponse.json(successResponse({ restaurantId: restaurant.id, ...buildWaitlistSummary(updatedWaitlist, newEntry.id) }))
+    }
+
     const authContext = getMockAuthContext()
     const tenantContext = extractTenantContext(authContext)
-    const body = await request.json()
 
     const { tableNumber, capacity, section, branchId } = body
 
@@ -494,6 +598,29 @@ export async function PATCH(request: NextRequest) {
 export async function DELETE(request: NextRequest) {
   try {
     const { searchParams } = new URL(request.url)
+    if (searchParams.get('waitlist') === '1') {
+      const reqRestId = searchParams.get('restaurantId')
+      const entryId = searchParams.get('entryId')
+      if (!entryId) {
+        return NextResponse.json(errorResponse('Waitlist entry ID is required', 'VALIDATION_ERROR'), { status: 400 })
+      }
+      const restaurant = await resolveWaitlistRestaurant(reqRestId)
+      if (!restaurant) {
+        return NextResponse.json(errorResponse('Restaurant not found', 'NOT_FOUND'), { status: 404 })
+      }
+      const meta = (restaurant.metadata as Record<string, any>) || {}
+      const existingList: WaitlistEntry[] = Array.isArray(meta.waitlist) ? [...meta.waitlist] : []
+      const updatedWaitlist = existingList.map((e) =>
+        e.id === entryId ? { ...e, status: 'cancelled' as const } : e
+      )
+      await prisma.restaurant.update({
+        where: { id: restaurant.id },
+        data: { metadata: { ...meta, waitlist: updatedWaitlist } as any },
+      })
+      waitlistCache.set(restaurant.id, { entries: updatedWaitlist, expiresAt: Date.now() + WAITLIST_CACHE_TTL_MS })
+      return NextResponse.json(successResponse({ restaurantId: restaurant.id, ...buildWaitlistSummary(updatedWaitlist, null) }))
+    }
+
     let id = searchParams.get('id')
     if (!id) {
       const body = await request.json().catch(() => ({}))

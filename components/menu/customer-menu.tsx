@@ -274,6 +274,17 @@ export function CustomerMenu() {
     address?: string | null
     logoUrl?: string | null
   } | null>(null)
+  const [availableRestaurants, setAvailableRestaurants] = useState<
+    Array<{
+      id: string
+      name: string
+      cuisineType?: string | null
+      address?: string | null
+      logoUrl?: string | null
+      dishCount?: number
+    }>
+  >([])
+  const [showAllDishesWithoutRest, setShowAllDishesWithoutRest] = useState<boolean>(false)
   const [loading, setLoading] = useState<boolean>(true)
   const [fetchError, setFetchError] = useState<string | null>(null)
 
@@ -293,6 +304,7 @@ export function CustomerMenu() {
   const [partyHostName, setPartyHostName] = useState<string>('')
   const [partyHostPhone, setPartyHostPhone] = useState<string>('')
   const [partyLimitInput, setPartyLimitInput] = useState<string>('200')
+  const [partyGuestCount, setPartyGuestCount] = useState<string>('10')
   const [partyLimitType, setPartyLimitType] = useState<'soft' | 'hard'>('soft')
   const [partyBillingMode, setPartyBillingMode] = useState<'host_limit' | 'self_pay'>('host_limit')
   const [partyJoinName, setPartyJoinName] = useState<string>('')
@@ -302,7 +314,28 @@ export function CustomerMenu() {
   const [partyLinkCopied, setPartyLinkCopied] = useState<boolean>(false)
   const [isEditingPartyLimit, setIsEditingPartyLimit] = useState<boolean>(false)
   const [editPartyLimitInput, setEditPartyLimitInput] = useState<string>('200')
+  const [editPartyGuestCount, setEditPartyGuestCount] = useState<string>('10')
   const [editPartyLimitType, setEditPartyLimitType] = useState<'soft' | 'hard'>('soft')
+
+  // 3c. Table Waitlist State (when tables are full or customer opts to queue)
+  const [waitlistEntry, setWaitlistEntry] = useState<{
+    id: string
+    ticketNumber: string
+    restaurantId: string
+    customerName: string
+    customerPhone: string
+    partySize: number
+    status: string
+  } | null>(null)
+  const [waitlistPosition, setWaitlistPosition] = useState<number | null>(null)
+  const [waitlistTotal, setWaitlistTotal] = useState<number>(0)
+  const [waitlistEtaMins, setWaitlistEtaMins] = useState<number>(10)
+  const [showWaitlistForm, setShowWaitlistForm] = useState<boolean>(false)
+  const [waitlistName, setWaitlistName] = useState<string>('')
+  const [waitlistPhone, setWaitlistPhone] = useState<string>('')
+  const [waitlistPartySize, setWaitlistPartySize] = useState<string>('2')
+  const [waitlistLoading, setWaitlistLoading] = useState<boolean>(false)
+  const [waitlistError, setWaitlistError] = useState<string | null>(null)
 
   // Append Mode State (Attach dishes to active running live order)
   const [isAppendMode, setIsAppendMode] = useState<boolean>(false)
@@ -592,14 +625,13 @@ export function CustomerMenu() {
       const requests: Promise<Response>[] = [
         fetch(`/api/menu/items${restQuery}`, { cache: 'no-store' }),
         fetch(`/api/menu/categories${restQuery}`, { cache: 'no-store' }),
+        fetch(
+          urlRestaurantId
+            ? `/api/restaurants?id=${encodeURIComponent(urlRestaurantId)}`
+            : '/api/restaurants',
+          { cache: 'no-store' }
+        ),
       ]
-      if (urlRestaurantId) {
-        requests.push(
-          fetch(`/api/restaurants?id=${encodeURIComponent(urlRestaurantId)}`, {
-            cache: 'no-store',
-          })
-        )
-      }
 
       const [itemsRes, catRes, restRes] = await Promise.all(requests)
 
@@ -607,8 +639,15 @@ export function CustomerMenu() {
       const catJson = await catRes.json()
       if (restRes) {
         const restJson = await restRes.json().catch(() => null)
-        if (restJson?.success && restJson.data) {
-          setActiveRestaurant(restJson.data)
+        if (urlRestaurantId) {
+          if (restJson?.success && restJson.data) {
+            setActiveRestaurant(restJson.data)
+          } else {
+            setActiveRestaurant(null)
+          }
+        } else if (restJson?.success && Array.isArray(restJson.data)) {
+          setAvailableRestaurants(restJson.data)
+          setActiveRestaurant(restJson.data.length === 1 ? restJson.data[0] : null)
         } else {
           setActiveRestaurant(null)
         }
@@ -730,25 +769,47 @@ export function CustomerMenu() {
     }
   }, [orderMode, isAppendMode, tableNumber, matchedSelectedTable, selectedTableId, isPartyTableSession])
 
+  const handledPartyJoinRef = useRef<string | null>(null)
+  const autoJoiningPartyRef = useRef<boolean>(false)
+
   // Restore saved party member identity & sync active partyGroup for the selected table
   useEffect(() => {
     if (typeof window === 'undefined') return
     const savedId = localStorage.getItem('rms_party_member_id') || ''
-    const savedName = localStorage.getItem('rms_party_member_name') || ''
+    const savedName =
+      localStorage.getItem('rms_party_member_name') ||
+      localStorage.getItem('rms_customer_name') ||
+      ''
     if (savedId) setPartyMemberId(savedId)
-    if (savedName) setPartyMemberName(savedName)
+    if (savedName) {
+      setPartyMemberName(savedName)
+      setPartyJoinName((prev) => prev || savedName)
+      setPartyHostName((prev) => prev || savedName)
+    }
   }, [])
 
+  // Prefill party names when customerAuth loads
+  useEffect(() => {
+    if (!customerAuth?.name) return
+    setPartyJoinName((prev) => prev || customerAuth.name)
+    setPartyHostName((prev) => prev || customerAuth.name)
+    if (typeof window !== 'undefined' && !localStorage.getItem('rms_customer_name')) {
+      localStorage.setItem('rms_customer_name', customerAuth.name)
+    }
+  }, [customerAuth?.name])
+
   const getPartyTableTarget = useCallback(() => {
+    const hasRestaurantScope = Boolean(urlRestaurantId || activeRestaurant?.id)
     const resolvedTable =
       matchedSelectedTable ||
-      (diningTables.length > 0 ? findMatchingTable(diningTables, tableNumber) : undefined)
+      (diningTables.length > 0 && (hasRestaurantScope || !urlPartyCode)
+        ? findMatchingTable(diningTables, tableNumber)
+        : undefined)
     const targetRestId =
       urlRestaurantId || activeRestaurant?.id || resolvedTable?.restaurantId || ''
-    const targetId =
-      diningTables.length > 0 ? resolvedTable?.id || '' : (tableNumber || '').trim()
+    const targetId = resolvedTable?.id || (tableNumber || '').trim()
     return { targetId, targetRestId, resolvedTable }
-  }, [urlRestaurantId, activeRestaurant?.id, matchedSelectedTable, diningTables, tableNumber])
+  }, [urlRestaurantId, activeRestaurant?.id, matchedSelectedTable, diningTables, tableNumber, urlPartyCode])
 
   const fetchPartyGroup = useCallback(async () => {
     const { targetId, targetRestId } = getPartyTableTarget()
@@ -759,21 +820,22 @@ export function CustomerMenu() {
     try {
       const params = new URLSearchParams()
       if (targetRestId) params.set('restaurantId', targetRestId)
-      const urlPartyCode = searchParams?.get('party')
-      if (urlPartyCode) params.set('party', urlPartyCode)
+      const currentPartyCode = searchParams?.get('party')
+      if (currentPartyCode) params.set('party', currentPartyCode)
       const qs = params.toString()
       const res = await fetch(`/api/tables/${encodeURIComponent(targetId)}${qs ? `?${qs}` : ''}`)
       const json = await res.json()
       if (json?.success && json.data?.partyGroup) {
-        setPartyGroup(json.data.partyGroup)
-        const resolvedRestId = json.data.restaurantId || json.data.partyGroup.restaurantId
+        const group = json.data.partyGroup
+        setPartyGroup(group)
+        const resolvedRestId = json.data.restaurantId || group.restaurantId
         if (resolvedRestId && !urlRestaurantId) {
           const nextParams = new URLSearchParams(searchParams?.toString() || '')
           nextParams.set('restaurantId', resolvedRestId)
           router.replace(`${pathname}?${nextParams.toString()}`)
         }
-        const resolvedTblNum = json.data.tableNumber || json.data.partyGroup.tableNumber
-        const resolvedTblId = json.data.tableId || json.data.partyGroup.tableId
+        const resolvedTblNum = json.data.tableNumber || group.tableNumber
+        const resolvedTblId = json.data.tableId || group.tableId
         if (resolvedTblNum && !tableNumber) {
           setTableNumber(resolvedTblNum)
           setIsTableLocked(true)
@@ -784,14 +846,88 @@ export function CustomerMenu() {
         if (resolvedTblId && selectedTableId !== resolvedTblId) {
           setSelectedTableId(resolvedTblId)
         }
-        const savedId = typeof window !== 'undefined' ? localStorage.getItem('rms_party_member_id') : ''
-        const alreadyMember =
-          savedId &&
-          Array.isArray(json.data.partyGroup.members) &&
-          json.data.partyGroup.members.some((m: any) => m.id === savedId)
-        if (urlPartyCode && urlPartyCode === json.data.partyGroup.code && !alreadyMember) {
-          setPartyModalTab('join')
-          setShowPartyModal(true)
+
+        const savedId = typeof window !== 'undefined' ? localStorage.getItem('rms_party_member_id') || '' : ''
+        const savedPartyName =
+          typeof window !== 'undefined' ? localStorage.getItem('rms_party_member_name') || '' : ''
+        const savedCustomerName =
+          typeof window !== 'undefined' ? localStorage.getItem('rms_customer_name') || '' : ''
+        const knownName = (
+          customerAuth?.name ||
+          partyMemberName ||
+          savedPartyName ||
+          savedCustomerName ||
+          ''
+        ).trim()
+
+        const members = Array.isArray(group.members) ? group.members : []
+        const matchedMember = members.find(
+          (m: any) =>
+            (savedId && m.id === savedId) ||
+            (customerAuth?.id && m.customerId && m.customerId === customerAuth.id) ||
+            (knownName && m.name && m.name.toLowerCase() === knownName.toLowerCase())
+        )
+
+        if (matchedMember) {
+          if (matchedMember.id !== partyMemberId) setPartyMemberId(matchedMember.id)
+          if (matchedMember.name && matchedMember.name !== partyMemberName) {
+            setPartyMemberName(matchedMember.name)
+          }
+          if (typeof window !== 'undefined') {
+            localStorage.setItem('rms_party_member_id', matchedMember.id)
+            if (matchedMember.name) {
+              localStorage.setItem('rms_party_member_name', matchedMember.name)
+              localStorage.setItem('rms_customer_name', matchedMember.name)
+            }
+          }
+          handledPartyJoinRef.current = group.code
+          return
+        }
+
+        if (currentPartyCode && currentPartyCode === group.code) {
+          if (knownName && !autoJoiningPartyRef.current && handledPartyJoinRef.current !== group.code) {
+            autoJoiningPartyRef.current = true
+            handledPartyJoinRef.current = group.code
+            const newMemberId =
+              savedId || partyMemberId || `guest-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`
+            const joinTargetId = resolvedTblId || targetId
+            const joinRestId = resolvedRestId || targetRestId
+            try {
+              const joinRes = await fetch(
+                `/api/tables/${encodeURIComponent(joinTargetId)}${joinRestId ? `?restaurantId=${encodeURIComponent(joinRestId)}` : ''}`,
+                {
+                  method: 'PATCH',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    action: 'join',
+                    restaurantId: joinRestId || undefined,
+                    memberId: newMemberId,
+                    customerId: customerAuth?.id || undefined,
+                    memberName: knownName,
+                    memberPhone: customerAuth?.mobile || customerWhatsappPhone || '',
+                  }),
+                }
+              )
+              const joinJson = await joinRes.json()
+              if (joinRes.ok && joinJson.success && joinJson.data?.partyGroup) {
+                setPartyGroup(joinJson.data.partyGroup)
+                setPartyMemberId(newMemberId)
+                setPartyMemberName(knownName)
+                if (typeof window !== 'undefined') {
+                  localStorage.setItem('rms_party_member_id', newMemberId)
+                  localStorage.setItem('rms_party_member_name', knownName)
+                  localStorage.setItem('rms_customer_name', knownName)
+                }
+                setShowPartyModal(false)
+              }
+            } finally {
+              autoJoiningPartyRef.current = false
+            }
+          } else if (!knownName && handledPartyJoinRef.current !== group.code) {
+            handledPartyJoinRef.current = group.code
+            setPartyModalTab('join')
+            setShowPartyModal(true)
+          }
         }
       } else {
         setPartyGroup(null)
@@ -799,7 +935,22 @@ export function CustomerMenu() {
     } catch {
       // silent
     }
-  }, [orderMode, getPartyTableTarget, tableNumber, selectedTableId, searchParams, urlRestaurantId, pathname, router])
+  }, [
+    orderMode,
+    getPartyTableTarget,
+    tableNumber,
+    selectedTableId,
+    searchParams,
+    urlRestaurantId,
+    pathname,
+    router,
+    customerAuth?.id,
+    customerAuth?.name,
+    customerAuth?.mobile,
+    partyMemberId,
+    partyMemberName,
+    customerWhatsappPhone,
+  ])
 
   useEffect(() => {
     fetchPartyGroup()
@@ -840,6 +991,12 @@ export function CustomerMenu() {
       setPartyError('Enter your name as Party Host')
       return
     }
+    const parsedGuestCount = Math.floor(Number(partyGuestCount))
+    if (!parsedGuestCount || parsedGuestCount < 1) {
+      setPartyError('Enter how many guests are coming with you (minimum 1)')
+      return
+    }
+    const clampedGuestCount = Math.min(500, parsedGuestCount)
     setPartyActionLoading(true)
     setPartyError(null)
     try {
@@ -857,6 +1014,7 @@ export function CustomerMenu() {
             hostName: partyHostName.trim(),
             hostPhone: partyHostPhone.trim(),
             perPersonLimit: partyBillingMode === 'self_pay' ? 0 : (Number(partyLimitInput) || 200),
+            expectedGuestCount: clampedGuestCount,
             limitType: partyLimitType,
             billingMode: partyBillingMode,
           }),
@@ -881,9 +1039,11 @@ export function CustomerMenu() {
       }
       setPartyMemberId(hostMemberId)
       setPartyMemberName(partyHostName.trim())
+      handledPartyJoinRef.current = created?.code || 'hosted'
       if (typeof window !== 'undefined') {
         localStorage.setItem('rms_party_member_id', hostMemberId)
         localStorage.setItem('rms_party_member_name', partyHostName.trim())
+        localStorage.setItem('rms_customer_name', partyHostName.trim())
       }
       setPartyModalTab('qr')
     } catch (err: any) {
@@ -923,9 +1083,11 @@ export function CustomerMenu() {
       setPartyGroup(json.data.partyGroup)
       setPartyMemberId(newMemberId)
       setPartyMemberName(partyJoinName.trim())
+      handledPartyJoinRef.current = json.data.partyGroup?.code || 'joined'
       if (typeof window !== 'undefined') {
         localStorage.setItem('rms_party_member_id', newMemberId)
         localStorage.setItem('rms_party_member_name', partyJoinName.trim())
+        localStorage.setItem('rms_customer_name', partyJoinName.trim())
       }
       setShowPartyModal(false)
     } catch (err: any) {
@@ -964,6 +1126,7 @@ export function CustomerMenu() {
     const { targetId, targetRestId } = getPartyTableTarget()
     if (!targetId) return
     const nextLimit = Math.max(0, Number(editPartyLimitInput) || 0)
+    const nextGuestCount = Math.max(1, Math.min(500, Math.floor(Number(editPartyGuestCount) || partyGroup?.expectedGuestCount || 1)))
     setPartyActionLoading(true)
     setPartyError(null)
     try {
@@ -976,6 +1139,7 @@ export function CustomerMenu() {
             action: 'update_mode',
             restaurantId: targetRestId || undefined,
             perPersonLimit: nextLimit,
+            expectedGuestCount: nextGuestCount,
             limitType: editPartyLimitType,
           }),
         }
@@ -1054,6 +1218,295 @@ export function CustomerMenu() {
     } finally {
       setPartyActionLoading(false)
     }
+  }
+
+  // Restore saved waitlist entry & prefill waitlist inputs
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    try {
+      const savedWl = localStorage.getItem('rms_waitlist_entry')
+      if (savedWl) {
+        const parsed = JSON.parse(savedWl)
+        if (parsed?.id) setWaitlistEntry(parsed)
+      }
+      const savedName =
+        localStorage.getItem('rms_customer_name') ||
+        localStorage.getItem('rms_party_member_name') ||
+        ''
+      const savedPhone = localStorage.getItem('rms_customer_phone') || ''
+      if (savedName) setWaitlistName((prev) => prev || savedName)
+      if (savedPhone) setWaitlistPhone((prev) => prev || savedPhone)
+    } catch {
+      // ignore
+    }
+  }, [])
+
+  useEffect(() => {
+    if (customerAuth?.name) setWaitlistName((prev) => prev || customerAuth.name)
+    if (customerAuth?.mobile) setWaitlistPhone((prev) => prev || customerAuth.mobile || '')
+  }, [customerAuth?.name, customerAuth?.mobile])
+
+  const fetchWaitlistStatus = useCallback(
+    async (entryOverrideId?: string) => {
+      const targetRestId =
+        waitlistEntry?.restaurantId ||
+        urlRestaurantId ||
+        activeRestaurant?.id ||
+        diningTables[0]?.restaurantId ||
+        ''
+      const activeEntryId = entryOverrideId || waitlistEntry?.id || ''
+      try {
+        const params = new URLSearchParams({ waitlist: '1' })
+        if (targetRestId) params.set('restaurantId', targetRestId)
+        if (activeEntryId) params.set('entryId', activeEntryId)
+        const res = await fetch(`/api/tables?${params.toString()}`, { cache: 'no-store' })
+        if (!res.ok) return
+        const json = await res.json()
+        if (!json?.success || !json.data) return
+        setWaitlistTotal(Number(json.data.totalWaiting || 0))
+        setWaitlistEtaMins(Number(json.data.estimatedWaitMinutes || 10))
+        setWaitlistPosition(json.data.position ?? null)
+        if (activeEntryId && !json.data.entry) {
+          setWaitlistEntry(null)
+          if (typeof window !== 'undefined') localStorage.removeItem('rms_waitlist_entry')
+        } else if (json.data.entry) {
+          setWaitlistEntry(json.data.entry)
+          if (typeof window !== 'undefined') {
+            localStorage.setItem('rms_waitlist_entry', JSON.stringify(json.data.entry))
+          }
+        }
+      } catch {
+        // silent
+      }
+    },
+    [waitlistEntry?.id, waitlistEntry?.restaurantId, urlRestaurantId, activeRestaurant?.id, diningTables]
+  )
+
+  useEffect(() => {
+    if (showTableModal || showCartTablePicker || isCartOpen || waitlistEntry?.id) {
+      fetchWaitlistStatus()
+    }
+  }, [showTableModal, showCartTablePicker, isCartOpen, waitlistEntry?.id, fetchWaitlistStatus])
+
+  const handleJoinWaitlist = useCallback(async () => {
+    const cleanName = waitlistName.trim()
+    if (!cleanName) {
+      setWaitlistError('Please enter your name to join the waitlist')
+      return
+    }
+    const targetRestId =
+      urlRestaurantId || activeRestaurant?.id || diningTables[0]?.restaurantId || ''
+    setWaitlistLoading(true)
+    setWaitlistError(null)
+    try {
+      const res = await fetch('/api/tables', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          waitlistAction: 'join',
+          restaurantId: targetRestId || undefined,
+          customerName: cleanName,
+          customerPhone: waitlistPhone.trim(),
+          partySize: Math.max(1, Math.min(100, Math.floor(Number(waitlistPartySize) || 2))),
+        }),
+      })
+      const json = await res.json()
+      if (!res.ok || !json.success) {
+        throw new Error(json.message || 'Could not join waitlist')
+      }
+      const entry = json.data?.entry || null
+      setWaitlistEntry(entry)
+      setWaitlistPosition(json.data?.position ?? 1)
+      setWaitlistTotal(Number(json.data?.totalWaiting || 1))
+      setWaitlistEtaMins(Number(json.data?.estimatedWaitMinutes || 10))
+      setShowWaitlistForm(false)
+      if (typeof window !== 'undefined') {
+        if (entry) localStorage.setItem('rms_waitlist_entry', JSON.stringify(entry))
+        localStorage.setItem('rms_customer_name', cleanName)
+        if (waitlistPhone.trim()) localStorage.setItem('rms_customer_phone', waitlistPhone.trim())
+      }
+    } catch (err: any) {
+      setWaitlistError(err?.message || 'Could not join waitlist')
+    } finally {
+      setWaitlistLoading(false)
+    }
+  }, [waitlistName, waitlistPhone, waitlistPartySize, urlRestaurantId, activeRestaurant?.id, diningTables])
+
+  const handleLeaveWaitlist = useCallback(async () => {
+    if (!waitlistEntry?.id) return
+    setWaitlistLoading(true)
+    setWaitlistError(null)
+    try {
+      const params = new URLSearchParams({ waitlist: '1', entryId: waitlistEntry.id })
+      if (waitlistEntry.restaurantId) params.set('restaurantId', waitlistEntry.restaurantId)
+      const res = await fetch(`/api/tables?${params.toString()}`, { method: 'DELETE' })
+      const json = await res.json()
+      if (!res.ok || !json.success) {
+        throw new Error(json.message || 'Could not leave waitlist')
+      }
+      setWaitlistEntry(null)
+      setWaitlistPosition(null)
+      setWaitlistTotal(Number(json.data?.totalWaiting || 0))
+      if (typeof window !== 'undefined') localStorage.removeItem('rms_waitlist_entry')
+    } catch (err: any) {
+      setWaitlistError(err?.message || 'Could not leave waitlist')
+    } finally {
+      setWaitlistLoading(false)
+    }
+  }, [waitlistEntry])
+
+  const renderWaitlistSection = () => {
+    const allTablesBooked = diningTables.length > 0 && availableDiningTables.length === 0
+
+    if (waitlistEntry) {
+      return (
+        <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-2.5 space-y-1.5 text-left">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span className="inline-flex size-2 rounded-full bg-amber-500 animate-pulse shrink-0" />
+              <span className="text-[11px] font-extrabold text-amber-800 dark:text-amber-300 truncate">
+                Waitlist {waitlistEntry.ticketNumber} · #{waitlistPosition || 1} in queue
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => fetchWaitlistStatus()}
+                className="text-[10px] font-bold text-amber-700 dark:text-amber-300 hover:underline cursor-pointer"
+              >
+                Refresh
+              </button>
+              <button
+                type="button"
+                disabled={waitlistLoading}
+                onClick={handleLeaveWaitlist}
+                className="text-[10px] font-bold text-destructive hover:underline cursor-pointer"
+              >
+                Leave
+              </button>
+            </div>
+          </div>
+          <p className="text-[10px] text-muted-foreground">
+            {waitlistEntry.customerName} · {waitlistEntry.partySize} guests · Est. wait ~{waitlistEtaMins} mins
+          </p>
+        </div>
+      )
+    }
+
+    if (showWaitlistForm) {
+      return (
+        <div className="rounded-xl border border-amber-500/35 bg-amber-500/[0.06] p-2.5 space-y-2 text-left">
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-extrabold text-foreground">
+              Join Table Waitlist {waitlistTotal > 0 ? `(${waitlistTotal} waiting)` : ''}
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                setShowWaitlistForm(false)
+                setWaitlistError(null)
+              }}
+              className="text-[10px] font-semibold text-muted-foreground hover:text-foreground cursor-pointer"
+            >
+              Cancel
+            </button>
+          </div>
+          {waitlistError && (
+            <p className="text-[10px] font-semibold text-destructive">{waitlistError}</p>
+          )}
+          <div className="grid grid-cols-2 gap-1.5">
+            <Input
+              placeholder="Your Name *"
+              value={waitlistName}
+              onChange={(e) => setWaitlistName(e.target.value)}
+              className="h-8 text-[11px] rounded-lg bg-background"
+            />
+            <Input
+              placeholder="Phone (optional)"
+              value={waitlistPhone}
+              onChange={(e) => setWaitlistPhone(e.target.value)}
+              className="h-8 text-[11px] rounded-lg bg-background"
+            />
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1">
+              <span className="text-[10px] font-semibold text-muted-foreground">Guests:</span>
+              {['2', '4', '6', '10'].map((sz) => (
+                <button
+                  key={sz}
+                  type="button"
+                  onClick={() => setWaitlistPartySize(sz)}
+                  className={cn(
+                    'px-2 py-0.5 rounded-md text-[10px] font-bold border cursor-pointer',
+                    waitlistPartySize === sz
+                      ? 'bg-amber-500 text-white border-amber-500'
+                      : 'bg-background border-border text-foreground'
+                  )}
+                >
+                  {sz}
+                </button>
+              ))}
+              <Input
+                type="number"
+                min={1}
+                max={100}
+                value={waitlistPartySize}
+                onChange={(e) => setWaitlistPartySize(e.target.value)}
+                className="h-6 w-12 text-[10px] px-1.5 rounded-md bg-background"
+              />
+            </div>
+            <Button
+              type="button"
+              size="sm"
+              disabled={waitlistLoading}
+              onClick={handleJoinWaitlist}
+              className="h-7 px-3 rounded-lg text-[11px] font-extrabold bg-amber-500 hover:bg-amber-600 text-white cursor-pointer shrink-0"
+            >
+              {waitlistLoading ? 'Adding...' : 'Join Waitlist'}
+            </Button>
+          </div>
+        </div>
+      )
+    }
+
+    return (
+      <div
+        className={cn(
+          'flex items-center justify-between gap-2 rounded-xl border px-2.5 py-2 text-left',
+          allTablesBooked
+            ? 'border-amber-500/45 bg-amber-500/10'
+            : 'border-border/70 bg-muted/30'
+        )}
+      >
+        <div className="min-w-0">
+          <p className="text-[11px] font-bold text-foreground truncate">
+            {allTablesBooked ? 'All tables are currently booked!' : 'Preferred table occupied?'}
+          </p>
+          <p className="text-[10px] text-muted-foreground truncate">
+            {waitlistTotal > 0
+              ? `${waitlistTotal} in waitlist · Est. ~${waitlistEtaMins} mins`
+              : 'Add yourself to the waiting queue'}
+          </p>
+        </div>
+        <Button
+          type="button"
+          size="sm"
+          variant={allTablesBooked ? 'default' : 'outline'}
+          onClick={() => {
+            setWaitlistError(null)
+            setShowWaitlistForm(true)
+          }}
+          className={cn(
+            'h-7 px-2.5 rounded-lg text-[11px] font-bold cursor-pointer shrink-0',
+            allTablesBooked
+              ? 'bg-amber-500 hover:bg-amber-600 text-white'
+              : 'border-amber-500/40 text-amber-700 dark:text-amber-300 hover:bg-amber-500/10'
+          )}
+        >
+          Add to Waitlist
+        </Button>
+      </div>
+    )
   }
 
   // Active table / car delivery key for live orders polling
@@ -2064,6 +2517,7 @@ export function CustomerMenu() {
                   }
                   if (partyGroup) {
                     setEditPartyLimitInput(String(partyGroup.perPersonLimit ?? 200))
+                    setEditPartyGuestCount(String(partyGroup.expectedGuestCount ?? 10))
                     setEditPartyLimitType(partyGroup.limitType === 'hard' ? 'hard' : 'soft')
                     setPartyModalTab(partyMemberId ? 'qr' : 'join')
                   } else {
@@ -2095,22 +2549,25 @@ export function CustomerMenu() {
               </Button>
             )}
 
-            {/* Live Orders Button - Always prominent in header */}
+            {/* Live Orders Button - Always prominent & blinking like home page */}
             <Button
               variant="outline"
               size="sm"
               onClick={() => setShowOrdersModal(true)}
-              className="h-9 px-3 rounded-xl font-extrabold gap-1.5 border-primary/40 text-primary hover:bg-primary/10 shadow-xs cursor-pointer relative"
+              className="animate-live-blink h-9 px-3 rounded-xl font-extrabold gap-1.5 border-[#E23744]/40 bg-[#E23744]/10 hover:bg-[#E23744]/20 text-[#E23744] dark:text-rose-400 shadow-xs cursor-pointer relative"
               title="Track live table orders and kitchen status"
             >
-              <Clock className="size-3.5 text-primary" />
+              <span className="relative flex size-2 shrink-0">
+                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#E23744] opacity-75" />
+                <span className="relative inline-flex rounded-full size-2 bg-[#E23744]" />
+              </span>
               <span>Live Orders</span>
               {tableOrders.length > 0 && (
                 <span
                   className={cn(
                     'flex size-5 items-center justify-center rounded-full text-[10px] font-black shadow-xs',
                     totalActiveOrders > 0
-                      ? 'bg-primary text-primary-foreground animate-pulse'
+                      ? 'bg-[#E23744] text-white animate-pulse'
                       : 'bg-muted text-muted-foreground'
                   )}
                 >
@@ -2440,6 +2897,8 @@ export function CustomerMenu() {
                   })}
                 </div>
               )}
+
+              {renderWaitlistSection()}
 
               {diningTables.length > 0 && availableDiningTables.length === 0 && (
                 <p className="text-[11px] text-amber-600 dark:text-amber-400 font-semibold text-center pt-1">
@@ -3203,6 +3662,67 @@ export function CustomerMenu() {
             </Button>
           </div>
         )}
+
+        {/* Restaurant Selection Gate (when multiple restaurants exist and none is selected yet) */}
+        {!urlRestaurantId &&
+          !showAllDishesWithoutRest &&
+          availableRestaurants.length > 1 &&
+          !urlDishId &&
+          !urlSearch &&
+          !urlPartyCode &&
+          !searchParams?.get('appendOrderId') && (
+            <section className="rounded-2xl border border-[#E23744]/25 bg-card p-4 sm:p-5 shadow-xs space-y-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-base sm:text-lg font-extrabold tracking-tight text-foreground">
+                    Select a Restaurant
+                  </h2>
+                  <p className="text-xs text-muted-foreground">
+                    Choose a restaurant to view its menu, pick your table, and place your dine-in order
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowAllDishesWithoutRest(true)}
+                  className="text-xs font-bold text-muted-foreground hover:text-foreground underline cursor-pointer"
+                >
+                  Browse all dishes
+                </button>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                {availableRestaurants.map((rest) => (
+                  <button
+                    key={rest.id}
+                    type="button"
+                    onClick={() => {
+                      const nextParams = new URLSearchParams(searchParams?.toString() || '')
+                      nextParams.set('restaurantId', rest.id)
+                      setShowAllDishesWithoutRest(false)
+                      router.replace(`${pathname}?${nextParams.toString()}`, { scroll: false })
+                    }}
+                    className="group text-left p-4 rounded-2xl border border-border/80 bg-background hover:border-[#E23744]/50 hover:shadow-md transition-all cursor-pointer flex items-start justify-between gap-3"
+                  >
+                    <div className="min-w-0 space-y-1">
+                      <p className="text-sm font-extrabold text-foreground group-hover:text-[#E23744] transition-colors truncate">
+                        {rest.name}
+                      </p>
+                      <p className="text-[11px] text-muted-foreground truncate">
+                        {[rest.cuisineType, rest.address].filter(Boolean).join(' · ') || 'Dine-In Digital Menu'}
+                      </p>
+                      {typeof rest.dishCount === 'number' && (
+                        <span className="inline-block text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-700 dark:text-emerald-400">
+                          {rest.dishCount} dishes available
+                        </span>
+                      )}
+                    </div>
+                    <div className="size-8 rounded-xl bg-[#E23744]/10 text-[#E23744] flex items-center justify-center shrink-0 group-hover:bg-[#E23744] group-hover:text-white transition-colors">
+                      <ArrowRight className="size-4" />
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </section>
+          )}
 
         {/* Active Restaurant Banner (when viewing a specific restaurant's menu) */}
         {activeRestaurant && (
@@ -4031,6 +4551,8 @@ export function CustomerMenu() {
                         No dine-in tables available right now. Please tap Refresh or switch to Car Drive-In.
                       </p>
                     )}
+
+                    {renderWaitlistSection()}
                   </div>
                 )}
 
@@ -4664,7 +5186,7 @@ export function CustomerMenu() {
                   ? partyGroup?.billingMode === 'self_pay'
                     ? 'Everyone pays their own share · Orders stay tagged to your name.'
                     : `Limit: ₹${partyGroup?.perPersonLimit || 0}/person · Orders stay tagged to your name.`
-                  : `${String(tableNumber).toLowerCase().startsWith('table') ? tableNumber : `Table ${tableNumber}`} · ${partyGroup?.members?.length || 1} member(s) joined`}
+                  : `${String(tableNumber).toLowerCase().startsWith('table') ? tableNumber : `Table ${tableNumber}`} · ${partyGroup?.members?.length || 1}${partyGroup?.expectedGuestCount ? ` / ${partyGroup.expectedGuestCount} guests` : ' member(s)'} joined`}
             </DialogDescription>
           </DialogHeader>
 
@@ -4764,6 +5286,43 @@ export function CustomerMenu() {
                   onChange={(e) => setPartyHostPhone(e.target.value)}
                   className="h-9 text-xs rounded-xl"
                 />
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <label className="text-xs font-bold text-foreground">Total Guests Coming (including you) *</label>
+                  <span className="text-[11px] font-semibold text-muted-foreground">
+                    {partyBillingMode === 'host_limit'
+                      ? `Est. budget: ₹${((Number(partyLimitInput) || 0) * Math.max(1, Number(partyGuestCount) || 1)).toLocaleString('en-IN')}`
+                      : `${Math.max(1, Number(partyGuestCount) || 1)} guests`}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  {['5', '10', '15', '20', '30'].map((cnt) => (
+                    <button
+                      key={cnt}
+                      type="button"
+                      onClick={() => setPartyGuestCount(cnt)}
+                      className={cn(
+                        'px-2.5 py-1.5 rounded-lg text-xs font-bold border cursor-pointer',
+                        partyGuestCount === cnt
+                          ? 'bg-primary text-primary-foreground border-primary'
+                          : 'bg-muted/40 border-border text-foreground'
+                      )}
+                    >
+                      {cnt}
+                    </button>
+                  ))}
+                  <Input
+                    type="number"
+                    min={1}
+                    max={500}
+                    placeholder="Guests"
+                    value={partyGuestCount}
+                    onChange={(e) => setPartyGuestCount(e.target.value)}
+                    className="h-8 w-20 text-xs rounded-lg"
+                  />
+                </div>
               </div>
 
               {partyBillingMode === 'host_limit' && (
@@ -4867,6 +5426,7 @@ export function CustomerMenu() {
                 </p>
                 <p className="text-[11px] text-muted-foreground">
                   Mode: {partyGroup.billingMode === 'self_pay' ? 'Everyone pays their own share' : `Host covers up to ₹${partyGroup.perPersonLimit}`}
+                  {partyGroup.expectedGuestCount ? ` · Party Size: ${partyGroup.expectedGuestCount} guests` : ''}
                 </p>
               </div>
               <Input
@@ -4971,6 +5531,7 @@ export function CustomerMenu() {
                     </p>
                     <p className="text-[10px] text-muted-foreground">
                       Your Spend: ₹{myPartySpend.toFixed(0)} · Joined: {partyGroup.members?.length || 1}
+                      {partyGroup.expectedGuestCount ? ` / ${partyGroup.expectedGuestCount} guests` : ''}
                     </p>
                   </div>
                   {isPartyHost && (
@@ -4983,6 +5544,7 @@ export function CustomerMenu() {
                           disabled={partyActionLoading}
                           onClick={() => {
                             setEditPartyLimitInput(String(partyGroup.perPersonLimit ?? 200))
+                            setEditPartyGuestCount(String(partyGroup.expectedGuestCount ?? 10))
                             setEditPartyLimitType(partyGroup.limitType === 'hard' ? 'hard' : 'soft')
                             setIsEditingPartyLimit((prev) => !prev)
                           }}
@@ -5034,6 +5596,17 @@ export function CustomerMenu() {
                         onChange={(e) => setEditPartyLimitInput(e.target.value)}
                         className="h-7 w-20 text-xs rounded-md"
                       />
+                      <div className="flex items-center gap-1 ml-auto">
+                        <span className="text-[10px] font-semibold text-muted-foreground">Guests:</span>
+                        <Input
+                          type="number"
+                          min={1}
+                          max={500}
+                          value={editPartyGuestCount}
+                          onChange={(e) => setEditPartyGuestCount(e.target.value)}
+                          className="h-7 w-16 text-xs rounded-md"
+                        />
+                      </div>
                     </div>
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-1">
