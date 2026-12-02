@@ -739,15 +739,26 @@ export function CustomerMenu() {
     if (savedName) setPartyMemberName(savedName)
   }, [])
 
+  const getPartyTableTarget = useCallback(() => {
+    const resolvedTable =
+      matchedSelectedTable ||
+      (diningTables.length > 0 ? findMatchingTable(diningTables, tableNumber) : undefined)
+    const targetRestId =
+      urlRestaurantId || activeRestaurant?.id || resolvedTable?.restaurantId || ''
+    const targetId =
+      diningTables.length > 0 ? resolvedTable?.id || '' : (tableNumber || '').trim()
+    return { targetId, targetRestId, resolvedTable }
+  }, [urlRestaurantId, activeRestaurant?.id, matchedSelectedTable, diningTables, tableNumber])
+
   const fetchPartyGroup = useCallback(async () => {
-    const targetId = selectedTableId || tableNumber
+    const { targetId, targetRestId } = getPartyTableTarget()
     if (orderMode !== 'dine_in' || !targetId) {
       setPartyGroup(null)
       return
     }
     try {
       const params = new URLSearchParams()
-      if (urlRestaurantId) params.set('restaurantId', urlRestaurantId)
+      if (targetRestId) params.set('restaurantId', targetRestId)
       const urlPartyCode = searchParams?.get('party')
       if (urlPartyCode) params.set('party', urlPartyCode)
       const qs = params.toString()
@@ -788,7 +799,7 @@ export function CustomerMenu() {
     } catch {
       // silent
     }
-  }, [orderMode, selectedTableId, tableNumber, searchParams, urlRestaurantId, pathname, router])
+  }, [orderMode, getPartyTableTarget, tableNumber, selectedTableId, searchParams, urlRestaurantId, pathname, router])
 
   useEffect(() => {
     fetchPartyGroup()
@@ -804,7 +815,23 @@ export function CustomerMenu() {
   const isPartyHost = Boolean(partyGroup && partyMemberId && partyGroup.hostMemberId === partyMemberId)
 
   const handleCreatePartyGroup = async () => {
-    const targetId = selectedTableId || tableNumber
+    const { targetId, targetRestId, resolvedTable } = getPartyTableTarget()
+    if (!tableNumber.trim() && !resolvedTable) {
+      setPartyError('Please select a table first')
+      return
+    }
+    if (diningTables.length > 0 && !resolvedTable) {
+      setPartyError(`Table "${tableNumber}" was not found for this restaurant. Please select an available table.`)
+      return
+    }
+    if (
+      resolvedTable &&
+      !isTableAvailableStatus(resolvedTable.status) &&
+      !(isPartyTableSession && String(resolvedTable.status).toLowerCase() === 'occupied')
+    ) {
+      setPartyError(formatUnavailableTableMessage(resolvedTable.tableNumber, resolvedTable.status))
+      return
+    }
     if (!targetId) {
       setPartyError('Please select a table first')
       return
@@ -817,8 +844,6 @@ export function CustomerMenu() {
     setPartyError(null)
     try {
       const hostMemberId = `host-${Date.now()}`
-      const targetRestId =
-        urlRestaurantId || activeRestaurant?.id || matchedSelectedTable?.restaurantId || ''
       const res = await fetch(
         `/api/tables/${encodeURIComponent(targetId)}${targetRestId ? `?restaurantId=${encodeURIComponent(targetRestId)}` : ''}`,
         {
@@ -828,14 +853,15 @@ export function CustomerMenu() {
             action: 'create',
             restaurantId: targetRestId || undefined,
             hostMemberId,
-          hostCustomerId: customerAuth?.id || undefined,
-          hostName: partyHostName.trim(),
-          hostPhone: partyHostPhone.trim(),
-          perPersonLimit: partyBillingMode === 'self_pay' ? 0 : (Number(partyLimitInput) || 200),
-          limitType: partyLimitType,
-          billingMode: partyBillingMode,
-        }),
-      })
+            hostCustomerId: customerAuth?.id || undefined,
+            hostName: partyHostName.trim(),
+            hostPhone: partyHostPhone.trim(),
+            perPersonLimit: partyBillingMode === 'self_pay' ? 0 : (Number(partyLimitInput) || 200),
+            limitType: partyLimitType,
+            billingMode: partyBillingMode,
+          }),
+        }
+      )
       const json = await res.json()
       if (!res.ok || !json.success) throw new Error(json.message || 'Failed to create party group')
       const created = json.data.partyGroup
@@ -849,6 +875,9 @@ export function CustomerMenu() {
       }
       if (created?.tableId) {
         setSelectedTableId(created.tableId)
+      }
+      if (diningTables.length === 0) {
+        loadLiveTables(true)
       }
       setPartyMemberId(hostMemberId)
       setPartyMemberName(partyHostName.trim())
@@ -865,7 +894,7 @@ export function CustomerMenu() {
   }
 
   const handleJoinPartyGroup = async () => {
-    const targetId = selectedTableId || tableNumber
+    const { targetId, targetRestId } = getPartyTableTarget()
     if (!targetId) return
     if (!partyJoinName.trim()) {
       setPartyError('Please enter your name to join the party')
@@ -875,16 +904,20 @@ export function CustomerMenu() {
     setPartyError(null)
     try {
       const newMemberId = partyMemberId || `guest-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`
-      const res = await fetch(`/api/tables/${encodeURIComponent(targetId)}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: 'join',
-          memberId: newMemberId,
-          memberName: partyJoinName.trim(),
-          memberPhone: partyJoinPhone.trim(),
-        }),
-      })
+      const res = await fetch(
+        `/api/tables/${encodeURIComponent(targetId)}${targetRestId ? `?restaurantId=${encodeURIComponent(targetRestId)}` : ''}`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'join',
+            restaurantId: targetRestId || undefined,
+            memberId: newMemberId,
+            memberName: partyJoinName.trim(),
+            memberPhone: partyJoinPhone.trim(),
+          }),
+        }
+      )
       const json = await res.json()
       if (!res.ok || !json.success) throw new Error(json.message || 'Failed to join party')
       setPartyGroup(json.data.partyGroup)
@@ -903,16 +936,19 @@ export function CustomerMenu() {
   }
 
   const handleSwitchPartyMode = async (nextMode: 'host_limit' | 'self_pay') => {
-    const targetId = selectedTableId || tableNumber
+    const { targetId, targetRestId } = getPartyTableTarget()
     if (!targetId) return
     setPartyActionLoading(true)
     setPartyError(null)
     try {
-      const res = await fetch(`/api/tables/${encodeURIComponent(targetId)}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'update_mode', billingMode: nextMode }),
-      })
+      const res = await fetch(
+        `/api/tables/${encodeURIComponent(targetId)}${targetRestId ? `?restaurantId=${encodeURIComponent(targetRestId)}` : ''}`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'update_mode', restaurantId: targetRestId || undefined, billingMode: nextMode }),
+        }
+      )
       const json = await res.json()
       if (!res.ok || !json.success) throw new Error(json.message || 'Failed to update mode')
       setPartyGroup(json.data.partyGroup)
@@ -925,21 +961,25 @@ export function CustomerMenu() {
   }
 
   const handleUpdatePartyLimit = async () => {
-    const targetId = selectedTableId || tableNumber
+    const { targetId, targetRestId } = getPartyTableTarget()
     if (!targetId) return
     const nextLimit = Math.max(0, Number(editPartyLimitInput) || 0)
     setPartyActionLoading(true)
     setPartyError(null)
     try {
-      const res = await fetch(`/api/tables/${encodeURIComponent(targetId)}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: 'update_mode',
-          perPersonLimit: nextLimit,
-          limitType: editPartyLimitType,
-        }),
-      })
+      const res = await fetch(
+        `/api/tables/${encodeURIComponent(targetId)}${targetRestId ? `?restaurantId=${encodeURIComponent(targetRestId)}` : ''}`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'update_mode',
+            restaurantId: targetRestId || undefined,
+            perPersonLimit: nextLimit,
+            limitType: editPartyLimitType,
+          }),
+        }
+      )
       const json = await res.json()
       if (!res.ok || !json.success) throw new Error(json.message || 'Failed to update party limit')
       setPartyGroup(json.data.partyGroup)
@@ -952,16 +992,19 @@ export function CustomerMenu() {
   }
 
   const handleEndPartyGroup = async () => {
-    const targetId = selectedTableId || tableNumber
+    const { targetId, targetRestId } = getPartyTableTarget()
     if (!targetId) return
     setPartyActionLoading(true)
     setPartyError(null)
     try {
-      const res = await fetch(`/api/tables/${encodeURIComponent(targetId)}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'end' }),
-      })
+      const res = await fetch(
+        `/api/tables/${encodeURIComponent(targetId)}${targetRestId ? `?restaurantId=${encodeURIComponent(targetRestId)}` : ''}`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'end', restaurantId: targetRestId || undefined }),
+        }
+      )
       const json = await res.json()
       if (!res.ok || !json.success) throw new Error(json.message || 'Failed to remove party')
       setPartyGroup(null)
@@ -981,16 +1024,19 @@ export function CustomerMenu() {
   }
 
   const handleLeavePartyGroup = async () => {
-    const targetId = selectedTableId || tableNumber
+    const { targetId, targetRestId } = getPartyTableTarget()
     setPartyActionLoading(true)
     setPartyError(null)
     try {
       if (targetId && partyMemberId) {
-        const res = await fetch(`/api/tables/${encodeURIComponent(targetId)}`, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action: 'leave', memberId: partyMemberId }),
-        })
+        const res = await fetch(
+          `/api/tables/${encodeURIComponent(targetId)}${targetRestId ? `?restaurantId=${encodeURIComponent(targetRestId)}` : ''}`,
+          {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: 'leave', restaurantId: targetRestId || undefined, memberId: partyMemberId }),
+          }
+        )
         const json = await res.json()
         if (res.ok && json.success) {
           setPartyGroup(json.data.partyGroup)
@@ -4648,12 +4694,10 @@ export function CustomerMenu() {
                   )
                   return (
                     <Select
-                      value={matchedSelectedTable?.tableNumber || tableNumber || ''}
+                      value={matchedSelectedTable?.tableNumber || ''}
                       onValueChange={(val) => {
                         if (!val) return
-                        const picked = diningTables.find(
-                          (t) => t.tableNumber.trim().toLowerCase() === String(val).trim().toLowerCase()
-                        )
+                        const picked = findMatchingTable(diningTables, String(val))
                         if (picked) {
                           setTableNumber(picked.tableNumber)
                           setSelectedTableId(picked.id)

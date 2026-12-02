@@ -114,6 +114,7 @@ interface MenuDiscoveryItem {
   isAvailable?: boolean
   prepTime?: number
   rating?: number
+  orderCount?: number
 }
 
 interface MenuCategoryItem {
@@ -537,7 +538,7 @@ export function CustomerDashboardView() {
         }
         const [catRes, itemsRes, restRes] = await Promise.all([
           fetch('/api/menu/categories', { cache: 'no-store' }),
-          fetch('/api/menu/items?available=true&limit=24', { cache: 'no-store' }),
+          fetch('/api/menu/items?available=true&popular=true&limit=24', { cache: 'no-store' }),
           fetch('/api/restaurants', { cache: 'no-store' }),
         ])
         if (!active) return
@@ -930,12 +931,22 @@ export function CustomerDashboardView() {
     return map
   }, [featuredDishes])
 
-  // Pick up to 4 visually rich dishes for the "Chef's Picks" showcase
+  // Pick up to 4 most-ordered dishes at the restaurant (actual customer orders first, image as tie-breaker)
   const chefPicks = useMemo(() => {
-    const withImages = featuredDishes.filter((d) => Boolean(d.image))
-    const withoutImages = featuredDishes.filter((d) => !d.image)
-    return [...withImages, ...withoutImages].slice(0, 4)
-  }, [featuredDishes])
+    let pool = featuredDishes
+    if (discoveryFilter?.restaurantIds?.length) {
+      const allowed = new Set(discoveryFilter.restaurantIds)
+      const scoped = featuredDishes.filter((d) => d.restaurantId && allowed.has(d.restaurantId))
+      if (scoped.length > 0) pool = scoped
+    }
+    return [...pool]
+      .sort((a, b) => {
+        const orderDiff = (b.orderCount || 0) - (a.orderCount || 0)
+        if (orderDiff !== 0) return orderDiff
+        return Number(Boolean(b.image)) - Number(Boolean(a.image))
+      })
+      .slice(0, 4)
+  }, [featuredDishes, discoveryFilter])
 
   // Lifetime KPI totals from server summary (fallback to local calculation if summary absent)
   const totalOrdersCount = summary ? summary.totalOrders : orders.length
@@ -1849,7 +1860,7 @@ export function CustomerDashboardView() {
                     Popular Dishes
                   </h2>
                   <p className="text-xs text-muted-foreground">
-                    Guest-favorite dishes ready to order directly to your table
+                    Most loved dishes at this restaurant.
                   </p>
                 </div>
                 <button

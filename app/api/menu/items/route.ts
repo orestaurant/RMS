@@ -26,6 +26,7 @@ export async function GET(request: NextRequest) {
     const search = searchParams.get('search') || ''
     const dietary = searchParams.get('dietary') || 'all'
     const onlyAvailable = searchParams.get('available') === 'true'
+    const onlyPopular = searchParams.get('popular') === 'true'
     const branchId = searchParams.get('branchId')
     const explicitRestId = searchParams.get('restaurantId')
     const includeRecipe = searchParams.get('includeRecipe') === 'true'
@@ -200,6 +201,33 @@ export async function GET(request: NextRequest) {
           const bScore = bName === q ? 0 : bName.startsWith(q) ? 1 : bName.includes(q) ? 2 : 3
           return aScore - bScore
         })
+    }
+
+    if (onlyPopular) {
+      const orderStats = await prisma.orderItem.groupBy({
+        by: ['menuItemId'],
+        where: {
+          deletedAt: null,
+          order: {
+            deletedAt: null,
+            status: { notIn: ['cancelled', 'CANCELLED'] as any[] },
+            ...(restaurantId && (explicitRestId || branchId) ? { restaurantId } : {}),
+          },
+        },
+        _sum: { quantity: true },
+      })
+
+      const orderCountMap = new Map<string, number>()
+      for (const stat of orderStats) {
+        orderCountMap.set(stat.menuItemId, Number(stat._sum.quantity || 0))
+      }
+
+      filtered = filtered
+        .map((item) => ({
+          ...item,
+          orderCount: orderCountMap.get(item.id) || 0,
+        }))
+        .sort((a: any, b: any) => (b.orderCount || 0) - (a.orderCount || 0))
     }
 
     const total = filtered.length

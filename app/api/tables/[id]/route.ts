@@ -12,7 +12,10 @@ const isUuid = (val: string) =>
 function buildTableWhere(idOrNumber: string, restaurantId?: string | null) {
   const clean = idOrNumber.trim()
   if (isUuid(clean)) {
-    return { id: clean, deletedAt: null }
+    return {
+      id: clean,
+      deletedAt: null,
+    }
   }
   const variants = buildTableNumberVariants(clean)
   return {
@@ -91,10 +94,90 @@ export async function PATCH(
       request.nextUrl.searchParams.get('restaurantId') ||
       (typeof body.restaurantId === 'string' ? body.restaurantId : null)
 
-    const table = await prisma.restaurantTable.findFirst({
+    let table = await prisma.restaurantTable.findFirst({
       where: buildTableWhere(id, restaurantId),
       select: { id: true, restaurantId: true, tableNumber: true, metadata: true },
     })
+
+    // Auto-provision table on party creation when the restaurant has no configured tables yet
+    // (mirrors POST /api/orders behavior for restaurants without pre-seeded tables)
+    if (!table && action === 'create' && !isUuid(id)) {
+      const cleanTableNumber = id.trim()
+      if (cleanTableNumber && cleanTableNumber.toLowerCase() !== 'takeaway') {
+        const targetRestaurant = restaurantId
+          ? await prisma.restaurant.findFirst({
+              where: { id: restaurantId, deletedAt: null },
+              select: { id: true, organizationId: true },
+            })
+          : await prisma.restaurant.findFirst({
+              where: { deletedAt: null, status: 'active' },
+              select: { id: true, organizationId: true },
+            })
+
+        if (targetRestaurant) {
+          const configuredTableCount = await prisma.restaurantTable.count({
+            where: { restaurantId: targetRestaurant.id, deletedAt: null },
+          })
+
+          if (configuredTableCount === 0) {
+            let branch = await prisma.branch.findFirst({
+              where: { restaurantId: targetRestaurant.id, deletedAt: null },
+              orderBy: { isPrimary: 'desc' },
+              select: { id: true, organizationId: true },
+            })
+
+            if (!branch) {
+              branch = await prisma.branch.create({
+                data: {
+                  restaurantId: targetRestaurant.id,
+                  organizationId: targetRestaurant.organizationId,
+                  name: 'Main Branch',
+                  address: 'Main Dining Hall',
+                  isPrimary: true,
+                },
+                select: { id: true, organizationId: true },
+              })
+            }
+
+            const variants = buildTableNumberVariants(cleanTableNumber)
+            const softDeleted = await prisma.restaurantTable.findFirst({
+              where: {
+                branchId: branch.id,
+                OR: variants.map((v) => ({
+                  tableNumber: { equals: v, mode: 'insensitive' as const },
+                })),
+              },
+              select: { id: true, restaurantId: true, tableNumber: true, metadata: true },
+            })
+
+            if (softDeleted) {
+              table = await prisma.restaurantTable.update({
+                where: { id: softDeleted.id },
+                data: {
+                  deletedAt: null,
+                  status: 'available',
+                  metadata: {},
+                },
+                select: { id: true, restaurantId: true, tableNumber: true, metadata: true },
+              })
+            } else {
+              table = await prisma.restaurantTable.create({
+                data: {
+                  branchId: branch.id,
+                  restaurantId: targetRestaurant.id,
+                  organizationId: targetRestaurant.organizationId,
+                  tableNumber: cleanTableNumber,
+                  capacity: 4,
+                  section: 'dining',
+                  status: 'available',
+                },
+                select: { id: true, restaurantId: true, tableNumber: true, metadata: true },
+              })
+            }
+          }
+        }
+      }
+    }
 
     if (!table) {
       return NextResponse.json(errorResponse('Table not found', 'NOT_FOUND'), { status: 404 })

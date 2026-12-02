@@ -19,7 +19,7 @@ export const ACTIVE_ORDER_DB_STATUSES = [
   'SERVED',
 ] as const
 
-const NUMERIC_TABLE_PATTERN = /^(?:table\s*|t+|#)?0*(\d+)$/i
+const NUMERIC_TABLE_PATTERN = /^(?:table[\s-]*|t+[\s-]*|#)?0*(\d+)$/i
 
 export function normalizeTableLookupKey(input?: string | number | null): string {
   const clean = String(input ?? '')
@@ -50,9 +50,11 @@ export function buildTableNumberVariants(input: string): string[] {
     variants.add(padded)
     variants.add(`T${num}`)
     variants.add(`t${num}`)
+    variants.add(`T-${num}`)
     variants.add(`T${padded}`)
     variants.add(`Table ${num}`)
     variants.add(`table ${num}`)
+    variants.add(`Table-${num}`)
     variants.add(`Table ${padded}`)
   }
 

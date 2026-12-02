@@ -19,7 +19,7 @@ import {
   getCachedBranchMeta,
   setCachedBranchMeta,
 } from '@/lib/dashboard-cache'
-import { ACTIVE_ORDER_DB_STATUSES, getEffectiveTableStatus } from '@/lib/utils'
+import { ACTIVE_ORDER_DB_STATUSES, getEffectiveTableStatus, normalizeTableLookupKey } from '@/lib/utils'
 
 export const dynamic = 'force-dynamic'
 export const revalidate = 0
@@ -36,42 +36,59 @@ export async function GET(request: NextRequest) {
     let branchId = requestedBranchId || (authContext.userId ? tenantContext.branchId : '')
     let organizationId = tenantContext.organizationId
 
-    // Fast in-memory branch metadata lookup to eliminate extra Neon round-trip on every poll
-    const cachedBranch = getCachedBranchMeta(requestedBranchId || branchId || null)
-    if (cachedBranch && (!requestedBranchId || cachedBranch.id === requestedBranchId)) {
-      branchId = cachedBranch.id
-      organizationId = cachedBranch.organizationId
-    } else if (requestedBranchId) {
-      const branch = await prisma.branch.findUnique({
-        where: { id: requestedBranchId },
-        select: { id: true, organizationId: true, restaurantId: true },
-      })
-      if (branch) {
-        branchId = branch.id
-        organizationId = branch.organizationId
-        setCachedBranchMeta(branch)
+    if (requestedBranchId) {
+      const cachedBranch = getCachedBranchMeta(requestedBranchId)
+      if (cachedBranch && cachedBranch.id === requestedBranchId) {
+        branchId = cachedBranch.id
+        organizationId = cachedBranch.organizationId
+      } else {
+        const branch = await prisma.branch.findUnique({
+          where: { id: requestedBranchId },
+          select: { id: true, organizationId: true, restaurantId: true },
+        })
+        if (branch) {
+          branchId = branch.id
+          organizationId = branch.organizationId
+          setCachedBranchMeta(branch)
+        }
       }
     } else if (requestedRestaurantId) {
       const restBranch = await prisma.branch.findFirst({
-        where: { restaurantId: requestedRestaurantId },
+        where: { restaurantId: requestedRestaurantId, deletedAt: null },
         orderBy: { isPrimary: 'desc' },
         select: { id: true, organizationId: true, restaurantId: true },
       })
       if (restBranch) {
         branchId = restBranch.id
         organizationId = restBranch.organizationId
-      }
-    } else if (!branchId) {
-      const primaryBranch = await prisma.branch.findFirst({
-        orderBy: { isPrimary: 'desc' },
-        select: { id: true, organizationId: true, restaurantId: true },
-      })
-      if (primaryBranch) {
-        branchId = primaryBranch.id
-        organizationId = primaryBranch.organizationId
-        setCachedBranchMeta(primaryBranch)
       } else {
-        branchId = tenantContext.branchId
+        const rest = await prisma.restaurant.findUnique({
+          where: { id: requestedRestaurantId },
+          select: { id: true, organizationId: true },
+        })
+        if (rest) {
+          organizationId = rest.organizationId
+        }
+        branchId = ''
+      }
+    } else {
+      const cachedBranch = getCachedBranchMeta(branchId || null)
+      if (cachedBranch) {
+        branchId = cachedBranch.id
+        organizationId = cachedBranch.organizationId
+      } else if (!branchId) {
+        const primaryBranch = await prisma.branch.findFirst({
+          where: { deletedAt: null },
+          orderBy: { isPrimary: 'desc' },
+          select: { id: true, organizationId: true, restaurantId: true },
+        })
+        if (primaryBranch) {
+          branchId = primaryBranch.id
+          organizationId = primaryBranch.organizationId
+          setCachedBranchMeta(primaryBranch)
+        } else {
+          branchId = tenantContext.branchId
+        }
       }
     }
 
@@ -87,18 +104,9 @@ export async function GET(request: NextRequest) {
     }
 
     const sessionCutoff = new Date(Date.now() - 12 * 60 * 60 * 1000)
-    const [tables, requestedBills] = await Promise.all([
+    const queryTables = (where: any) =>
       prisma.restaurantTable.findMany({
-        where: requestedRestaurantId
-          ? {
-              restaurantId: requestedRestaurantId,
-              deletedAt: null,
-            }
-          : {
-              organizationId,
-              branchId,
-              deletedAt: null,
-            },
+        where,
         select: {
           id: true,
           restaurantId: true,
@@ -114,7 +122,7 @@ export async function GET(request: NextRequest) {
               deletedAt: null,
               isBilled: false,
               status: { in: [...ACTIVE_ORDER_DB_STATUSES] as any[] },
-              paymentStatus: { notIn: ['refunded', 'cancelled'] },
+              paymentStatus: { notIn: ['refunded', 'cancelled'] as any[] },
               createdAt: { gte: sessionCutoff },
             },
             orderBy: { createdAt: 'desc' },
@@ -146,7 +154,24 @@ export async function GET(request: NextRequest) {
           { section: 'asc' },
           { tableNumber: 'asc' },
         ],
-      }),
+      })
+
+    const [rawTables, requestedBills] = await Promise.all([
+      queryTables(
+        requestedRestaurantId
+          ? {
+              OR: [
+                { restaurantId: requestedRestaurantId },
+                ...(branchId ? [{ branchId }] : []),
+              ],
+              deletedAt: null,
+            }
+          : {
+              organizationId,
+              branchId,
+              deletedAt: null,
+            }
+      ),
       isPublicAvailability
         ? Promise.resolve([])
         : prisma.bill.findMany({
@@ -162,6 +187,49 @@ export async function GET(request: NextRequest) {
             take: 50,
           }),
     ])
+
+    let tables = rawTables
+
+    // If a restaurant has no dedicated table floor configured yet (or only an auto-created single table),
+    // fall back to the organization's / Admin-Waiter floor tables so customers see all live available tables.
+    if (requestedRestaurantId && tables.length <= 1) {
+      let fallbackTables = await queryTables({
+        organizationId,
+        deletedAt: null,
+      })
+
+      if (fallbackTables.length <= 1) {
+        const primaryBranch = await prisma.branch.findFirst({
+          where: { deletedAt: null },
+          orderBy: { isPrimary: 'desc' },
+          select: { id: true, organizationId: true },
+        })
+        const defaultBranchId = primaryBranch?.id || tenantContext.branchId
+        if (defaultBranchId) {
+          fallbackTables = await queryTables({
+            branchId: defaultBranchId,
+            deletedAt: null,
+          })
+        }
+      }
+
+      if (fallbackTables.length > tables.length) {
+        const byKey = new Map<string, (typeof tables)[number]>()
+        for (const ft of fallbackTables) {
+          const key = normalizeTableLookupKey(ft.tableNumber) || ft.id
+          if (!byKey.has(key)) byKey.set(key, ft)
+        }
+        for (const rt of tables) {
+          const key = normalizeTableLookupKey(rt.tableNumber) || rt.id
+          const existing = byKey.get(key)
+          const rtMeta = (rt.metadata as Record<string, any>) || {}
+          if (!existing || rt.orders.length > 0 || rtMeta.partyGroup) {
+            byKey.set(key, rt)
+          }
+        }
+        tables = Array.from(byKey.values())
+      }
+    }
 
     const requestedTableIds = new Set<string>()
     const requestedTableNumbers = new Set<string>()
