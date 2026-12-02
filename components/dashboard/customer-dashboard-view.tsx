@@ -36,6 +36,7 @@ import {
   Crown,
   QrCode,
   Store,
+  MapPin,
 } from 'lucide-react'
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
@@ -768,11 +769,15 @@ export function CustomerDashboardView() {
           ? restaurants.filter((r) => linkedIds.has(r.id))
           : restaurants
 
-      if (matched.length > 0) {
+      if (matched.length === 1) {
+        router.push(buildRestaurantMenuHref(matched[0].id, { categoryName: cat.name }))
+        return
+      }
+      if (matched.length > 1) {
         setRestaurantPicker({
           open: true,
           title: 'Select Restaurant',
-          subtitle: `"${cat.name}" is linked to a restaurant. Choose one to explore its menu:`,
+          subtitle: `"${cat.name}" is available at multiple restaurants. Choose one to explore its menu:`,
           categoryName: cat.name,
           matchedRestaurants: matched,
         })
@@ -780,7 +785,7 @@ export function CustomerDashboardView() {
       }
       router.push(`/menu?category=${encodeURIComponent(cat.name)}`)
     },
-    [categories, featuredDishes, restaurants, router]
+    [categories, featuredDishes, restaurants, router, buildRestaurantMenuHref]
   )
 
   const handleDishClick = useCallback(
@@ -798,7 +803,17 @@ export function CustomerDashboardView() {
           ? restaurants.filter((r) => linkedIds.has(r.id))
           : restaurants
 
-      if (matched.length > 0) {
+      if (matched.length === 1) {
+        router.push(
+          buildRestaurantMenuHref(matched[0].id, {
+            dishId: dish.id,
+            appendOrderId: firstAppendableOrder?.id,
+            appendTableNumber: firstAppendableOrder?.tableNumber,
+          })
+        )
+        return
+      }
+      if (matched.length > 1) {
         setRestaurantPicker({
           open: true,
           title: 'Select Restaurant',
@@ -817,11 +832,15 @@ export function CustomerDashboardView() {
         : `/menu?dishId=${dish.id}`
       router.push(fallbackUrl)
     },
-    [featuredDishes, restaurants, firstAppendableOrder, router]
+    [featuredDishes, restaurants, firstAppendableOrder, router, buildRestaurantMenuHref]
   )
 
   const handleMenuShortcutClick = useCallback(() => {
-    if (restaurants.length > 0) {
+    if (restaurants.length === 1) {
+      router.push(buildRestaurantMenuHref(restaurants[0].id))
+      return
+    }
+    if (restaurants.length > 1) {
       setRestaurantPicker({
         open: true,
         title: 'Select Restaurant',
@@ -831,7 +850,59 @@ export function CustomerDashboardView() {
       return
     }
     router.push('/menu')
-  }, [restaurants, router])
+  }, [restaurants, router, buildRestaurantMenuHref])
+
+  const restaurantShowcaseMap = useMemo(() => {
+    const map = new Map<
+      string,
+      { coverImage?: string; avgRating?: string; minPrice?: number; sampleDishes: string[] }
+    >()
+    const ratingTotals = new Map<string, { sum: number; count: number }>()
+
+    for (const d of featuredDishes) {
+      if (!d.restaurantId) continue
+      const existing = map.get(d.restaurantId) || { sampleDishes: [] }
+      if (!existing.coverImage && d.image) {
+        existing.coverImage = d.image
+      }
+      if (typeof d.price === 'number' && d.price > 0) {
+        existing.minPrice = existing.minPrice !== undefined ? Math.min(existing.minPrice, d.price) : d.price
+      }
+      if (d.name && existing.sampleDishes.length < 3 && !existing.sampleDishes.includes(d.name)) {
+        existing.sampleDishes.push(d.name)
+      }
+      if (typeof d.rating === 'number' && d.rating > 0) {
+        const rt = ratingTotals.get(d.restaurantId) || { sum: 0, count: 0 }
+        rt.sum += d.rating
+        rt.count += 1
+        ratingTotals.set(d.restaurantId, rt)
+      }
+      map.set(d.restaurantId, existing)
+    }
+
+    for (const [restId, rt] of ratingTotals.entries()) {
+      const entry = map.get(restId)
+      if (entry && rt.count > 0) {
+        entry.avgRating = (rt.sum / rt.count).toFixed(1)
+      }
+    }
+    return map
+  }, [featuredDishes])
+
+  const uniqueCravingCategories = useMemo(() => {
+    const byName = new Map<string, MenuCategoryItem>()
+    for (const c of categories) {
+      const key = (c.name || '').toLowerCase().trim()
+      if (!key) continue
+      const existing = byName.get(key)
+      if (!existing) {
+        byName.set(key, { ...c })
+      } else {
+        existing.itemCount = (existing.itemCount || 0) + (c.itemCount || 0)
+      }
+    }
+    return Array.from(byName.values())
+  }, [categories])
 
   const feedbackHref = useMemo(() => {
     const params = new URLSearchParams()
@@ -936,6 +1007,8 @@ export function CustomerDashboardView() {
                     ? `/menu?appendOrderId=${firstAppendableOrder.id}&table=${encodeURIComponent(
                         firstAppendableOrder.tableNumber || '1'
                       )}`
+                    : restaurants.length === 1
+                    ? `/menu?restaurantId=${encodeURIComponent(restaurants[0].id)}`
                     : '/menu'
                 }
               >
@@ -1113,7 +1186,7 @@ export function CustomerDashboardView() {
               ref={cravingsScrollRef}
               className="flex items-stretch gap-3 sm:gap-5 overflow-x-auto pb-1 scrollbar-none scroll-smooth"
             >
-              {categories.map((cat) => {
+              {uniqueCravingCategories.map((cat) => {
                 const catKey = cat.name.toLowerCase().trim()
                 const catImage = categoryImageMap[catKey]
                 const showImg = Boolean(catImage && !failedImages[`cat-${cat.id}`])
@@ -1122,7 +1195,7 @@ export function CustomerDashboardView() {
 
                 return (
                   <button
-                    key={cat.id}
+                    key={catKey}
                     type="button"
                     onClick={() => handleCategoryClick(cat)}
                     className="group flex flex-col items-center gap-2 shrink-0 w-22 sm:w-24 text-center cursor-pointer"
@@ -1150,11 +1223,6 @@ export function CustomerDashboardView() {
                       <p className="text-xs font-bold text-foreground group-hover:text-[#E23744] transition-colors line-clamp-1">
                         {cat.name}
                       </p>
-                      {cat.restaurantName && (
-                        <p className="text-[9px] text-muted-foreground/80 truncate max-w-[88px]">
-                          {cat.restaurantName}
-                        </p>
-                      )}
                     </div>
                   </button>
                 )
@@ -1595,63 +1663,137 @@ export function CustomerDashboardView() {
             </CardContent>
           </Card>
 
-          {/* ── Explore Restaurants ────── */}
+          {/* ── Explore Restaurants (Zomato-Style Restaurant Cards) ────── */}
           {restaurants.length > 0 && (
-            <section className="space-y-3">
+            <section className="space-y-3.5">
               <div className="flex items-center justify-between gap-2">
                 <div>
                   <h2 className="text-base sm:text-lg font-extrabold tracking-tight text-foreground flex items-center gap-2">
-                    <span>Restaurants</span>
+                    <span>Explore Restaurants</span>
                     <Badge className="bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/20 text-[10px] font-bold">
                       {restaurants.length} Open
                     </Badge>
                   </h2>
                   <p className="text-xs text-muted-foreground">
-                    Tap any restaurant to browse its live menu &amp; order
+                    Choose a restaurant card to open its dedicated page &amp; live menu
                   </p>
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
                 {restaurants.map((rest) => {
                   const restMenuHref = `/menu?restaurantId=${encodeURIComponent(rest.id)}`
+                  const showcase = restaurantShowcaseMap.get(rest.id)
+                  const coverSrc =
+                    (!failedImages[`rest-cover-${rest.id}`] && (showcase?.coverImage || rest.logoUrl)) || ''
+                  const ratingLabel = showcase?.avgRating || '4.5'
 
                   return (
                     <Link
                       key={rest.id}
                       href={restMenuHref}
-                      className="group flex items-center justify-between gap-3 p-3.5 rounded-2xl border border-border/70 bg-card shadow-xs hover:shadow-md hover:border-[#E23744]/40 transition-all"
+                      className="group flex flex-col overflow-hidden rounded-2xl border border-border/70 bg-card shadow-xs hover:shadow-xl hover:border-[#E23744]/40 hover:-translate-y-0.5 transition-all duration-200"
                     >
-                      <div className="flex items-center gap-3 min-w-0">
-                        {rest.logoUrl ? (
+                      {/* Zomato-style Cover Media */}
+                      <div className="relative h-40 sm:h-44 w-full overflow-hidden bg-gradient-to-br from-[#2B090E] via-[#59121B] to-[#1A0D10]">
+                        {coverSrc ? (
                           <img
-                            src={rest.logoUrl}
+                            src={coverSrc}
                             alt={rest.name}
-                            className="size-11 rounded-xl object-cover border border-border/60 shrink-0"
+                            loading="lazy"
+                            onError={() =>
+                              setFailedImages((prev) => ({
+                                ...prev,
+                                [`rest-cover-${rest.id}`]: true,
+                              }))
+                            }
+                            className="size-full object-cover group-hover:scale-105 transition-transform duration-500"
                           />
                         ) : (
-                          <div className="size-11 rounded-xl bg-[#E23744]/10 text-[#E23744] flex items-center justify-center shrink-0 border border-[#E23744]/20">
-                            <Store className="size-5" />
+                          <div className="size-full flex items-center justify-center">
+                            <UtensilsCrossed className="size-10 text-white/25" />
                           </div>
                         )}
-                        <div className="min-w-0">
-                          <p className="text-sm font-extrabold text-foreground group-hover:text-[#E23744] transition-colors truncate">
-                            {rest.name}
-                          </p>
-                          <p className="text-[11px] text-muted-foreground truncate">
-                            {[
-                              rest.cuisineType,
-                              typeof rest.dishCount === 'number' ? `${rest.dishCount} dishes` : null,
-                            ]
-                              .filter(Boolean)
-                              .join(' · ') || 'View live menu'}
-                          </p>
+                        <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/25 to-transparent" />
+
+                        {/* Top status & rating */}
+                        <div className="absolute top-3 left-3 right-3 flex items-center justify-between gap-2">
+                          <span className="inline-flex items-center gap-1.5 rounded-full bg-black/55 backdrop-blur-md px-2.5 py-1 text-[10px] font-bold text-white border border-white/15">
+                            <span className="size-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                            Open Now
+                          </span>
+                          <span className="inline-flex items-center gap-1 rounded-lg bg-[#24963F] px-2 py-0.5 text-[11px] font-extrabold text-white shadow-sm">
+                            {ratingLabel}
+                            <Star className="size-3 fill-white text-white" />
+                          </span>
+                        </div>
+
+                        {/* Bottom logo + dish count */}
+                        <div className="absolute bottom-3 left-3 right-3 flex items-end justify-between gap-2">
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            {rest.logoUrl && !failedImages[`rest-logo-${rest.id}`] ? (
+                              <img
+                                src={rest.logoUrl}
+                                alt={rest.name}
+                                onError={() =>
+                                  setFailedImages((prev) => ({
+                                    ...prev,
+                                    [`rest-logo-${rest.id}`]: true,
+                                  }))
+                                }
+                                className="size-10 rounded-xl object-cover border-2 border-white/80 shadow-md shrink-0 bg-white"
+                              />
+                            ) : (
+                              <div className="size-10 rounded-xl bg-[#E23744] text-white flex items-center justify-center shrink-0 border-2 border-white/70 shadow-md">
+                                <Store className="size-5" />
+                              </div>
+                            )}
+                            <div className="min-w-0">
+                              <p className="text-sm sm:text-base font-extrabold text-white truncate drop-shadow-sm">
+                                {rest.name}
+                              </p>
+                              <p className="text-[11px] font-medium text-white/85 truncate">
+                                {rest.cuisineType || 'Multi-Cuisine Dining'}
+                              </p>
+                            </div>
+                          </div>
                         </div>
                       </div>
-                      <span className="shrink-0 inline-flex items-center gap-1 h-7 px-2.5 rounded-lg text-[11px] font-bold bg-[#E23744]/10 text-[#E23744] group-hover:bg-[#E23744] group-hover:text-white transition-colors">
-                        Menu
-                        <ArrowRight className="size-3" />
-                      </span>
+
+                      {/* Card Details */}
+                      <div className="p-3.5 sm:p-4 flex-1 flex flex-col justify-between gap-3">
+                        <div className="space-y-1.5">
+                          {rest.address && (
+                            <p className="text-xs text-muted-foreground flex items-center gap-1.5 truncate">
+                              <MapPin className="size-3.5 text-[#E23744] shrink-0" />
+                              <span className="truncate">{rest.address}</span>
+                            </p>
+                          )}
+                          <p className="text-xs text-muted-foreground line-clamp-1">
+                            {showcase?.sampleDishes?.length
+                              ? `Popular: ${showcase.sampleDishes.join(', ')}`
+                              : 'Freshly prepared dine-in & drive-in dishes'}
+                          </p>
+                        </div>
+
+                        <div className="pt-2.5 border-t border-border/60 flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 text-[11px] font-semibold text-muted-foreground">
+                            {typeof rest.dishCount === 'number' && (
+                              <span>{rest.dishCount} dishes</span>
+                            )}
+                            {typeof rest.dishCount === 'number' && showcase?.minPrice && (
+                              <span>·</span>
+                            )}
+                            {showcase?.minPrice && (
+                              <span>From ₹{showcase.minPrice}</span>
+                            )}
+                          </div>
+                          <span className="inline-flex items-center gap-1 h-8 px-3 rounded-xl text-xs font-bold bg-[#E23744]/10 text-[#E23744] group-hover:bg-[#E23744] group-hover:text-white transition-colors">
+                            View Menu
+                            <ArrowRight className="size-3.5" />
+                          </span>
+                        </div>
+                      </div>
                     </Link>
                   )
                 })}

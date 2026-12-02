@@ -9,7 +9,7 @@ import { buildTableNumberVariants } from '@/lib/utils'
 const isUuid = (val: string) =>
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(val.trim())
 
-function buildTableWhere(idOrNumber: string) {
+function buildTableWhere(idOrNumber: string, restaurantId?: string | null) {
   const clean = idOrNumber.trim()
   if (isUuid(clean)) {
     return { id: clean, deletedAt: null }
@@ -17,28 +17,42 @@ function buildTableWhere(idOrNumber: string) {
   const variants = buildTableNumberVariants(clean)
   return {
     OR: variants.map((v) => ({ tableNumber: { equals: v, mode: 'insensitive' as const } })),
+    ...(restaurantId ? { restaurantId } : {}),
     deletedAt: null,
   }
 }
 
 export async function GET(
-  _request: NextRequest,
+  request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
     const { id } = await params
     if (!id) throw new ValidationError('Table ID is required')
 
-    const table = await prisma.restaurantTable.findFirst({
-      where: buildTableWhere(id),
+    const restaurantId = request.nextUrl.searchParams.get('restaurantId')
+    const partyCode = request.nextUrl.searchParams.get('party')
+
+    const candidates = await prisma.restaurantTable.findMany({
+      where: buildTableWhere(id, restaurantId),
       select: {
         id: true,
+        restaurantId: true,
         tableNumber: true,
         status: true,
         capacity: true,
         metadata: true,
       },
+      take: 10,
     })
+
+    const table =
+      (partyCode
+        ? candidates.find((c) => {
+            const m = (c.metadata as Record<string, any>) || {}
+            return m.partyGroup?.code === partyCode
+          })
+        : null) || candidates[0]
 
     if (!table) {
       return NextResponse.json(errorResponse('Table not found', 'NOT_FOUND'), { status: 404 })
@@ -48,6 +62,7 @@ export async function GET(
     return NextResponse.json(
       successResponse({
         id: table.id,
+        restaurantId: table.restaurantId,
         tableNumber: table.tableNumber,
         status: table.status,
         capacity: table.capacity,
@@ -72,10 +87,13 @@ export async function PATCH(
 
     const body = await request.json().catch(() => ({}))
     const { action } = body
+    const restaurantId =
+      request.nextUrl.searchParams.get('restaurantId') ||
+      (typeof body.restaurantId === 'string' ? body.restaurantId : null)
 
     const table = await prisma.restaurantTable.findFirst({
-      where: buildTableWhere(id),
-      select: { id: true, tableNumber: true, metadata: true },
+      where: buildTableWhere(id, restaurantId),
+      select: { id: true, restaurantId: true, tableNumber: true, metadata: true },
     })
 
     if (!table) {
@@ -103,6 +121,7 @@ export async function PATCH(
       nextGroup = {
         id: `pg-${Date.now()}`,
         code,
+        restaurantId: table.restaurantId,
         tableId: table.id,
         tableNumber: table.tableNumber,
         hostMemberId,

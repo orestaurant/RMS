@@ -29,6 +29,7 @@ export async function GET(request: NextRequest) {
     const requestedBranchId = request.nextUrl.searchParams.get('branchId')
     const requestedRestaurantId = request.nextUrl.searchParams.get('restaurantId')
     const isPublicAvailability = request.nextUrl.searchParams.get('public') === '1'
+    const forceFresh = request.nextUrl.searchParams.get('fresh') === '1'
     const authContext = extractAuthContext(request)
     const tenantContext = extractTenantContext(authContext)
 
@@ -75,7 +76,7 @@ export async function GET(request: NextRequest) {
     }
 
     const cacheKey = `${isPublicAvailability ? 'pub' : 'staff'}:${organizationId}:${requestedRestaurantId || branchId}`
-    const cachedTables = getTablesViewCache(cacheKey, 4000)
+    const cachedTables = forceFresh ? null : getTablesViewCache(cacheKey, 4000)
     if (cachedTables) {
       return NextResponse.json(cachedTables, {
         headers: {
@@ -100,6 +101,7 @@ export async function GET(request: NextRequest) {
             },
         select: {
           id: true,
+          restaurantId: true,
           tableNumber: true,
           capacity: true,
           section: true,
@@ -112,7 +114,7 @@ export async function GET(request: NextRequest) {
               deletedAt: null,
               isBilled: false,
               status: { in: [...ACTIVE_ORDER_DB_STATUSES] as any[] },
-              paymentStatus: { notIn: ['completed', 'refunded', 'cancelled'] },
+              paymentStatus: { notIn: ['refunded', 'cancelled'] },
               createdAt: { gte: sessionCutoff },
             },
             orderBy: { createdAt: 'desc' },
@@ -183,6 +185,7 @@ export async function GET(request: NextRequest) {
       if (isPublicAvailability) {
         return {
           id: t.id,
+          restaurantId: t.restaurantId,
           number: parseInt(t.tableNumber) || t.tableNumber,
           tableNumber: t.tableNumber,
           capacity: t.capacity,

@@ -239,6 +239,7 @@ export function CustomerMenu() {
   const [liveTables, setLiveTables] = useState<
     Array<{
       id: string
+      restaurantId?: string
       tableNumber: string
       capacity: number
       section: string
@@ -643,23 +644,26 @@ export function CustomerMenu() {
   }, [urlRestaurantId])
 
   // Fetch real-time restaurant table statuses so customers only book available tables
-  const loadLiveTables = useCallback(async () => {
-    try {
-      const tableUrl = urlRestaurantId
-        ? `/api/tables?public=1&restaurantId=${encodeURIComponent(urlRestaurantId)}`
-        : '/api/tables?public=1'
-      const res = await fetch(tableUrl, { cache: 'no-store' })
-      if (!res.ok) return
-      const json = await res.json()
-      if (json.success && Array.isArray(json.data)) {
-        setLiveTables(json.data)
+  const loadLiveTables = useCallback(
+    async (forceFresh = false) => {
+      try {
+        const params = new URLSearchParams({ public: '1' })
+        if (urlRestaurantId) params.set('restaurantId', urlRestaurantId)
+        if (forceFresh) params.set('fresh', '1')
+        const res = await fetch(`/api/tables?${params.toString()}`, { cache: 'no-store' })
+        if (!res.ok) return
+        const json = await res.json()
+        if (json.success && Array.isArray(json.data)) {
+          setLiveTables(json.data)
+        }
+      } catch (err) {
+        console.warn('Could not load live table availability:', err)
+      } finally {
+        setTablesLoading(false)
       }
-    } catch (err) {
-      console.warn('Could not load live table availability:', err)
-    } finally {
-      setTablesLoading(false)
-    }
-  }, [urlRestaurantId])
+    },
+    [urlRestaurantId]
+  )
 
   const diningTables = useMemo(
     () => liveTables.filter((t) => t.tableNumber.trim().toLowerCase() !== 'takeaway'),
@@ -742,10 +746,21 @@ export function CustomerMenu() {
       return
     }
     try {
-      const res = await fetch(`/api/tables/${encodeURIComponent(targetId)}`)
+      const params = new URLSearchParams()
+      if (urlRestaurantId) params.set('restaurantId', urlRestaurantId)
+      const urlPartyCode = searchParams?.get('party')
+      if (urlPartyCode) params.set('party', urlPartyCode)
+      const qs = params.toString()
+      const res = await fetch(`/api/tables/${encodeURIComponent(targetId)}${qs ? `?${qs}` : ''}`)
       const json = await res.json()
       if (json?.success && json.data?.partyGroup) {
         setPartyGroup(json.data.partyGroup)
+        const resolvedRestId = json.data.restaurantId || json.data.partyGroup.restaurantId
+        if (resolvedRestId && !urlRestaurantId) {
+          const nextParams = new URLSearchParams(searchParams?.toString() || '')
+          nextParams.set('restaurantId', resolvedRestId)
+          router.replace(`${pathname}?${nextParams.toString()}`)
+        }
         const resolvedTblNum = json.data.tableNumber || json.data.partyGroup.tableNumber
         const resolvedTblId = json.data.tableId || json.data.partyGroup.tableId
         if (resolvedTblNum && !tableNumber) {
@@ -758,7 +773,6 @@ export function CustomerMenu() {
         if (resolvedTblId && selectedTableId !== resolvedTblId) {
           setSelectedTableId(resolvedTblId)
         }
-        const urlPartyCode = searchParams?.get('party')
         const savedId = typeof window !== 'undefined' ? localStorage.getItem('rms_party_member_id') : ''
         const alreadyMember =
           savedId &&
@@ -774,7 +788,7 @@ export function CustomerMenu() {
     } catch {
       // silent
     }
-  }, [orderMode, selectedTableId, tableNumber, searchParams])
+  }, [orderMode, selectedTableId, tableNumber, searchParams, urlRestaurantId, pathname, router])
 
   useEffect(() => {
     fetchPartyGroup()
@@ -803,12 +817,17 @@ export function CustomerMenu() {
     setPartyError(null)
     try {
       const hostMemberId = `host-${Date.now()}`
-      const res = await fetch(`/api/tables/${encodeURIComponent(targetId)}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: 'create',
-          hostMemberId,
+      const targetRestId =
+        urlRestaurantId || activeRestaurant?.id || matchedSelectedTable?.restaurantId || ''
+      const res = await fetch(
+        `/api/tables/${encodeURIComponent(targetId)}${targetRestId ? `?restaurantId=${encodeURIComponent(targetRestId)}` : ''}`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'create',
+            restaurantId: targetRestId || undefined,
+            hostMemberId,
           hostCustomerId: customerAuth?.id || undefined,
           hostName: partyHostName.trim(),
           hostPhone: partyHostPhone.trim(),
@@ -1022,12 +1041,12 @@ export function CustomerMenu() {
     loadLiveTables()
   }, [loadMenu, loadLiveTables])
 
-  // Refresh live table availability when opening table selector or cart drawer
+  // Refresh live table availability when opening table selector, cart drawer, or inline table picker
   useEffect(() => {
-    if (showTableModal || isCartOpen) {
-      loadLiveTables()
+    if (showTableModal || isCartOpen || showCartTablePicker) {
+      loadLiveTables(true)
     }
-  }, [showTableModal, isCartOpen, loadLiveTables])
+  }, [showTableModal, isCartOpen, showCartTablePicker, loadLiveTables])
 
   // Visibility-aware polling (pauses automatically when tab is hidden)
   useEffect(() => {
@@ -1055,7 +1074,7 @@ export function CustomerMenu() {
         document.removeEventListener('visibilitychange', handleVisibility)
       }
     }
-  }, [fetchTableOrders])
+  }, [fetchTableOrders, loadLiveTables])
 
   // Detect appendOrderId from URL query
   useEffect(() => {
@@ -1072,6 +1091,17 @@ export function CustomerMenu() {
   const selectAvailableTable = useCallback(
     (tableNum: string, tableId?: string | null) => {
       const clean = tableNum.trim()
+      if (diningTables.length > 0) {
+        const matched = findMatchingTable(diningTables, clean, tableId)
+        if (
+          matched &&
+          !isTableAvailableStatus(matched.status) &&
+          !(isPartyTableSession && String(matched.status).toLowerCase() === 'occupied')
+        ) {
+          setTableSelectionError(formatUnavailableTableMessage(matched.tableNumber, matched.status))
+          return
+        }
+      }
       setTableNumber(clean)
       setSelectedTableId(tableId || null)
       setManualTableInput(clean)
@@ -1086,7 +1116,7 @@ export function CustomerMenu() {
       setShowTableModal(false)
       setShowCartTablePicker(false)
     },
-    []
+    [diningTables, isPartyTableSession]
   )
 
   // Handle manual table entry submission with strict occupancy validation
@@ -3829,7 +3859,7 @@ export function CustomerMenu() {
                         variant={tableNumber && !isSelectedTableUnavailable ? 'ghost' : 'outline'}
                         size="sm"
                         onClick={() => {
-                          loadLiveTables()
+                          loadLiveTables(true)
                           setShowCartTablePicker((prev) => !prev)
                         }}
                         className="h-6 text-[10px] px-2 text-primary hover:bg-primary/10 cursor-pointer"
@@ -3851,11 +3881,11 @@ export function CustomerMenu() {
                   <div className="rounded-xl border border-border/80 bg-card p-2.5 space-y-2">
                     <div className="flex items-center justify-between px-0.5">
                       <span className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
-                        Available Tables ({availableDiningTables.length})
+                        Restaurant Tables ({availableDiningTables.length} Available)
                       </span>
                       <button
                         type="button"
-                        onClick={() => loadLiveTables()}
+                        onClick={() => loadLiveTables(true)}
                         className="text-[10px] font-bold text-primary hover:underline inline-flex items-center gap-1 cursor-pointer"
                       >
                         <RefreshCw className="size-2.5" />
@@ -3871,67 +3901,89 @@ export function CustomerMenu() {
 
                     {tablesLoading && diningTables.length === 0 ? (
                       <p className="text-[11px] text-muted-foreground py-2 text-center">
-                        Loading available tables...
+                        Checking live table availability...
                       </p>
-                    ) : availableDiningTables.length > 0 ? (
-                      <div className="grid grid-cols-3 gap-1.5 max-h-36 overflow-y-auto pr-0.5">
-                        {availableDiningTables.map((t) => {
-                          const isSelected =
-                            Boolean(tableNumber) &&
-                            (selectedTableId === t.id ||
-                              t.tableNumber.toLowerCase() === tableNumber.toLowerCase())
-                          return (
-                            <button
-                              key={t.id}
-                              type="button"
-                              onClick={() => selectAvailableTable(t.tableNumber, t.id)}
-                              className={cn(
-                                'flex flex-col items-start px-2 py-1.5 rounded-lg border text-left transition-all cursor-pointer',
-                                isSelected
-                                  ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
-                                  : 'bg-emerald-500/5 hover:bg-emerald-500/15 text-foreground border-emerald-500/30'
-                              )}
-                            >
-                              <span className="text-[11px] font-extrabold truncate w-full">
-                                {t.tableNumber}
-                              </span>
-                              <span
+                    ) : diningTables.length > 0 ? (
+                      <>
+                        {availableDiningTables.length === 0 && (
+                          <p className="text-[11px] text-amber-600 dark:text-amber-400 font-semibold py-1 text-center">
+                            All dine-in tables are currently occupied. Please wait or switch to Car Drive-In.
+                          </p>
+                        )}
+                        <div className="grid grid-cols-3 gap-1.5 max-h-44 overflow-y-auto pr-0.5">
+                          {diningTables.map((t) => {
+                            const isAvailable = isTableAvailableStatus(t.status)
+                            const isSelected =
+                              Boolean(tableNumber) &&
+                              (selectedTableId === t.id ||
+                                t.tableNumber.toLowerCase() === tableNumber.toLowerCase())
+                            const statusLabel =
+                              t.status === 'occupied'
+                                ? 'Occupied'
+                                : t.status === 'reserved'
+                                ? 'Reserved'
+                                : t.status === 'cleaning'
+                                ? 'Cleaning'
+                                : isAvailable
+                                ? 'Available'
+                                : 'Unavailable'
+
+                            return (
+                              <button
+                                key={t.id}
+                                type="button"
+                                disabled={!isAvailable}
+                                onClick={() => selectAvailableTable(t.tableNumber, t.id)}
+                                title={
+                                  isAvailable
+                                    ? `Select ${t.tableNumber} (${t.capacity} seats)`
+                                    : formatUnavailableTableMessage(t.tableNumber, t.status)
+                                }
                                 className={cn(
-                                  'text-[9px]',
-                                  isSelected ? 'text-white/85' : 'text-muted-foreground'
+                                  'flex flex-col items-start gap-0.5 px-2 py-1.5 rounded-lg border text-left transition-all',
+                                  isAvailable
+                                    ? isSelected
+                                      ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs cursor-pointer'
+                                      : 'bg-emerald-500/5 hover:bg-emerald-500/15 text-foreground border-emerald-500/30 cursor-pointer'
+                                    : 'bg-muted/40 text-muted-foreground border-border/60 opacity-60 cursor-not-allowed'
                                 )}
                               >
-                                {t.capacity} seats
-                              </span>
-                            </button>
-                          )
-                        })}
-                      </div>
-                    ) : diningTables.length > 0 ? (
-                      <p className="text-[11px] text-amber-600 dark:text-amber-400 font-semibold py-1.5 text-center">
-                        All dine-in tables are currently occupied. Please wait or switch to Car Drive-In.
-                      </p>
+                                <div className="w-full flex items-center justify-between gap-1">
+                                  <span className="text-[11px] font-extrabold truncate">
+                                    {t.tableNumber}
+                                  </span>
+                                </div>
+                                <div className="w-full flex items-center justify-between gap-1">
+                                  <span
+                                    className={cn(
+                                      'text-[9px]',
+                                      isSelected ? 'text-white/85' : 'text-muted-foreground'
+                                    )}
+                                  >
+                                    {t.capacity} seats
+                                  </span>
+                                  <span
+                                    className={cn(
+                                      'text-[8px] font-bold uppercase tracking-wide px-1 py-0.5 rounded',
+                                      isSelected
+                                        ? 'bg-white/20 text-white'
+                                        : isAvailable
+                                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
+                                        : 'bg-destructive/15 text-destructive'
+                                    )}
+                                  >
+                                    {statusLabel}
+                                  </span>
+                                </div>
+                              </button>
+                            )
+                          })}
+                        </div>
+                      </>
                     ) : (
-                      <div className="flex flex-wrap gap-1.5">
-                        {['1', '2', '3', '4', '5', '6', '7', '8'].map((t) => {
-                          const isSelected = tableNumber === t
-                          return (
-                            <button
-                              key={t}
-                              type="button"
-                              onClick={() => selectAvailableTable(t)}
-                              className={cn(
-                                'px-2.5 py-1 text-[11px] font-bold rounded-lg border transition-all cursor-pointer',
-                                isSelected
-                                  ? 'bg-emerald-600 text-white border-emerald-600'
-                                  : 'bg-muted/60 hover:bg-muted text-foreground border-border/70'
-                              )}
-                            >
-                              Table {t}
-                            </button>
-                          )
-                        })}
-                      </div>
+                      <p className="text-[11px] text-muted-foreground py-2 text-center">
+                        No dine-in tables available right now. Please tap Refresh or switch to Car Drive-In.
+                      </p>
                     )}
                   </div>
                 )}
@@ -4810,7 +4862,17 @@ export function CustomerMenu() {
             <div className="space-y-3 pt-1 text-center">
               {typeof window !== 'undefined' && (() => {
                 const qrTable = partyGroup.tableNumber || tableNumber
-                const inviteUrl = `${window.location.origin}/menu?table=${encodeURIComponent(qrTable)}&party=${encodeURIComponent(partyGroup.code)}`
+                const qrRestaurantId =
+                  partyGroup.restaurantId ||
+                  urlRestaurantId ||
+                  activeRestaurant?.id ||
+                  matchedSelectedTable?.restaurantId ||
+                  ''
+                const qrParams = new URLSearchParams()
+                if (qrRestaurantId) qrParams.set('restaurantId', qrRestaurantId)
+                qrParams.set('table', qrTable)
+                qrParams.set('party', partyGroup.code)
+                const inviteUrl = `${window.location.origin}/menu?${qrParams.toString()}`
                 return (
                   <>
                     <div className="p-3 rounded-2xl bg-muted/40 border border-border inline-block mx-auto">
