@@ -31,6 +31,7 @@ interface WaitlistEntry {
   customerName: string
   customerPhone: string
   partySize: number
+  preferredTable?: string
   status: 'waiting' | 'notified' | 'seated' | 'cancelled'
   createdAt: string
   offeredTableId?: string
@@ -253,8 +254,19 @@ async function offerTableToNextWaitlistEntry(
     if (!restaurant) return
     const meta = (restaurant.metadata as Record<string, any>) || {}
     const list: WaitlistEntry[] = Array.isArray(meta.waitlist) ? [...meta.waitlist] : []
-    // Pick first waiting entry fitting table capacity, else oldest waiting entry
-    let matchIdx = list.findIndex((e) => e.status === 'waiting' && e.partySize <= tableCapacity)
+    const freedKey = normalizeTableLookupKey(tableNumber)
+    // Prefer an entry waiting specifically for this table, then capacity match, then oldest waiting
+    let matchIdx = freedKey
+      ? list.findIndex(
+          (e) =>
+            e.status === 'waiting' &&
+            e.preferredTable &&
+            normalizeTableLookupKey(e.preferredTable) === freedKey
+        )
+      : -1
+    if (matchIdx < 0) {
+      matchIdx = list.findIndex((e) => e.status === 'waiting' && e.partySize <= tableCapacity)
+    }
     if (matchIdx < 0) matchIdx = list.findIndex((e) => e.status === 'waiting')
     if (matchIdx < 0) return
 
@@ -650,6 +662,7 @@ export async function POST(request: NextRequest) {
       const customerName = String(body.customerName || '').trim().slice(0, 80)
       const customerPhone = String(body.customerPhone || '').trim().slice(0, 20)
       const partySize = Math.max(1, Math.min(100, Math.floor(Number(body.partySize) || 2)))
+      const preferredTable = String(body.preferredTable || body.tableNumber || '').trim().slice(0, 40)
       const reqRestId = typeof body.restaurantId === 'string' ? body.restaurantId : null
       if (!customerName) {
         return NextResponse.json(errorResponse('Please enter your name to join the waitlist', 'VALIDATION_ERROR'), { status: 400 })
@@ -688,6 +701,7 @@ export async function POST(request: NextRequest) {
         customerName,
         customerPhone,
         partySize,
+        ...(preferredTable ? { preferredTable } : {}),
         status: 'waiting',
         createdAt: new Date().toISOString(),
       }

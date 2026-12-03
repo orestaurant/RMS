@@ -40,7 +40,6 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { cn } from '@/lib/utils'
-import { useAuthContext } from '@/hooks/useAuthContext'
 
 export interface RecipeRow {
   ingredientName: string
@@ -91,20 +90,6 @@ export interface MenuCategory {
   itemCount?: number
 }
 
-const REST_EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
-
-const INITIAL_RESTAURANT_FORM = {
-  name: '',
-  cuisineType: '',
-  logoUrl: '',
-  phone: '',
-  email: '',
-  address: '',
-  ownerName: '',
-  ownerEmail: '',
-  status: 'active' as 'active' | 'inactive',
-}
-
 // High-res curated production-ready dish photo presets for instant 1-click selection
 const CURATED_FOOD_PHOTOS = [
   {
@@ -138,10 +123,6 @@ const CURATED_FOOD_PHOTOS = [
 ]
 
 export function MenuManagement() {
-  const { auth } = useAuthContext()
-  const userRoleUpper = String(auth?.role || '').toUpperCase()
-  const isSuperAdmin = userRoleUpper === 'SUPER_ADMIN' || userRoleUpper === 'SUPERADMIN'
-
   const [items, setItems] = useState<MenuItem[]>([])
   const [categories, setCategories] = useState<MenuCategory[]>([])
   const [restaurants, setRestaurants] = useState<Array<{ id: string; name: string; cuisineType?: string | null }>>([])
@@ -154,12 +135,6 @@ export function MenuManagement() {
   // Modals state
   const [addItemOpen, setAddItemOpen] = useState(false)
   const [addCatOpen, setAddCatOpen] = useState(false)
-  const [addRestOpen, setAddRestOpen] = useState(false)
-  const [restForm, setRestForm] = useState(INITIAL_RESTAURANT_FORM)
-  const [restLogoUploading, setRestLogoUploading] = useState(false)
-  const [restSaving, setRestSaving] = useState(false)
-  const [restError, setRestError] = useState<string | null>(null)
-  const restLogoInputRef = useRef<HTMLInputElement>(null)
   const [editItemOpen, setEditItemOpen] = useState(false)
   const [editingItem, setEditingItem] = useState<MenuItem | null>(null)
   const [saving, setSaving] = useState(false)
@@ -237,18 +212,6 @@ export function MenuManagement() {
     if (editFileInputRef.current) editFileInputRef.current.value = ''
   }
 
-  const handleRestLogoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0]
-    if (!file) return
-
-    await uploadImageWithPreview(
-      file,
-      (url) => setRestForm((prev) => ({ ...prev, logoUrl: url })),
-      setRestLogoUploading
-    )
-    if (restLogoInputRef.current) restLogoInputRef.current.value = ''
-  }
-
   // Recipe / Bill of Materials (BOM) state
   const [recipeOpen, setRecipeOpen] = useState(false)
   const [recipeItem, setRecipeItem] = useState<MenuItem | null>(null)
@@ -298,6 +261,18 @@ export function MenuManagement() {
       console.error('Failed to fetch restaurants:', err)
     }
   }, [])
+
+  useEffect(() => {
+    const onRestaurantCreated = (event: Event) => {
+      const created = (event as CustomEvent<{ id?: string }>).detail
+      fetchRestaurants()
+      if (created?.id) {
+        setSelectedRestaurantId(created.id)
+      }
+    }
+    window.addEventListener('rms:restaurant-created', onRestaurantCreated)
+    return () => window.removeEventListener('rms:restaurant-created', onRestaurantCreated)
+  }, [fetchRestaurants])
 
   // Fetch live categories, restaurants and items (including recipes for instant 0ms Edit modal opening)
   const loadMenuData = useCallback(async (showLoading = true) => {
@@ -1029,88 +1004,6 @@ export function MenuManagement() {
     setEditItemOpen(true)
   }
 
-  const handleCreateRestaurant = async (e: React.FormEvent) => {
-    e.preventDefault()
-    if (!isSuperAdmin) return
-
-    const trimmedName = restForm.name.trim()
-    const trimmedCuisine = restForm.cuisineType.trim()
-    const trimmedPhone = restForm.phone.trim()
-    const trimmedEmail = restForm.email.trim()
-    const trimmedAddress = restForm.address.trim()
-    const trimmedOwnerName = restForm.ownerName.trim()
-    const trimmedOwnerEmail = restForm.ownerEmail.trim()
-
-    if (!trimmedName) {
-      setRestError('Restaurant name is required.')
-      return
-    }
-    if (!trimmedCuisine) {
-      setRestError('Cuisine type is required.')
-      return
-    }
-    if (!trimmedPhone) {
-      setRestError('Contact number is required.')
-      return
-    }
-    if (trimmedEmail && !REST_EMAIL_REGEX.test(trimmedEmail)) {
-      setRestError('Please enter a valid official email address.')
-      return
-    }
-    if (!trimmedAddress) {
-      setRestError('Address / location is required.')
-      return
-    }
-    if (!trimmedOwnerName) {
-      setRestError('Owner name is required.')
-      return
-    }
-    if (trimmedOwnerEmail && !REST_EMAIL_REGEX.test(trimmedOwnerEmail)) {
-      setRestError('Please enter a valid owner email address.')
-      return
-    }
-
-    setRestSaving(true)
-    setRestError(null)
-    try {
-      const res = await fetch('/api/restaurants', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          name: trimmedName,
-          cuisineType: trimmedCuisine,
-          logoUrl: restForm.logoUrl.trim() || undefined,
-          phone: trimmedPhone,
-          email: trimmedEmail || undefined,
-          address: trimmedAddress,
-          ownerName: trimmedOwnerName,
-          ownerEmail: trimmedOwnerEmail || undefined,
-          status: restForm.status,
-        }),
-      })
-      const json = await res.json()
-      if (!res.ok || !json.success) {
-        throw new Error(json.message || 'Failed to create restaurant')
-      }
-      await fetchRestaurants()
-      if (json.data?.id) {
-        setSelectedRestaurantId(json.data.id)
-      }
-      setRestForm(INITIAL_RESTAURANT_FORM)
-      setAddRestOpen(false)
-      setFeedback({
-        type: 'success',
-        message: json.message || `Restaurant "${json.data?.name || trimmedName}" saved!`,
-      })
-      setTimeout(() => setFeedback(null), 3500)
-    } catch (err: any) {
-      setRestError(err?.message || 'Failed to create restaurant')
-    } finally {
-      setRestSaving(false)
-    }
-  }
-
-  // Handle Edit Item Submit (0ms optimistic save with required recipe validation & rollback on failure)
   const handleUpdateItem = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!editingItem) return
@@ -1564,22 +1457,6 @@ export function MenuManagement() {
             <ExternalLink className="size-3.5" />
             Customer View
           </Button>
-
-          {/* Add Restaurant Button (Super Admin Only) */}
-          {isSuperAdmin && (
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => {
-                setRestError(null)
-                setAddRestOpen(true)
-              }}
-              className="gap-1.5 h-9 text-xs font-semibold cursor-pointer"
-            >
-              <Store className="size-4" />
-              Add Restaurant
-            </Button>
-          )}
 
           {/* Add Category Button */}
           <Button
@@ -2509,269 +2386,6 @@ export function MenuManagement() {
           </form>
         </DialogContent>
       </Dialog>
-
-      {/* ─── ADD RESTAURANT DIALOG (Super Admin Only) ───────────── */}
-      {isSuperAdmin && (
-        <Dialog
-          open={addRestOpen}
-          onOpenChange={(open) => {
-            setAddRestOpen(open)
-            if (!open) setRestError(null)
-          }}
-        >
-          <DialogContent className="w-[calc(100%-1.5rem)] max-w-lg sm:max-w-xl max-h-[90dvh] flex flex-col gap-0 overflow-hidden p-0">
-            <DialogHeader className="px-4 pt-5 pb-3 sm:px-6 sm:pt-6 border-b shrink-0">
-              <DialogTitle className="text-base sm:text-lg">Add New Restaurant</DialogTitle>
-              <DialogDescription className="text-xs sm:text-sm">
-                Enter the basic details to register a new restaurant on the platform.
-              </DialogDescription>
-            </DialogHeader>
-
-            <form onSubmit={handleCreateRestaurant} className="flex flex-col flex-1 min-h-0 overflow-hidden">
-              <div className="flex-1 overflow-y-auto px-4 py-4 sm:px-6 space-y-5">
-                {restError && (
-                  <div className="flex items-start gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
-                    <AlertCircle className="size-4 shrink-0 mt-0.5" />
-                    <span>{restError}</span>
-                  </div>
-                )}
-
-                {/* Restaurant Information */}
-                <div className="space-y-3.5">
-                  <h3 className="text-xs sm:text-sm font-semibold text-foreground">
-                    Restaurant Information
-                  </h3>
-
-                  <div className="space-y-1.5">
-                    <Label htmlFor="rest-name" className="text-xs font-medium">
-                      Restaurant Name *
-                    </Label>
-                    <Input
-                      id="rest-name"
-                      value={restForm.name}
-                      onChange={(e) => setRestForm((prev) => ({ ...prev, name: e.target.value }))}
-                      placeholder="e.g. Spice Garden"
-                      required
-                      className="h-9 text-sm"
-                    />
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <Label htmlFor="rest-cuisine" className="text-xs font-medium">
-                      Cuisine Type *
-                    </Label>
-                    <Input
-                      id="rest-cuisine"
-                      value={restForm.cuisineType}
-                      onChange={(e) => setRestForm((prev) => ({ ...prev, cuisineType: e.target.value }))}
-                      placeholder="e.g. North Indian, Chinese"
-                      required
-                      className="h-9 text-sm"
-                    />
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <Label className="text-xs font-medium">Restaurant Logo</Label>
-                    <input
-                      ref={restLogoInputRef}
-                      type="file"
-                      accept="image/png,image/jpeg,image/jpg,image/webp"
-                      onChange={handleRestLogoUpload}
-                      className="hidden"
-                    />
-                    {restForm.logoUrl ? (
-                      <div className="flex items-center justify-between gap-3 rounded-lg border border-border bg-muted/20 p-2.5">
-                        <div className="flex items-center gap-3 min-w-0">
-                          <img
-                            src={restForm.logoUrl}
-                            alt="Restaurant logo preview"
-                            className="size-12 rounded-md object-cover border shrink-0 bg-background"
-                          />
-                          <div className="min-w-0">
-                            <p className="text-xs font-medium truncate">
-                              {restLogoUploading ? 'Uploading logo...' : 'Logo uploaded'}
-                            </p>
-                            <p className="text-[11px] text-muted-foreground">PNG, JPG (optional)</p>
-                          </div>
-                        </div>
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          <Button
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            className="h-7 text-xs px-2.5"
-                            disabled={restLogoUploading}
-                            onClick={() => restLogoInputRef.current?.click()}
-                          >
-                            Change
-                          </Button>
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon"
-                            className="size-7 text-muted-foreground hover:text-destructive"
-                            disabled={restLogoUploading}
-                            onClick={() => setRestForm((prev) => ({ ...prev, logoUrl: '' }))}
-                            aria-label="Remove logo"
-                          >
-                            <X className="size-3.5" />
-                          </Button>
-                        </div>
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        disabled={restLogoUploading}
-                        onClick={() => restLogoInputRef.current?.click()}
-                        className="flex w-full flex-col items-center justify-center gap-1 rounded-lg border border-dashed border-border bg-muted/10 px-4 py-5 text-center transition-colors hover:bg-muted/30 hover:border-foreground/30 disabled:opacity-50"
-                      >
-                        {restLogoUploading ? (
-                          <Loader2 className="size-5 animate-spin text-muted-foreground" />
-                        ) : (
-                          <Upload className="size-5 text-muted-foreground" />
-                        )}
-                        <span className="text-xs font-medium text-foreground">
-                          {restLogoUploading ? 'Uploading Logo...' : 'Upload Restaurant Logo'}
-                        </span>
-                        <span className="text-[11px] text-muted-foreground">
-                          PNG, JPG (optional)
-                        </span>
-                      </button>
-                    )}
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <Label htmlFor="rest-phone" className="text-xs font-medium">
-                      Contact Number *
-                    </Label>
-                    <Input
-                      id="rest-phone"
-                      type="tel"
-                      value={restForm.phone}
-                      onChange={(e) => setRestForm((prev) => ({ ...prev, phone: e.target.value }))}
-                      placeholder="+91 XXXXX XXXXX"
-                      required
-                      className="h-9 text-sm"
-                    />
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <Label htmlFor="rest-email" className="text-xs font-medium">
-                      Official Email <span className="text-muted-foreground font-normal">(Optional)</span>
-                    </Label>
-                    <Input
-                      id="rest-email"
-                      type="email"
-                      value={restForm.email}
-                      onChange={(e) => setRestForm((prev) => ({ ...prev, email: e.target.value }))}
-                      placeholder="restaurant@example.com"
-                      className="h-9 text-sm"
-                    />
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <Label htmlFor="rest-address" className="text-xs font-medium">
-                      Address / Location *
-                    </Label>
-                    <Textarea
-                      id="rest-address"
-                      value={restForm.address}
-                      onChange={(e) => setRestForm((prev) => ({ ...prev, address: e.target.value }))}
-                      placeholder="Enter complete restaurant address"
-                      required
-                      rows={3}
-                      className="text-sm resize-none"
-                    />
-                  </div>
-                </div>
-
-                {/* Owner Details */}
-                <div className="space-y-3.5 border-t pt-4">
-                  <h3 className="text-xs sm:text-sm font-semibold text-foreground">
-                    Owner Details
-                  </h3>
-
-                  <div className="space-y-1.5">
-                    <Label htmlFor="rest-owner-name" className="text-xs font-medium">
-                      Owner Name *
-                    </Label>
-                    <Input
-                      id="rest-owner-name"
-                      value={restForm.ownerName}
-                      onChange={(e) => setRestForm((prev) => ({ ...prev, ownerName: e.target.value }))}
-                      placeholder="Enter owner name"
-                      required
-                      className="h-9 text-sm"
-                    />
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <Label htmlFor="rest-owner-email" className="text-xs font-medium">
-                      Owner Email <span className="text-muted-foreground font-normal">(Optional)</span>
-                    </Label>
-                    <Input
-                      id="rest-owner-email"
-                      type="email"
-                      value={restForm.ownerEmail}
-                      onChange={(e) => setRestForm((prev) => ({ ...prev, ownerEmail: e.target.value }))}
-                      placeholder="Enter owner's email"
-                      className="h-9 text-sm"
-                    />
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <Label htmlFor="rest-status" className="text-xs font-medium">
-                      Restaurant Status
-                    </Label>
-                    <select
-                      id="rest-status"
-                      value={restForm.status}
-                      onChange={(e) =>
-                        setRestForm((prev) => ({
-                          ...prev,
-                          status: e.target.value === 'inactive' ? 'inactive' : 'active',
-                        }))
-                      }
-                      className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-sm transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                    >
-                      <option value="active">Active</option>
-                      <option value="inactive">Inactive</option>
-                    </select>
-                  </div>
-                </div>
-              </div>
-
-              <DialogFooter className="mx-0 mb-0 px-4 py-3.5 sm:px-6 sm:py-4 border-t bg-muted/30 shrink-0 flex-col-reverse sm:flex-row sm:justify-end gap-2.5">
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={() => setAddRestOpen(false)}
-                  disabled={restSaving}
-                  className="w-full sm:w-auto"
-                >
-                  Cancel
-                </Button>
-                <Button
-                  type="submit"
-                  size="sm"
-                  disabled={restSaving || restLogoUploading}
-                  className="w-full sm:w-auto"
-                >
-                  {restSaving ? (
-                    <>
-                      <Loader2 className="size-3.5 animate-spin mr-1.5" />
-                      Saving...
-                    </>
-                  ) : (
-                    'Save Restaurant'
-                  )}
-                </Button>
-              </DialogFooter>
-            </form>
-          </DialogContent>
-        </Dialog>
-      )}
 
       {/* ─── ADD / MANAGE CATEGORY DIALOG ────────────────────────── */}
       <Dialog

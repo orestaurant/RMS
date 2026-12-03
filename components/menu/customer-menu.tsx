@@ -326,6 +326,7 @@ export function CustomerMenu() {
     customerName: string
     customerPhone: string
     partySize: number
+    preferredTable?: string
     status: string
     offeredTableId?: string
     offeredTableNumber?: string
@@ -340,6 +341,7 @@ export function CustomerMenu() {
   const [waitlistName, setWaitlistName] = useState<string>('')
   const [waitlistPhone, setWaitlistPhone] = useState<string>('')
   const [waitlistPartySize, setWaitlistPartySize] = useState<string>('2')
+  const [waitlistTableNumber, setWaitlistTableNumber] = useState<string>('')
   const [waitlistLoading, setWaitlistLoading] = useState<boolean>(false)
   const [waitlistError, setWaitlistError] = useState<string | null>(null)
 
@@ -1344,6 +1346,7 @@ export function CustomerMenu() {
           customerName: cleanName,
           customerPhone: waitlistPhone.trim(),
           partySize: Math.max(1, Math.min(100, Math.floor(Number(waitlistPartySize) || 2))),
+          preferredTable: waitlistTableNumber.trim() || undefined,
         }),
       })
       const json = await res.json()
@@ -1362,6 +1365,7 @@ export function CustomerMenu() {
         setWaitlistAvailableTables(json.data.availableTables)
       }
       setShowWaitlistForm(false)
+      setWaitlistTableNumber('')
       setTableSelectionError(null)
       if (typeof window !== 'undefined') {
         if (entry) localStorage.setItem('rms_waitlist_entry', JSON.stringify(entry))
@@ -1373,7 +1377,7 @@ export function CustomerMenu() {
     } finally {
       setWaitlistLoading(false)
     }
-  }, [waitlistName, waitlistPhone, waitlistPartySize, urlRestaurantId, activeRestaurant?.id, diningTables])
+  }, [waitlistName, waitlistPhone, waitlistPartySize, waitlistTableNumber, urlRestaurantId, activeRestaurant?.id, diningTables])
 
   const handleLeaveWaitlist = useCallback(async () => {
     if (!waitlistEntry?.id) return
@@ -1466,7 +1470,7 @@ export function CustomerMenu() {
               >
                 {isNotified
                   ? `Table ${waitlistEntry.offeredTableNumber} is ready for you!`
-                  : `You are #${waitlistPosition || 1} in the waiting list (${waitlistEntry.ticketNumber})`}
+                  : `You are #${waitlistPosition || 1} in the waiting list (${waitlistEntry.ticketNumber}${waitlistEntry.preferredTable ? ` · ${waitlistEntry.preferredTable}` : ''})`}
               </span>
             </div>
             <div className="flex items-center gap-2 shrink-0">
@@ -1516,9 +1520,9 @@ export function CustomerMenu() {
                 </span>
               </div>
               <div>
-                <span className="block text-muted-foreground">Available</span>
+                <span className="block text-muted-foreground">Waiting List</span>
                 <span className="font-extrabold text-foreground">
-                  {liveAvailableCount} ({waitlistTotal} waiting)
+                  {waitlistTotal} {waitlistTotal === 1 ? 'Person' : 'People'}
                 </span>
               </div>
             </div>
@@ -1566,6 +1570,12 @@ export function CustomerMenu() {
               className="h-8 text-[11px] rounded-lg bg-background"
             />
           </div>
+          <Input
+            placeholder="Table No. for waitlist (e.g. T2, Table 4)"
+            value={waitlistTableNumber}
+            onChange={(e) => setWaitlistTableNumber(e.target.value)}
+            className="h-8 text-[11px] rounded-lg bg-background"
+          />
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1">
               <span className="text-[10px] font-semibold text-muted-foreground">Guests:</span>
@@ -3081,26 +3091,28 @@ export function CustomerMenu() {
               )}
             </div>
 
-            <form onSubmit={handleSetTable} className="space-y-3 pt-1">
-              <Input
-                type="text"
-                placeholder="Or enter available table (e.g. T2, Table 4)"
-                value={manualTableInput}
-                onChange={(e) => {
-                  setManualTableInput(e.target.value)
-                  setTableSelectionError(null)
-                }}
-                autoFocus
-                className="text-center font-bold text-base h-11 rounded-xl"
-              />
-              <Button
-                type="submit"
-                disabled={!manualTableInput.trim()}
-                className="w-full h-11 rounded-xl font-bold cursor-pointer bg-emerald-600 hover:bg-emerald-700 text-white"
-              >
-                Confirm Available Table
-              </Button>
-            </form>
+            {!showWaitlistForm && (
+              <form onSubmit={handleSetTable} className="space-y-3 pt-1">
+                <Input
+                  type="text"
+                  placeholder="Or enter available table (e.g. T2, Table 4)"
+                  value={manualTableInput}
+                  onChange={(e) => {
+                    setManualTableInput(e.target.value)
+                    setTableSelectionError(null)
+                  }}
+                  autoFocus
+                  className="text-center font-bold text-base h-11 rounded-xl"
+                />
+                <Button
+                  type="submit"
+                  disabled={!manualTableInput.trim()}
+                  className="w-full h-11 rounded-xl font-bold cursor-pointer bg-emerald-600 hover:bg-emerald-700 text-white"
+                >
+                  Confirm Available Table
+                </Button>
+              </form>
+            )}
 
             <div className="relative my-2">
               <div className="absolute inset-0 flex items-center">
