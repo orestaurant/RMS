@@ -33,35 +33,246 @@ interface WaitlistEntry {
   partySize: number
   status: 'waiting' | 'notified' | 'seated' | 'cancelled'
   createdAt: string
+  offeredTableId?: string
+  offeredTableNumber?: string
+  notifiedAt?: string
 }
 
+interface TableTurnoverSlot {
+  id: string
+  capacity: number
+  status: string
+  remainingFreeMins: number
+}
+
+const DEFAULT_AVG_TURN_MINS = 30
 const WAITLIST_CACHE_TTL_MS = 5_000
-const waitlistCache = new Map<string, { entries: WaitlistEntry[]; expiresAt: number }>()
+const waitlistCache = new Map<
+  string,
+  {
+    entries: WaitlistEntry[]
+    tables: TableTurnoverSlot[]
+    avgTurnMinutes: number
+    availableTables: number
+    totalTables: number
+    expiresAt: number
+  }
+>()
 
 async function resolveWaitlistRestaurant(restaurantId?: string | null) {
   if (restaurantId && restaurantId.trim()) {
     return prisma.restaurant.findFirst({
       where: { id: restaurantId.trim(), deletedAt: null },
-      select: { id: true, metadata: true },
+      select: { id: true, organizationId: true, metadata: true },
     })
   }
   return prisma.restaurant.findFirst({
     where: { deletedAt: null, status: 'active' },
-    select: { id: true, metadata: true },
+    select: { id: true, organizationId: true, metadata: true },
     orderBy: { createdAt: 'asc' },
   })
 }
 
-function buildWaitlistSummary(entries: WaitlistEntry[], entryId?: string | null) {
+async function computeRestaurantTurnoverSnapshot(restaurantId: string, organizationId?: string) {
+  const now = Date.now()
+  const sessionCutoff = new Date(now - 12 * 60 * 60 * 1000)
+
+  const [rawTables, recentBilled] = await Promise.all([
+    prisma.restaurantTable.findMany({
+      where: {
+        ...(organizationId ? { OR: [{ restaurantId }, { organizationId }] } : { restaurantId }),
+        deletedAt: null,
+      },
+      select: {
+        id: true,
+        capacity: true,
+        status: true,
+        metadata: true,
+        orders: {
+          where: {
+            deletedAt: null,
+            isBilled: false,
+            status: { in: [...ACTIVE_ORDER_DB_STATUSES] as any[] },
+            paymentStatus: { notIn: ['refunded', 'cancelled'] as any[] },
+            createdAt: { gte: sessionCutoff },
+          },
+          orderBy: { createdAt: 'desc' },
+          take: 1,
+          select: { createdAt: true },
+        },
+      },
+    }),
+    prisma.order.findMany({
+      where: {
+        restaurantId,
+        deletedAt: null,
+        orderType: 'dine_in',
+        isBilled: true,
+        createdAt: { gte: sessionCutoff },
+      },
+      orderBy: { updatedAt: 'desc' },
+      take: 20,
+      select: { createdAt: true, updatedAt: true },
+    }),
+  ])
+
+  // Compute average dining duration from today's billed dine-in orders (fallback 30 mins)
+  let avgTurnMinutes = DEFAULT_AVG_TURN_MINS
+  const durations = recentBilled
+    .map((o) => (o.updatedAt.getTime() - o.createdAt.getTime()) / 60_000)
+    .filter((mins) => mins >= 10 && mins <= 120)
+  if (durations.length >= 3) {
+    const avg = durations.reduce((acc, v) => acc + v, 0) / durations.length
+    avgTurnMinutes = Math.max(20, Math.min(60, Math.round(avg / 5) * 5))
+  }
+
+  let availableTables = 0
+  const tables: TableTurnoverSlot[] = rawTables.map((t, idx) => {
+    const meta = (t.metadata as Record<string, any>) || {}
+    const baseStatus = getEffectiveTableStatus(t.status, meta)
+    const activeOrder = t.orders[0]
+    const effectiveStatus = baseStatus === 'available' && activeOrder ? 'occupied' : baseStatus
+
+    let remainingFreeMins = avgTurnMinutes
+    if (effectiveStatus === 'available') {
+      availableTables += 1
+      remainingFreeMins = 0
+    } else if (effectiveStatus === 'cleaning') {
+      remainingFreeMins = 5
+    } else if (activeOrder?.createdAt) {
+      const elapsedMins = Math.max(0, (now - activeOrder.createdAt.getTime()) / 60_000)
+      remainingFreeMins = Math.max(5, Math.round(avgTurnMinutes - elapsedMins))
+    } else {
+      // Stagger manually-occupied tables so simultaneous turnover isn't assumed
+      const step = Math.max(5, Math.round(avgTurnMinutes / Math.max(1, rawTables.length)))
+      remainingFreeMins = Math.max(5, avgTurnMinutes - ((idx * step) % avgTurnMinutes))
+    }
+
+    return {
+      id: t.id,
+      capacity: t.capacity || 4,
+      status: effectiveStatus,
+      remainingFreeMins,
+    }
+  })
+
+  return {
+    tables,
+    avgTurnMinutes,
+    availableTables,
+    totalTables: tables.length,
+  }
+}
+
+function buildWaitlistSummary(
+  entries: WaitlistEntry[],
+  snapshot: {
+    tables: TableTurnoverSlot[]
+    avgTurnMinutes: number
+    availableTables: number
+    totalTables: number
+  },
+  entryId?: string | null,
+  partySizeFallback = 2
+) {
   const queue = entries.filter((e) => e.status === 'waiting' || e.status === 'notified')
   const idx = entryId ? queue.findIndex((e) => e.id === entryId) : -1
   const entry = idx >= 0 ? queue[idx] : null
   const position = idx >= 0 ? idx + 1 : null
+
+  if (entry?.status === 'notified') {
+    return {
+      entry,
+      position,
+      totalWaiting: queue.length,
+      availableTables: snapshot.availableTables,
+      totalTables: snapshot.totalTables,
+      avgTurnMinutes: snapshot.avgTurnMinutes,
+      estimatedWaitMinutes: 0,
+      estimatedWaitMaxMinutes: 5,
+      estimatedWaitLabel: 'Table ready now',
+    }
+  }
+
+  const targetPartySize = entry?.partySize || partySizeFallback
+  const targetAheadCount = idx >= 0 ? idx : queue.length
+  const eligible = snapshot.tables.filter((t) => t.capacity >= targetPartySize)
+  const pool = eligible.length > 0 ? eligible : snapshot.tables
+
+  let minRaw = DEFAULT_AVG_TURN_MINS
+  if (pool.length > 0) {
+    // Min-slot simulation: each queued party takes the earliest-freeing table
+    const nextFree = pool.map((t) => t.remainingFreeMins)
+    for (let i = 0; i <= targetAheadCount; i++) {
+      let minIdx = 0
+      for (let j = 1; j < nextFree.length; j++) {
+        if (nextFree[j] < nextFree[minIdx]) minIdx = j
+      }
+      if (i === targetAheadCount) {
+        minRaw = nextFree[minIdx]
+      } else {
+        nextFree[minIdx] += snapshot.avgTurnMinutes
+      }
+    }
+  } else {
+    minRaw = (targetAheadCount + 1) * 10
+  }
+
+  const roundTo5 = (v: number) => Math.max(5, Math.round(v / 5) * 5)
+  const estimatedWaitMinutes = minRaw <= 0 ? 0 : roundTo5(minRaw)
+  const estimatedWaitMaxMinutes = Math.max(
+    estimatedWaitMinutes + 15,
+    roundTo5(minRaw + snapshot.avgTurnMinutes)
+  )
+
   return {
     entry,
     position,
     totalWaiting: queue.length,
-    estimatedWaitMinutes: position ? position * 10 : queue.length * 10 + 10,
+    availableTables: snapshot.availableTables,
+    totalTables: snapshot.totalTables,
+    avgTurnMinutes: snapshot.avgTurnMinutes,
+    estimatedWaitMinutes,
+    estimatedWaitMaxMinutes,
+    estimatedWaitLabel: `${estimatedWaitMinutes}–${estimatedWaitMaxMinutes} minutes`,
+  }
+}
+
+async function offerTableToNextWaitlistEntry(
+  restaurantId: string | null | undefined,
+  tableId: string,
+  tableNumber: string,
+  tableCapacity: number
+) {
+  if (!restaurantId) return
+  try {
+    const restaurant = await prisma.restaurant.findFirst({
+      where: { id: restaurantId, deletedAt: null },
+      select: { id: true, metadata: true },
+    })
+    if (!restaurant) return
+    const meta = (restaurant.metadata as Record<string, any>) || {}
+    const list: WaitlistEntry[] = Array.isArray(meta.waitlist) ? [...meta.waitlist] : []
+    // Pick first waiting entry fitting table capacity, else oldest waiting entry
+    let matchIdx = list.findIndex((e) => e.status === 'waiting' && e.partySize <= tableCapacity)
+    if (matchIdx < 0) matchIdx = list.findIndex((e) => e.status === 'waiting')
+    if (matchIdx < 0) return
+
+    list[matchIdx] = {
+      ...list[matchIdx],
+      status: 'notified',
+      offeredTableId: tableId,
+      offeredTableNumber: tableNumber,
+      notifiedAt: new Date().toISOString(),
+    }
+
+    await prisma.restaurant.update({
+      where: { id: restaurant.id },
+      data: { metadata: { ...meta, waitlist: list } as any },
+    })
+    waitlistCache.delete(restaurant.id)
+  } catch (err) {
+    console.warn('Could not auto-offer freed table to waitlist:', err)
   }
 }
 
@@ -70,10 +281,16 @@ export async function GET(request: NextRequest) {
     if (request.nextUrl.searchParams.get('waitlist') === '1') {
       const reqRestId = request.nextUrl.searchParams.get('restaurantId')
       const entryId = request.nextUrl.searchParams.get('entryId')
+      const partySize = Math.max(1, Math.min(100, Math.floor(Number(request.nextUrl.searchParams.get('partySize')) || 2)))
       if (reqRestId) {
         const hit = waitlistCache.get(reqRestId)
         if (hit && hit.expiresAt > Date.now()) {
-          return NextResponse.json(successResponse({ restaurantId: reqRestId, ...buildWaitlistSummary(hit.entries, entryId) }))
+          return NextResponse.json(
+            successResponse({
+              restaurantId: reqRestId,
+              ...buildWaitlistSummary(hit.entries, hit, entryId, partySize),
+            })
+          )
         }
       }
       const restaurant = await resolveWaitlistRestaurant(reqRestId)
@@ -82,8 +299,18 @@ export async function GET(request: NextRequest) {
       }
       const meta = (restaurant.metadata as Record<string, any>) || {}
       const rawEntries: WaitlistEntry[] = Array.isArray(meta.waitlist) ? meta.waitlist : []
-      waitlistCache.set(restaurant.id, { entries: rawEntries, expiresAt: Date.now() + WAITLIST_CACHE_TTL_MS })
-      return NextResponse.json(successResponse({ restaurantId: restaurant.id, ...buildWaitlistSummary(rawEntries, entryId) }))
+      const snapshot = await computeRestaurantTurnoverSnapshot(restaurant.id, restaurant.organizationId)
+      waitlistCache.set(restaurant.id, {
+        entries: rawEntries,
+        ...snapshot,
+        expiresAt: Date.now() + WAITLIST_CACHE_TTL_MS,
+      })
+      return NextResponse.json(
+        successResponse({
+          restaurantId: restaurant.id,
+          ...buildWaitlistSummary(rawEntries, snapshot, entryId, partySize),
+        })
+      )
     }
     const requestedBranchId = request.nextUrl.searchParams.get('branchId')
     const requestedRestaurantId = request.nextUrl.searchParams.get('restaurantId')
@@ -387,6 +614,38 @@ export async function POST(request: NextRequest) {
   try {
     const body = await request.json()
 
+    if (body?.waitlistAction === 'claim') {
+      const entryId = String(body.entryId || '').trim()
+      const reqRestId = typeof body.restaurantId === 'string' ? body.restaurantId : null
+      if (!entryId) {
+        return NextResponse.json(errorResponse('Waitlist entry ID is required', 'VALIDATION_ERROR'), { status: 400 })
+      }
+      const restaurant = await resolveWaitlistRestaurant(reqRestId)
+      if (!restaurant) {
+        return NextResponse.json(errorResponse('Restaurant not found', 'NOT_FOUND'), { status: 404 })
+      }
+      const meta = (restaurant.metadata as Record<string, any>) || {}
+      const existingList: WaitlistEntry[] = Array.isArray(meta.waitlist) ? [...meta.waitlist] : []
+      const updatedWaitlist = existingList.map((e) =>
+        e.id === entryId ? { ...e, status: 'seated' as const } : e
+      )
+      const [, snapshot] = await Promise.all([
+        prisma.restaurant.update({
+          where: { id: restaurant.id },
+          data: { metadata: { ...meta, waitlist: updatedWaitlist } as any },
+        }),
+        computeRestaurantTurnoverSnapshot(restaurant.id, restaurant.organizationId),
+      ])
+      waitlistCache.set(restaurant.id, {
+        entries: updatedWaitlist,
+        ...snapshot,
+        expiresAt: Date.now() + WAITLIST_CACHE_TTL_MS,
+      })
+      return NextResponse.json(
+        successResponse({ restaurantId: restaurant.id, ...buildWaitlistSummary(updatedWaitlist, snapshot, null) })
+      )
+    }
+
     if (body?.waitlistAction === 'join') {
       const customerName = String(body.customerName || '').trim().slice(0, 80)
       const customerPhone = String(body.customerPhone || '').trim().slice(0, 20)
@@ -408,8 +667,18 @@ export async function POST(request: NextRequest) {
           e.customerName.toLowerCase() === customerName.toLowerCase()
       )
       if (duplicate) {
-        waitlistCache.set(restaurant.id, { entries: existingList, expiresAt: Date.now() + WAITLIST_CACHE_TTL_MS })
-        return NextResponse.json(successResponse({ restaurantId: restaurant.id, ...buildWaitlistSummary(existingList, duplicate.id) }))
+        const snapshot = await computeRestaurantTurnoverSnapshot(restaurant.id, restaurant.organizationId)
+        waitlistCache.set(restaurant.id, {
+          entries: existingList,
+          ...snapshot,
+          expiresAt: Date.now() + WAITLIST_CACHE_TTL_MS,
+        })
+        return NextResponse.json(
+          successResponse({
+            restaurantId: restaurant.id,
+            ...buildWaitlistSummary(existingList, snapshot, duplicate.id, duplicate.partySize),
+          })
+        )
       }
       const nextSeq = (Number(meta.waitlistSeq) || activeQueue.length) + 1
       const newEntry: WaitlistEntry = {
@@ -423,12 +692,24 @@ export async function POST(request: NextRequest) {
         createdAt: new Date().toISOString(),
       }
       const updatedWaitlist = [...existingList.slice(-99), newEntry]
-      await prisma.restaurant.update({
-        where: { id: restaurant.id },
-        data: { metadata: { ...meta, waitlistSeq: nextSeq, waitlist: updatedWaitlist } as any },
+      const [, snapshot] = await Promise.all([
+        prisma.restaurant.update({
+          where: { id: restaurant.id },
+          data: { metadata: { ...meta, waitlistSeq: nextSeq, waitlist: updatedWaitlist } as any },
+        }),
+        computeRestaurantTurnoverSnapshot(restaurant.id, restaurant.organizationId),
+      ])
+      waitlistCache.set(restaurant.id, {
+        entries: updatedWaitlist,
+        ...snapshot,
+        expiresAt: Date.now() + WAITLIST_CACHE_TTL_MS,
       })
-      waitlistCache.set(restaurant.id, { entries: updatedWaitlist, expiresAt: Date.now() + WAITLIST_CACHE_TTL_MS })
-      return NextResponse.json(successResponse({ restaurantId: restaurant.id, ...buildWaitlistSummary(updatedWaitlist, newEntry.id) }))
+      return NextResponse.json(
+        successResponse({
+          restaurantId: restaurant.id,
+          ...buildWaitlistSummary(updatedWaitlist, snapshot, newEntry.id, partySize),
+        })
+      )
     }
 
     const authContext = getMockAuthContext()
@@ -579,6 +860,17 @@ export async function PATCH(request: NextRequest) {
       },
     })
 
+    if (status === 'available') {
+      await offerTableToNextWaitlistEntry(
+        updated.restaurantId,
+        updated.id,
+        updated.tableNumber,
+        updated.capacity || 4
+      )
+    } else {
+      waitlistCache.delete(updated.restaurantId)
+    }
+
     invalidatePOSTablesCache()
     invalidateDashboardStatsCache(updated.branchId)
     return NextResponse.json(successResponse(updated, 'Table updated successfully'), {
@@ -613,12 +905,21 @@ export async function DELETE(request: NextRequest) {
       const updatedWaitlist = existingList.map((e) =>
         e.id === entryId ? { ...e, status: 'cancelled' as const } : e
       )
-      await prisma.restaurant.update({
-        where: { id: restaurant.id },
-        data: { metadata: { ...meta, waitlist: updatedWaitlist } as any },
+      const [, snapshot] = await Promise.all([
+        prisma.restaurant.update({
+          where: { id: restaurant.id },
+          data: { metadata: { ...meta, waitlist: updatedWaitlist } as any },
+        }),
+        computeRestaurantTurnoverSnapshot(restaurant.id, restaurant.organizationId),
+      ])
+      waitlistCache.set(restaurant.id, {
+        entries: updatedWaitlist,
+        ...snapshot,
+        expiresAt: Date.now() + WAITLIST_CACHE_TTL_MS,
       })
-      waitlistCache.set(restaurant.id, { entries: updatedWaitlist, expiresAt: Date.now() + WAITLIST_CACHE_TTL_MS })
-      return NextResponse.json(successResponse({ restaurantId: restaurant.id, ...buildWaitlistSummary(updatedWaitlist, null) }))
+      return NextResponse.json(
+        successResponse({ restaurantId: restaurant.id, ...buildWaitlistSummary(updatedWaitlist, snapshot, null) })
+      )
     }
 
     let id = searchParams.get('id')

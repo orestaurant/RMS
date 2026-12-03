@@ -7,6 +7,8 @@ export const revalidate = 0
 let restaurantsListCache: { data: any[]; expiresAt: number } | null = null
 const RESTAURANTS_CACHE_TTL_MS = 30_000
 
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+
 function toSlug(name: string): string {
   const base = name
     .toLowerCase()
@@ -198,6 +200,27 @@ export async function POST(request: NextRequest) {
       }
     }
 
+    const rawEmail = typeof body?.email === 'string' ? body.email.trim().toLowerCase() : ''
+    if (rawEmail && !EMAIL_REGEX.test(rawEmail)) {
+      return NextResponse.json(
+        { success: false, message: 'Please enter a valid official email address' },
+        { status: 400 }
+      )
+    }
+
+    const rawOwnerEmail = typeof body?.ownerEmail === 'string' ? body.ownerEmail.trim().toLowerCase() : ''
+    if (rawOwnerEmail && !EMAIL_REGEX.test(rawOwnerEmail)) {
+      return NextResponse.json(
+        { success: false, message: 'Please enter a valid owner email address' },
+        { status: 400 }
+      )
+    }
+
+    const rawOwnerName = typeof body?.ownerName === 'string' ? body.ownerName.trim() : ''
+    const rawPhone = typeof body?.phone === 'string' ? body.phone.trim() : ''
+    const rawLogoUrl = typeof body?.logoUrl === 'string' ? body.logoUrl.trim() : ''
+    const normalizedStatus = body?.status === 'inactive' ? 'inactive' : 'active'
+
     const baseSlug = toSlug(name)
     const slugConflict = await prisma.restaurant.findFirst({
       where: { organizationId: org.id, slug: baseSlug },
@@ -207,16 +230,26 @@ export async function POST(request: NextRequest) {
       ? `${baseSlug}-${Date.now().toString(36).slice(-4)}`
       : baseSlug
 
+    const metadata: Record<string, string> = {}
+    if (rawOwnerName) metadata.ownerName = rawOwnerName
+    if (rawOwnerEmail) metadata.ownerEmail = rawOwnerEmail
+
     const created = await prisma.restaurant.create({
       data: {
         organizationId: org.id,
         name,
         slug: uniqueSlug,
         cuisineType: body?.cuisineType ? String(body.cuisineType).trim() : null,
+        logoUrl: rawLogoUrl || null,
+        phone: rawPhone || null,
+        email: rawEmail || null,
         address: body?.address ? String(body.address).trim() : null,
-        status: 'active',
+        status: normalizedStatus,
+        metadata,
       },
     })
+
+    restaurantsListCache = null
 
     return NextResponse.json({
       success: true,

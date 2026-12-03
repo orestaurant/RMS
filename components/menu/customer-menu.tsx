@@ -327,10 +327,15 @@ export function CustomerMenu() {
     customerPhone: string
     partySize: number
     status: string
+    offeredTableId?: string
+    offeredTableNumber?: string
+    notifiedAt?: string
   } | null>(null)
   const [waitlistPosition, setWaitlistPosition] = useState<number | null>(null)
   const [waitlistTotal, setWaitlistTotal] = useState<number>(0)
-  const [waitlistEtaMins, setWaitlistEtaMins] = useState<number>(10)
+  const [waitlistEtaMins, setWaitlistEtaMins] = useState<number>(30)
+  const [waitlistEtaLabel, setWaitlistEtaLabel] = useState<string>('30–60 minutes')
+  const [waitlistAvailableTables, setWaitlistAvailableTables] = useState<number | null>(null)
   const [showWaitlistForm, setShowWaitlistForm] = useState<boolean>(false)
   const [waitlistName, setWaitlistName] = useState<string>('')
   const [waitlistPhone, setWaitlistPhone] = useState<string>('')
@@ -1270,12 +1275,20 @@ export function CustomerMenu() {
         const params = new URLSearchParams({ waitlist: '1' })
         if (targetRestId) params.set('restaurantId', targetRestId)
         if (activeEntryId) params.set('entryId', activeEntryId)
+        const partyNum = waitlistEntry?.partySize || Math.max(1, Math.min(100, Math.floor(Number(waitlistPartySize) || 2)))
+        params.set('partySize', String(partyNum))
         const res = await fetch(`/api/tables?${params.toString()}`, { cache: 'no-store' })
         if (!res.ok) return
         const json = await res.json()
         if (!json?.success || !json.data) return
         setWaitlistTotal(Number(json.data.totalWaiting || 0))
-        setWaitlistEtaMins(Number(json.data.estimatedWaitMinutes || 10))
+        setWaitlistEtaMins(Number(json.data.estimatedWaitMinutes ?? 30))
+        if (json.data.estimatedWaitLabel) {
+          setWaitlistEtaLabel(String(json.data.estimatedWaitLabel))
+        }
+        if (typeof json.data.availableTables === 'number') {
+          setWaitlistAvailableTables(json.data.availableTables)
+        }
         setWaitlistPosition(json.data.position ?? null)
         if (activeEntryId && !json.data.entry) {
           setWaitlistEntry(null)
@@ -1290,7 +1303,7 @@ export function CustomerMenu() {
         // silent
       }
     },
-    [waitlistEntry?.id, waitlistEntry?.restaurantId, urlRestaurantId, activeRestaurant?.id, diningTables]
+    [waitlistEntry?.id, waitlistEntry?.restaurantId, waitlistEntry?.partySize, waitlistPartySize, urlRestaurantId, activeRestaurant?.id, diningTables]
   )
 
   useEffect(() => {
@@ -1298,6 +1311,18 @@ export function CustomerMenu() {
       fetchWaitlistStatus()
     }
   }, [showTableModal, showCartTablePicker, isCartOpen, waitlistEntry?.id, fetchWaitlistStatus])
+
+  // Auto-poll waitlist position, ETA, and offered table notifications while active
+  useEffect(() => {
+    if (!waitlistEntry?.id) return
+    const timer = setInterval(() => {
+      fetchWaitlistStatus()
+      if (showTableModal || showCartTablePicker) {
+        loadLiveTables(true)
+      }
+    }, 10_000)
+    return () => clearInterval(timer)
+  }, [waitlistEntry?.id, showTableModal, showCartTablePicker, fetchWaitlistStatus, loadLiveTables])
 
   const handleJoinWaitlist = useCallback(async () => {
     const cleanName = waitlistName.trim()
@@ -1329,8 +1354,15 @@ export function CustomerMenu() {
       setWaitlistEntry(entry)
       setWaitlistPosition(json.data?.position ?? 1)
       setWaitlistTotal(Number(json.data?.totalWaiting || 1))
-      setWaitlistEtaMins(Number(json.data?.estimatedWaitMinutes || 10))
+      setWaitlistEtaMins(Number(json.data?.estimatedWaitMinutes ?? 30))
+      if (json.data?.estimatedWaitLabel) {
+        setWaitlistEtaLabel(String(json.data.estimatedWaitLabel))
+      }
+      if (typeof json.data?.availableTables === 'number') {
+        setWaitlistAvailableTables(json.data.availableTables)
+      }
       setShowWaitlistForm(false)
+      setTableSelectionError(null)
       if (typeof window !== 'undefined') {
         if (entry) localStorage.setItem('rms_waitlist_entry', JSON.stringify(entry))
         localStorage.setItem('rms_customer_name', cleanName)
@@ -1366,20 +1398,78 @@ export function CustomerMenu() {
     }
   }, [waitlistEntry])
 
+  const handleClaimOfferedTable = useCallback(async () => {
+    if (!waitlistEntry?.id || !waitlistEntry.offeredTableNumber) return
+    const offeredNumber = waitlistEntry.offeredTableNumber
+    const offeredId = waitlistEntry.offeredTableId
+    setWaitlistLoading(true)
+    setWaitlistError(null)
+    try {
+      await fetch('/api/tables', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          waitlistAction: 'claim',
+          entryId: waitlistEntry.id,
+          restaurantId: waitlistEntry.restaurantId,
+        }),
+      })
+      setWaitlistEntry(null)
+      setWaitlistPosition(null)
+      if (typeof window !== 'undefined') localStorage.removeItem('rms_waitlist_entry')
+      await loadLiveTables(true)
+      setTableNumber(offeredNumber)
+      setManualTableInput(offeredNumber)
+      if (offeredId) setSelectedTableId(offeredId)
+      setOrderMode('dine_in')
+      setTableSelectionError(null)
+      setShowTableModal(false)
+      setShowCartTablePicker(false)
+    } catch (err: any) {
+      setWaitlistError(err?.message || 'Could not claim offered table')
+    } finally {
+      setWaitlistLoading(false)
+    }
+  }, [waitlistEntry, loadLiveTables])
+
   const renderWaitlistSection = () => {
     const allTablesBooked = diningTables.length > 0 && availableDiningTables.length === 0
+    const liveAvailableCount =
+      diningTables.length > 0 ? availableDiningTables.length : (waitlistAvailableTables ?? 0)
 
     if (waitlistEntry) {
+      const isNotified = waitlistEntry.status === 'notified' && Boolean(waitlistEntry.offeredTableNumber)
       return (
-        <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-2.5 space-y-1.5 text-left">
+        <div
+          className={cn(
+            'rounded-xl border p-3 space-y-2 text-left',
+            isNotified
+              ? 'border-emerald-500/50 bg-emerald-500/10'
+              : 'border-amber-500/40 bg-amber-500/10'
+          )}
+        >
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 min-w-0">
-              <span className="inline-flex size-2 rounded-full bg-amber-500 animate-pulse shrink-0" />
-              <span className="text-[11px] font-extrabold text-amber-800 dark:text-amber-300 truncate">
-                Waitlist {waitlistEntry.ticketNumber} · #{waitlistPosition || 1} in queue
+              <span
+                className={cn(
+                  'inline-flex size-2 rounded-full animate-pulse shrink-0',
+                  isNotified ? 'bg-emerald-500' : 'bg-amber-500'
+                )}
+              />
+              <span
+                className={cn(
+                  'text-[11px] font-extrabold truncate',
+                  isNotified
+                    ? 'text-emerald-800 dark:text-emerald-300'
+                    : 'text-amber-800 dark:text-amber-300'
+                )}
+              >
+                {isNotified
+                  ? `Table ${waitlistEntry.offeredTableNumber} is ready for you!`
+                  : `You are #${waitlistPosition || 1} in the waiting list (${waitlistEntry.ticketNumber})`}
               </span>
             </div>
-            <div className="flex items-center gap-1.5 shrink-0">
+            <div className="flex items-center gap-2 shrink-0">
               <button
                 type="button"
                 onClick={() => fetchWaitlistStatus()}
@@ -1397,11 +1487,48 @@ export function CustomerMenu() {
               </button>
             </div>
           </div>
-          <p className="text-[10px] text-muted-foreground">
-            {waitlistEntry.customerName} · {waitlistEntry.partySize} guests · Est. wait ~{waitlistEtaMins} mins
-          </p>
+
+          {isNotified ? (
+            <div className="flex items-center justify-between gap-2 pt-0.5">
+              <p className="text-[10px] text-emerald-700 dark:text-emerald-300 font-medium">
+                {waitlistEntry.customerName} · {waitlistEntry.partySize} guests · Tap to seat now
+              </p>
+              <Button
+                type="button"
+                size="sm"
+                disabled={waitlistLoading}
+                onClick={handleClaimOfferedTable}
+                className="h-7 px-3 rounded-lg text-[11px] font-extrabold bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer shrink-0"
+              >
+                {waitlistLoading ? 'Booking...' : `Select Table ${waitlistEntry.offeredTableNumber}`}
+              </Button>
+            </div>
+          ) : (
+            <div className="grid grid-cols-3 gap-1.5 rounded-lg bg-background/70 border border-border/50 px-2 py-1.5 text-[10px]">
+              <div>
+                <span className="block text-muted-foreground">Position</span>
+                <span className="font-extrabold text-foreground">#{waitlistPosition || 1}</span>
+              </div>
+              <div>
+                <span className="block text-muted-foreground">Est. Wait</span>
+                <span className="font-extrabold text-foreground">
+                  {waitlistEtaLabel || `~${waitlistEtaMins} mins`}
+                </span>
+              </div>
+              <div>
+                <span className="block text-muted-foreground">Available</span>
+                <span className="font-extrabold text-foreground">
+                  {liveAvailableCount} ({waitlistTotal} waiting)
+                </span>
+              </div>
+            </div>
+          )}
         </div>
       )
+    }
+
+    if (!allTablesBooked && !showWaitlistForm && !tableSelectionError) {
+      return null
     }
 
     if (showWaitlistForm) {
@@ -1495,8 +1622,8 @@ export function CustomerMenu() {
           </p>
           <p className="text-[10px] text-muted-foreground truncate">
             {waitlistTotal > 0
-              ? `${waitlistTotal} in waitlist · Est. ~${waitlistEtaMins} mins`
-              : 'Add yourself to the waiting queue'}
+              ? `${waitlistTotal} waiting · Available: ${liveAvailableCount} · Est. ${waitlistEtaLabel || `~${waitlistEtaMins} mins`}`
+              : `Available Tables: ${liveAvailableCount} · Auto-calculates wait time`}
           </p>
         </div>
         <Button
@@ -2781,14 +2908,14 @@ export function CustomerMenu() {
       {/* 3. DINE-IN TABLE SELECTION / EDIT MODAL */}
       {showTableModal && (
         <div
-          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 animate-in fade-in"
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 backdrop-blur-sm p-3 sm:p-4 overflow-y-auto animate-in fade-in"
           onClick={(e) => {
             if (e.target === e.currentTarget) {
               setShowTableModal(false)
             }
           }}
         >
-          <div className="relative w-full max-w-sm bg-card border border-border shadow-2xl rounded-3xl p-6 text-center space-y-4">
+          <div className="relative w-full max-w-sm max-h-[90dvh] overflow-y-auto bg-card border border-border shadow-2xl rounded-3xl p-5 sm:p-6 text-center space-y-3.5 my-auto">
             <div className="flex justify-end absolute top-4 right-4">
               <Button
                 variant="ghost"
@@ -2810,9 +2937,24 @@ export function CustomerMenu() {
             </div>
 
             {tableSelectionError && (
-              <div className="p-2.5 rounded-xl bg-destructive/10 border border-destructive/25 text-destructive text-xs font-semibold flex items-start gap-2 text-left">
-                <AlertCircle className="size-4 shrink-0 mt-0.5" />
-                <span>{tableSelectionError}</span>
+              <div className="p-2.5 rounded-xl bg-destructive/10 border border-destructive/25 text-destructive text-xs font-semibold flex items-center justify-between gap-2 text-left">
+                <div className="flex items-start gap-2 min-w-0">
+                  <AlertCircle className="size-4 shrink-0 mt-0.5" />
+                  <span className="leading-snug">{tableSelectionError}</span>
+                </div>
+                {!waitlistEntry && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={() => {
+                      setWaitlistError(null)
+                      setShowWaitlistForm(true)
+                    }}
+                    className="h-7 px-2.5 rounded-lg text-[11px] font-bold bg-amber-500 hover:bg-amber-600 text-white cursor-pointer shrink-0"
+                  >
+                    Add to Waitlist
+                  </Button>
+                )}
               </div>
             )}
 
@@ -2837,7 +2979,12 @@ export function CustomerMenu() {
                   Checking live table availability...
                 </div>
               ) : diningTables.length > 0 ? (
-                <div className="grid grid-cols-2 gap-2 max-h-56 overflow-y-auto pr-0.5">
+                <div
+                  className={cn(
+                    'grid grid-cols-2 gap-2 overflow-y-auto pr-0.5',
+                    showWaitlistForm || waitlistEntry ? 'max-h-40' : 'max-h-52'
+                  )}
+                >
                   {diningTables.map((t) => {
                     const isAvailable = isTableAvailableStatus(t.status)
                     const isSelected =
@@ -4487,9 +4634,24 @@ export function CustomerMenu() {
                     </div>
 
                     {tableSelectionError && (
-                      <p className="text-[11px] text-destructive font-medium px-0.5">
-                        {tableSelectionError}
-                      </p>
+                      <div className="flex items-center justify-between gap-2 rounded-lg bg-destructive/10 border border-destructive/25 px-2.5 py-1.5">
+                        <p className="text-[11px] text-destructive font-medium leading-snug">
+                          {tableSelectionError}
+                        </p>
+                        {!waitlistEntry && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            onClick={() => {
+                              setWaitlistError(null)
+                              setShowWaitlistForm(true)
+                            }}
+                            className="h-6 px-2 rounded-md text-[10px] font-bold bg-amber-500 hover:bg-amber-600 text-white cursor-pointer shrink-0"
+                          >
+                            Add to Waitlist
+                          </Button>
+                        )}
+                      </div>
                     )}
 
                     {tablesLoading && diningTables.length === 0 ? (
