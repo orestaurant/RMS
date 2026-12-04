@@ -388,8 +388,13 @@ export function CustomerMenu() {
   const lastSyncedCustomerIdRef = useRef<string | null>(null)
   const waitlistEntryRef = useRef(waitlistEntry)
   waitlistEntryRef.current = waitlistEntry
+  const tableNumberRef = useRef(tableNumber)
+  tableNumberRef.current = tableNumber
+  const showWaitlistFormRef = useRef(showWaitlistForm)
+  showWaitlistFormRef.current = showWaitlistForm
   const customerAuthIdRef = useRef<string | null>(null)
   const lastNotifiedAssignmentKeyRef = useRef<string | null>(null)
+  const appliedAssignmentKeyRef = useRef<string | null>(null)
   const autoClaimedLegacyIdsRef = useRef<Set<string>>(new Set())
   const lastAppliedUrlTableRef = useRef<string | null>(null)
   const initializedTableFromStorageRef = useRef<boolean>(false)
@@ -1600,6 +1605,15 @@ export function CustomerMenu() {
         entry.notificationMessage ||
         `Your table is now available! ${tableLabel} assigned to you.`
 
+      const assignmentKey = `${entry.id}:${assignedNum}`
+      let alreadyNotified = lastNotifiedAssignmentKeyRef.current === assignmentKey
+      if (!alreadyNotified && typeof window !== 'undefined') {
+        try {
+          alreadyNotified = sessionStorage.getItem('rms_waitlist_notified_key') === assignmentKey
+        } catch { }
+      }
+      const isAlreadyApplied = appliedAssignmentKeyRef.current === assignmentKey
+
       setAssignedWaitlistInfo({
         entryId: entry.id,
         tableId: assignedId,
@@ -1607,24 +1621,41 @@ export function CustomerMenu() {
         message: notifMessage,
       })
 
-      // Auto-assign the table immediately without requiring customer re-selection or confirmation
-      setTableNumber(assignedNum)
-      setSelectedTableId(assignedId || null)
-      setManualTableInput(assignedNum)
-      setOrderMode('dine_in')
-      setIsTableLocked(true)
-      lastAppliedUrlTableRef.current = searchParams?.get('table')?.trim() || searchParams?.get('tableNumber')?.trim() || null
-      setTableSelectionError(null)
-      setOrderError(null)
-      setShowWaitlistForm(false)
-      setShowTableModal(false)
-      setShowCartTablePicker(false)
+      if (!isAlreadyApplied) {
+        appliedAssignmentKeyRef.current = assignmentKey
+        const currentTableNorm = normalizeTableLookupKey(tableNumberRef.current)
+        const assignedTableNorm = normalizeTableLookupKey(assignedNum)
+        const wasAlreadyOnAssignedTable = Boolean(
+          currentTableNorm && currentTableNorm === assignedTableNorm
+        )
 
-      if (typeof window !== 'undefined') {
-        try {
-          localStorage.setItem('rms_customer_table', assignedNum)
-          localStorage.setItem('rms_customer_order_mode', 'dine_in')
-        } catch { }
+        // Auto-assign the table only on initial/new assignment so manual edits aren't overwritten
+        setTableNumber(assignedNum)
+        setSelectedTableId(assignedId || null)
+        setManualTableInput(assignedNum)
+        setOrderMode('dine_in')
+        setIsTableLocked(true)
+        lastAppliedUrlTableRef.current =
+          searchParams?.get('table')?.trim() || searchParams?.get('tableNumber')?.trim() || null
+        setTableSelectionError(null)
+        setOrderError(null)
+        setShowWaitlistForm(false)
+
+        // Only auto-dismiss open modals when transitioning into a brand-new assignment notification;
+        // never close the modal when the user intentionally clicked "Dine-In Table X" to view/edit it.
+        if (!alreadyNotified && (!wasAlreadyOnAssignedTable || showWaitlistFormRef.current)) {
+          setShowTableModal(false)
+          setShowCartTablePicker(false)
+        }
+
+        if (typeof window !== 'undefined') {
+          try {
+            localStorage.setItem('rms_customer_table', assignedNum)
+            localStorage.setItem('rms_customer_order_mode', 'dine_in')
+          } catch { }
+        }
+
+        loadLiveTables(true)
       }
 
       // If this came from a legacy 'notified' entry that wasn't auto-reserved yet, claim/reserve silently
@@ -1639,16 +1670,6 @@ export function CustomerMenu() {
             restaurantId: entry.restaurantId,
           }),
         }).catch(() => { })
-      }
-
-      loadLiveTables(true)
-
-      const assignmentKey = `${entry.id}:${assignedNum}`
-      let alreadyNotified = lastNotifiedAssignmentKeyRef.current === assignmentKey
-      if (!alreadyNotified && typeof window !== 'undefined') {
-        try {
-          alreadyNotified = sessionStorage.getItem('rms_waitlist_notified_key') === assignmentKey
-        } catch { }
       }
 
       if (!alreadyNotified) {
@@ -1992,6 +2013,7 @@ export function CustomerMenu() {
       if (!res.ok || !json.success) {
         throw new Error(json.message || 'Could not leave waitlist')
       }
+      appliedAssignmentKeyRef.current = null
       setWaitlistEntry(null)
       setAssignedWaitlistInfo(null)
       setWaitlistNotificationBanner(null)
@@ -3050,6 +3072,7 @@ export function CustomerMenu() {
       setIsCartOpen(false)
       setOrderNotes('')
       if (waitlistEntry || assignedWaitlistInfo) {
+        appliedAssignmentKeyRef.current = null
         setWaitlistEntry(null)
         setAssignedWaitlistInfo(null)
         setWaitlistNotificationBanner(null)
