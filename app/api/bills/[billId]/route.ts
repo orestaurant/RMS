@@ -9,6 +9,7 @@ import { removeFallbackOrder, updateFallbackOrder, invalidateLiveOrdersCache, in
 import { removeMemoryBill } from '@/app/api/bills/route'
 import { removeOrderNotifications } from '@/lib/notifications-store'
 import { normalizePhoneForStorage } from '@/lib/phone'
+import { assignFreedTableToWaitlist } from '@/api/services/tables.service'
 
 export async function GET(
   request: NextRequest,
@@ -370,9 +371,25 @@ export async function DELETE(
               },
             })
             if (activeOrders === 0) {
-              await prisma.restaurantTable.update({
+              const freed = await prisma.restaurantTable.update({
                 where: { id: existingBill.tableId },
-                data: { status: 'available' },
+                data: { status: 'available', metadata: {} },
+                select: {
+                  id: true,
+                  tableNumber: true,
+                  capacity: true,
+                  restaurantId: true,
+                  organizationId: true,
+                  branchId: true,
+                },
+              })
+              await assignFreedTableToWaitlist({
+                tableId: freed.id,
+                tableNumber: freed.tableNumber,
+                capacity: freed.capacity,
+                restaurantId: freed.restaurantId,
+                organizationId: freed.organizationId,
+                branchId: freed.branchId,
               })
             }
           } catch (tblErr) {
@@ -442,9 +459,25 @@ export async function DELETE(
                 },
               })
               if (activeOrders === 0) {
-                await prisma.restaurantTable.update({
+                const freed = await prisma.restaurantTable.update({
                   where: { id: existingOrder.tableId },
-                  data: { status: 'available' },
+                  data: { status: 'available', metadata: {} },
+                  select: {
+                    id: true,
+                    tableNumber: true,
+                    capacity: true,
+                    restaurantId: true,
+                    organizationId: true,
+                    branchId: true,
+                  },
+                })
+                await assignFreedTableToWaitlist({
+                  tableId: freed.id,
+                  tableNumber: freed.tableNumber,
+                  capacity: freed.capacity,
+                  restaurantId: freed.restaurantId,
+                  organizationId: freed.organizationId,
+                  branchId: freed.branchId,
                 })
               }
             } catch (tblErr) {

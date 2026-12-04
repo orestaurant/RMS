@@ -7,6 +7,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import prisma from '@/lib/prisma'
 import { getMockAuthContext, extractAuthContext } from '@/api/middleware/auth'
 import { extractTenantContext } from '@/api/middleware/tenant'
+import { getCustomerSession } from '@/lib/customer-auth'
 import { successResponse, errorResponse } from '@/api/utils/responses'
 import { ValidationError } from '@/api/utils/errors'
 import {
@@ -20,308 +21,60 @@ import {
   setCachedBranchMeta,
 } from '@/lib/dashboard-cache'
 import { ACTIVE_ORDER_DB_STATUSES, getEffectiveTableStatus, normalizeTableLookupKey } from '@/lib/utils'
+import {
+  type WaitlistEntry,
+  assignFreedTableToWaitlist,
+  buildWaitlistSummary,
+  getTurnoverSnapshotCached,
+  invalidateTurnoverSnapshotCache,
+  markWaitlistEntryStatus,
+  resolveWaitlistRestaurant,
+} from '@/api/services/tables.service'
 
 export const dynamic = 'force-dynamic'
 export const revalidate = 0
-
-interface WaitlistEntry {
-  id: string
-  ticketNumber: string
-  restaurantId: string
-  customerName: string
-  customerPhone: string
-  partySize: number
-  preferredTable?: string
-  status: 'waiting' | 'notified' | 'seated' | 'cancelled'
-  createdAt: string
-  offeredTableId?: string
-  offeredTableNumber?: string
-  notifiedAt?: string
-}
-
-interface TableTurnoverSlot {
-  id: string
-  capacity: number
-  status: string
-  remainingFreeMins: number
-}
-
-const DEFAULT_AVG_TURN_MINS = 30
-const WAITLIST_CACHE_TTL_MS = 5_000
-const waitlistCache = new Map<
-  string,
-  {
-    entries: WaitlistEntry[]
-    tables: TableTurnoverSlot[]
-    avgTurnMinutes: number
-    availableTables: number
-    totalTables: number
-    expiresAt: number
-  }
->()
-
-async function resolveWaitlistRestaurant(restaurantId?: string | null) {
-  if (restaurantId && restaurantId.trim()) {
-    return prisma.restaurant.findFirst({
-      where: { id: restaurantId.trim(), deletedAt: null },
-      select: { id: true, organizationId: true, metadata: true },
-    })
-  }
-  return prisma.restaurant.findFirst({
-    where: { deletedAt: null, status: 'active' },
-    select: { id: true, organizationId: true, metadata: true },
-    orderBy: { createdAt: 'asc' },
-  })
-}
-
-async function computeRestaurantTurnoverSnapshot(restaurantId: string, organizationId?: string) {
-  const now = Date.now()
-  const sessionCutoff = new Date(now - 12 * 60 * 60 * 1000)
-
-  const [rawTables, recentBilled] = await Promise.all([
-    prisma.restaurantTable.findMany({
-      where: {
-        ...(organizationId ? { OR: [{ restaurantId }, { organizationId }] } : { restaurantId }),
-        deletedAt: null,
-      },
-      select: {
-        id: true,
-        capacity: true,
-        status: true,
-        metadata: true,
-        orders: {
-          where: {
-            deletedAt: null,
-            isBilled: false,
-            status: { in: [...ACTIVE_ORDER_DB_STATUSES] as any[] },
-            paymentStatus: { notIn: ['refunded', 'cancelled'] as any[] },
-            createdAt: { gte: sessionCutoff },
-          },
-          orderBy: { createdAt: 'desc' },
-          take: 1,
-          select: { createdAt: true },
-        },
-      },
-    }),
-    prisma.order.findMany({
-      where: {
-        restaurantId,
-        deletedAt: null,
-        orderType: 'dine_in',
-        isBilled: true,
-        createdAt: { gte: sessionCutoff },
-      },
-      orderBy: { updatedAt: 'desc' },
-      take: 20,
-      select: { createdAt: true, updatedAt: true },
-    }),
-  ])
-
-  // Compute average dining duration from today's billed dine-in orders (fallback 30 mins)
-  let avgTurnMinutes = DEFAULT_AVG_TURN_MINS
-  const durations = recentBilled
-    .map((o) => (o.updatedAt.getTime() - o.createdAt.getTime()) / 60_000)
-    .filter((mins) => mins >= 10 && mins <= 120)
-  if (durations.length >= 3) {
-    const avg = durations.reduce((acc, v) => acc + v, 0) / durations.length
-    avgTurnMinutes = Math.max(20, Math.min(60, Math.round(avg / 5) * 5))
-  }
-
-  let availableTables = 0
-  const tables: TableTurnoverSlot[] = rawTables.map((t, idx) => {
-    const meta = (t.metadata as Record<string, any>) || {}
-    const baseStatus = getEffectiveTableStatus(t.status, meta)
-    const activeOrder = t.orders[0]
-    const effectiveStatus = baseStatus === 'available' && activeOrder ? 'occupied' : baseStatus
-
-    let remainingFreeMins = avgTurnMinutes
-    if (effectiveStatus === 'available') {
-      availableTables += 1
-      remainingFreeMins = 0
-    } else if (effectiveStatus === 'cleaning') {
-      remainingFreeMins = 5
-    } else if (activeOrder?.createdAt) {
-      const elapsedMins = Math.max(0, (now - activeOrder.createdAt.getTime()) / 60_000)
-      remainingFreeMins = Math.max(5, Math.round(avgTurnMinutes - elapsedMins))
-    } else {
-      // Stagger manually-occupied tables so simultaneous turnover isn't assumed
-      const step = Math.max(5, Math.round(avgTurnMinutes / Math.max(1, rawTables.length)))
-      remainingFreeMins = Math.max(5, avgTurnMinutes - ((idx * step) % avgTurnMinutes))
-    }
-
-    return {
-      id: t.id,
-      capacity: t.capacity || 4,
-      status: effectiveStatus,
-      remainingFreeMins,
-    }
-  })
-
-  return {
-    tables,
-    avgTurnMinutes,
-    availableTables,
-    totalTables: tables.length,
-  }
-}
-
-function buildWaitlistSummary(
-  entries: WaitlistEntry[],
-  snapshot: {
-    tables: TableTurnoverSlot[]
-    avgTurnMinutes: number
-    availableTables: number
-    totalTables: number
-  },
-  entryId?: string | null,
-  partySizeFallback = 2
-) {
-  const queue = entries.filter((e) => e.status === 'waiting' || e.status === 'notified')
-  const idx = entryId ? queue.findIndex((e) => e.id === entryId) : -1
-  const entry = idx >= 0 ? queue[idx] : null
-  const position = idx >= 0 ? idx + 1 : null
-
-  if (entry?.status === 'notified') {
-    return {
-      entry,
-      position,
-      totalWaiting: queue.length,
-      availableTables: snapshot.availableTables,
-      totalTables: snapshot.totalTables,
-      avgTurnMinutes: snapshot.avgTurnMinutes,
-      estimatedWaitMinutes: 0,
-      estimatedWaitMaxMinutes: 5,
-      estimatedWaitLabel: 'Table ready now',
-    }
-  }
-
-  const targetPartySize = entry?.partySize || partySizeFallback
-  const targetAheadCount = idx >= 0 ? idx : queue.length
-  const eligible = snapshot.tables.filter((t) => t.capacity >= targetPartySize)
-  const pool = eligible.length > 0 ? eligible : snapshot.tables
-
-  let minRaw = DEFAULT_AVG_TURN_MINS
-  if (pool.length > 0) {
-    // Min-slot simulation: each queued party takes the earliest-freeing table
-    const nextFree = pool.map((t) => t.remainingFreeMins)
-    for (let i = 0; i <= targetAheadCount; i++) {
-      let minIdx = 0
-      for (let j = 1; j < nextFree.length; j++) {
-        if (nextFree[j] < nextFree[minIdx]) minIdx = j
-      }
-      if (i === targetAheadCount) {
-        minRaw = nextFree[minIdx]
-      } else {
-        nextFree[minIdx] += snapshot.avgTurnMinutes
-      }
-    }
-  } else {
-    minRaw = (targetAheadCount + 1) * 10
-  }
-
-  const roundTo5 = (v: number) => Math.max(5, Math.round(v / 5) * 5)
-  const estimatedWaitMinutes = minRaw <= 0 ? 0 : roundTo5(minRaw)
-  const estimatedWaitMaxMinutes = Math.max(
-    estimatedWaitMinutes + 15,
-    roundTo5(minRaw + snapshot.avgTurnMinutes)
-  )
-
-  return {
-    entry,
-    position,
-    totalWaiting: queue.length,
-    availableTables: snapshot.availableTables,
-    totalTables: snapshot.totalTables,
-    avgTurnMinutes: snapshot.avgTurnMinutes,
-    estimatedWaitMinutes,
-    estimatedWaitMaxMinutes,
-    estimatedWaitLabel: `${estimatedWaitMinutes}–${estimatedWaitMaxMinutes} minutes`,
-  }
-}
-
-async function offerTableToNextWaitlistEntry(
-  restaurantId: string | null | undefined,
-  tableId: string,
-  tableNumber: string,
-  tableCapacity: number
-) {
-  if (!restaurantId) return
-  try {
-    const restaurant = await prisma.restaurant.findFirst({
-      where: { id: restaurantId, deletedAt: null },
-      select: { id: true, metadata: true },
-    })
-    if (!restaurant) return
-    const meta = (restaurant.metadata as Record<string, any>) || {}
-    const list: WaitlistEntry[] = Array.isArray(meta.waitlist) ? [...meta.waitlist] : []
-    const freedKey = normalizeTableLookupKey(tableNumber)
-    // Prefer an entry waiting specifically for this table, then capacity match, then oldest waiting
-    let matchIdx = freedKey
-      ? list.findIndex(
-          (e) =>
-            e.status === 'waiting' &&
-            e.preferredTable &&
-            normalizeTableLookupKey(e.preferredTable) === freedKey
-        )
-      : -1
-    if (matchIdx < 0) {
-      matchIdx = list.findIndex((e) => e.status === 'waiting' && e.partySize <= tableCapacity)
-    }
-    if (matchIdx < 0) matchIdx = list.findIndex((e) => e.status === 'waiting')
-    if (matchIdx < 0) return
-
-    list[matchIdx] = {
-      ...list[matchIdx],
-      status: 'notified',
-      offeredTableId: tableId,
-      offeredTableNumber: tableNumber,
-      notifiedAt: new Date().toISOString(),
-    }
-
-    await prisma.restaurant.update({
-      where: { id: restaurant.id },
-      data: { metadata: { ...meta, waitlist: list } as any },
-    })
-    waitlistCache.delete(restaurant.id)
-  } catch (err) {
-    console.warn('Could not auto-offer freed table to waitlist:', err)
-  }
-}
 
 export async function GET(request: NextRequest) {
   try {
     if (request.nextUrl.searchParams.get('waitlist') === '1') {
       const reqRestId = request.nextUrl.searchParams.get('restaurantId')
       const entryId = request.nextUrl.searchParams.get('entryId')
+      const guestSessionId = request.nextUrl.searchParams.get('guestSessionId')
+      const forceFresh = request.nextUrl.searchParams.get('fresh') === '1'
       const partySize = Math.max(1, Math.min(100, Math.floor(Number(request.nextUrl.searchParams.get('partySize')) || 2)))
-      if (reqRestId) {
-        const hit = waitlistCache.get(reqRestId)
-        if (hit && hit.expiresAt > Date.now()) {
-          return NextResponse.json(
-            successResponse({
-              restaurantId: reqRestId,
-              ...buildWaitlistSummary(hit.entries, hit, entryId, partySize),
-            })
-          )
-        }
-      }
-      const restaurant = await resolveWaitlistRestaurant(reqRestId)
+      const [customerSession, restaurant] = await Promise.all([
+        getCustomerSession(request),
+        resolveWaitlistRestaurant(reqRestId),
+      ])
       if (!restaurant) {
         return NextResponse.json(errorResponse('Restaurant not found', 'NOT_FOUND'), { status: 404 })
       }
       const meta = (restaurant.metadata as Record<string, any>) || {}
       const rawEntries: WaitlistEntry[] = Array.isArray(meta.waitlist) ? meta.waitlist : []
-      const snapshot = await computeRestaurantTurnoverSnapshot(restaurant.id, restaurant.organizationId)
-      waitlistCache.set(restaurant.id, {
-        entries: rawEntries,
-        ...snapshot,
-        expiresAt: Date.now() + WAITLIST_CACHE_TTL_MS,
-      })
+      const snapshot = await getTurnoverSnapshotCached(
+        restaurant.id,
+        restaurant.organizationId,
+        forceFresh
+      )
       return NextResponse.json(
         successResponse({
           restaurantId: restaurant.id,
-          ...buildWaitlistSummary(rawEntries, snapshot, entryId, partySize),
-        })
+          ...buildWaitlistSummary(
+            rawEntries,
+            snapshot,
+            {
+              entryId,
+              customerId: customerSession?.customerId || null,
+              guestSessionId,
+            },
+            partySize
+          ),
+        }),
+        {
+          headers: {
+            'Cache-Control': 'no-store, no-cache, must-revalidate, proxy-revalidate',
+          },
+        }
       )
     }
     const requestedBranchId = request.nextUrl.searchParams.get('branchId')
@@ -590,7 +343,18 @@ export async function GET(request: NextRequest) {
             guestCount: activeRes.numberOfGuests,
             time: new Date(activeRes.reservationTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false }),
           }
+          : displayStatus === 'reserved' && meta.waitlistAssigned
+          ? {
+            guestName: `${meta.waitlistAssigned.customerName || 'Waitlist Guest'}${meta.waitlistAssigned.ticketNumber ? ` (Waitlist ${meta.waitlistAssigned.ticketNumber})` : ''}`,
+            guestCount: meta.waitlistAssigned.partySize || t.capacity || 2,
+            time: meta.waitlistAssigned.assignedAt
+              ? new Date(meta.waitlistAssigned.assignedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false })
+              : undefined,
+          }
           : undefined,
+        ...(displayStatus === 'reserved' && meta.waitlistAssigned
+          ? { waitlistAssigned: meta.waitlistAssigned }
+          : {}),
         x: t.xPosition ? Number(t.xPosition) : 0,
         y: t.yPosition ? Number(t.yPosition) : 0,
       }
@@ -632,29 +396,74 @@ export async function POST(request: NextRequest) {
       if (!entryId) {
         return NextResponse.json(errorResponse('Waitlist entry ID is required', 'VALIDATION_ERROR'), { status: 400 })
       }
-      const restaurant = await resolveWaitlistRestaurant(reqRestId)
+      const [customerSession, restaurant] = await Promise.all([
+        getCustomerSession(request),
+        resolveWaitlistRestaurant(reqRestId),
+      ])
       if (!restaurant) {
         return NextResponse.json(errorResponse('Restaurant not found', 'NOT_FOUND'), { status: 404 })
       }
-      const meta = (restaurant.metadata as Record<string, any>) || {}
-      const existingList: WaitlistEntry[] = Array.isArray(meta.waitlist) ? [...meta.waitlist] : []
-      const updatedWaitlist = existingList.map((e) =>
-        e.id === entryId ? { ...e, status: 'seated' as const } : e
-      )
-      const [, snapshot] = await Promise.all([
-        prisma.restaurant.update({
+      const updatedWaitlist = await prisma.$transaction(async (tx) => {
+        const freshRest = await tx.restaurant.findUnique({
           where: { id: restaurant.id },
-          data: { metadata: { ...meta, waitlist: updatedWaitlist } as any },
-        }),
-        computeRestaurantTurnoverSnapshot(restaurant.id, restaurant.organizationId),
-      ])
-      waitlistCache.set(restaurant.id, {
-        entries: updatedWaitlist,
-        ...snapshot,
-        expiresAt: Date.now() + WAITLIST_CACHE_TTL_MS,
+          select: { metadata: true },
+        })
+        const meta = (freshRest?.metadata as Record<string, any>) || {}
+        const existingList: WaitlistEntry[] = Array.isArray(meta.waitlist) ? [...meta.waitlist] : []
+        const target = existingList.find((e) => e.id === entryId)
+        if (target?.customerId && target.customerId !== customerSession?.customerId) {
+          throw new ValidationError('Cannot claim another customer waitlist entry')
+        }
+        const nextStatus = body?.seatNow ? ('seated' as const) : ('assigned' as const)
+        const nextList = existingList.map((e) =>
+          e.id === entryId ? { ...e, status: nextStatus, autoAssigned: true } : e
+        )
+        await tx.restaurant.update({
+          where: { id: restaurant.id },
+          data: { metadata: { ...meta, waitlist: nextList } as any },
+        })
+        const targetTableId = target?.assignedTableId || target?.offeredTableId
+        if (target && !body?.seatNow && targetTableId) {
+          const tbl = await tx.restaurantTable.findUnique({
+            where: { id: targetTableId },
+            select: { id: true, status: true, metadata: true },
+          })
+          if (tbl && tbl.status === 'available') {
+            const tblMeta = (tbl.metadata as Record<string, any>) || {}
+            await tx.restaurantTable.updateMany({
+              where: { id: tbl.id, status: 'available', deletedAt: null },
+              data: {
+                status: 'reserved',
+                metadata: {
+                  ...tblMeta,
+                  guestCount: target.partySize,
+                  waitlistAssigned: {
+                    entryId: target.id,
+                    ticketNumber: target.ticketNumber,
+                    restaurantId: restaurant.id,
+                    customerId: target.customerId || null,
+                    guestSessionId: target.guestSessionId || null,
+                    customerName: target.customerName,
+                    customerPhone: target.customerPhone || '',
+                    partySize: target.partySize,
+                    assignedAt: new Date().toISOString(),
+                  },
+                } as any,
+              },
+            })
+            invalidatePOSTablesCache()
+          }
+        }
+        return nextList
       })
+      const snapshot = await getTurnoverSnapshotCached(restaurant.id, restaurant.organizationId, true)
       return NextResponse.json(
-        successResponse({ restaurantId: restaurant.id, ...buildWaitlistSummary(updatedWaitlist, snapshot, null) })
+        successResponse({
+          restaurantId: restaurant.id,
+          ...buildWaitlistSummary(updatedWaitlist, snapshot, {
+            customerId: customerSession?.customerId || null,
+          }),
+        })
       )
     }
 
@@ -663,65 +472,93 @@ export async function POST(request: NextRequest) {
       const customerPhone = String(body.customerPhone || '').trim().slice(0, 20)
       const partySize = Math.max(1, Math.min(100, Math.floor(Number(body.partySize) || 2)))
       const preferredTable = String(body.preferredTable || body.tableNumber || '').trim().slice(0, 40)
+      const guestSessionId =
+        typeof body.guestSessionId === 'string' ? body.guestSessionId.trim().slice(0, 64) : ''
       const reqRestId = typeof body.restaurantId === 'string' ? body.restaurantId : null
       if (!customerName) {
         return NextResponse.json(errorResponse('Please enter your name to join the waitlist', 'VALIDATION_ERROR'), { status: 400 })
       }
-      const restaurant = await resolveWaitlistRestaurant(reqRestId)
+      const [customerSession, restaurant] = await Promise.all([
+        getCustomerSession(request),
+        resolveWaitlistRestaurant(reqRestId),
+      ])
       if (!restaurant) {
         return NextResponse.json(errorResponse('Restaurant not found', 'NOT_FOUND'), { status: 404 })
       }
-      const meta = (restaurant.metadata as Record<string, any>) || {}
-      const existingList: WaitlistEntry[] = Array.isArray(meta.waitlist) ? [...meta.waitlist] : []
-      const activeQueue = existingList.filter((e) => e.status === 'waiting' || e.status === 'notified')
-      const duplicate = activeQueue.find(
-        (e) =>
-          (customerPhone && e.customerPhone && e.customerPhone === customerPhone) ||
-          e.customerName.toLowerCase() === customerName.toLowerCase()
-      )
-      if (duplicate) {
-        const snapshot = await computeRestaurantTurnoverSnapshot(restaurant.id, restaurant.organizationId)
-        waitlistCache.set(restaurant.id, {
-          entries: existingList,
-          ...snapshot,
-          expiresAt: Date.now() + WAITLIST_CACHE_TTL_MS,
-        })
-        return NextResponse.json(
-          successResponse({
-            restaurantId: restaurant.id,
-            ...buildWaitlistSummary(existingList, snapshot, duplicate.id, duplicate.partySize),
-          })
-        )
-      }
-      const nextSeq = (Number(meta.waitlistSeq) || activeQueue.length) + 1
-      const newEntry: WaitlistEntry = {
-        id: `wl-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        ticketNumber: `W-${100 + nextSeq}`,
-        restaurantId: restaurant.id,
-        customerName,
-        customerPhone,
-        partySize,
-        ...(preferredTable ? { preferredTable } : {}),
-        status: 'waiting',
-        createdAt: new Date().toISOString(),
-      }
-      const updatedWaitlist = [...existingList.slice(-99), newEntry]
-      const [, snapshot] = await Promise.all([
-        prisma.restaurant.update({
+      const sessionCustomerId = customerSession?.customerId || null
+
+      const { list: updatedWaitlist, targetEntry } = await prisma.$transaction(async (tx) => {
+        const freshRest = await tx.restaurant.findUnique({
           where: { id: restaurant.id },
-          data: { metadata: { ...meta, waitlistSeq: nextSeq, waitlist: updatedWaitlist } as any },
-        }),
-        computeRestaurantTurnoverSnapshot(restaurant.id, restaurant.organizationId),
-      ])
-      waitlistCache.set(restaurant.id, {
-        entries: updatedWaitlist,
-        ...snapshot,
-        expiresAt: Date.now() + WAITLIST_CACHE_TTL_MS,
+          select: { metadata: true },
+        })
+        const meta = (freshRest?.metadata as Record<string, any>) || {}
+        const existingList: WaitlistEntry[] = Array.isArray(meta.waitlist) ? [...meta.waitlist] : []
+        const activeQueue = existingList.filter(
+          (e) => e.status === 'waiting' || e.status === 'notified' || e.status === 'assigned'
+        )
+
+        // Scope duplicate detection strictly to the same authenticated customer account
+        // (or same anonymous guest session/phone) so 2 different accounts never collide.
+        let duplicate: WaitlistEntry | undefined
+        if (sessionCustomerId) {
+          duplicate = activeQueue.find((e) => e.customerId === sessionCustomerId)
+        } else if (guestSessionId) {
+          duplicate = activeQueue.find(
+            (e) =>
+              !e.customerId &&
+              (e.guestSessionId === guestSessionId ||
+                (customerPhone && e.customerPhone && e.customerPhone === customerPhone))
+          )
+        } else if (customerPhone) {
+          duplicate = activeQueue.find(
+            (e) => !e.customerId && e.customerPhone && e.customerPhone === customerPhone
+          )
+        }
+
+        if (duplicate) {
+          return { list: existingList, targetEntry: duplicate }
+        }
+
+        const nextSeq = Math.max(Number(meta.waitlistSeq) || 0, activeQueue.length) + 1
+        const newEntry: WaitlistEntry = {
+          id: `wl-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          ticketNumber: `W-${100 + nextSeq}`,
+          restaurantId: restaurant.id,
+          ...(sessionCustomerId ? { customerId: sessionCustomerId } : {}),
+          ...(!sessionCustomerId && guestSessionId ? { guestSessionId } : {}),
+          customerName,
+          customerPhone,
+          partySize,
+          ...(preferredTable ? { preferredTable } : {}),
+          status: 'waiting',
+          createdAt: new Date().toISOString(),
+        }
+        const inactiveHistory = existingList.filter(
+          (e) => e.status !== 'waiting' && e.status !== 'notified' && e.status !== 'assigned'
+        )
+        const nextList = [...inactiveHistory.slice(-50), ...activeQueue, newEntry]
+        await tx.restaurant.update({
+          where: { id: restaurant.id },
+          data: { metadata: { ...meta, waitlistSeq: nextSeq, waitlist: nextList } as any },
+        })
+        return { list: nextList, targetEntry: newEntry }
       })
+
+      const snapshot = await getTurnoverSnapshotCached(restaurant.id, restaurant.organizationId, true)
       return NextResponse.json(
         successResponse({
           restaurantId: restaurant.id,
-          ...buildWaitlistSummary(updatedWaitlist, snapshot, newEntry.id, partySize),
+          ...buildWaitlistSummary(
+            updatedWaitlist,
+            snapshot,
+            {
+              entryId: targetEntry.id,
+              customerId: sessionCustomerId,
+              guestSessionId: sessionCustomerId ? null : guestSessionId || null,
+            },
+            targetEntry.partySize
+          ),
         })
       )
     }
@@ -828,6 +665,13 @@ export async function PATCH(request: NextRequest) {
 
     if (status === 'occupied') {
       delete updatedMeta.customStatus
+      if (existingMeta.waitlistAssigned) {
+        updatedMeta.seatedWaitlist = existingMeta.waitlistAssigned
+        if (!updatedMeta.guestCount && existingMeta.waitlistAssigned.partySize) {
+          updatedMeta.guestCount = existingMeta.waitlistAssigned.partySize
+        }
+        delete updatedMeta.waitlistAssigned
+      }
       if (!updatedMeta.occupiedSince) {
         updatedMeta.occupiedSince = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false })
       }
@@ -837,6 +681,8 @@ export async function PATCH(request: NextRequest) {
       delete updatedMeta.guestCount
       delete updatedMeta.waiter
       delete updatedMeta.waiterId
+      delete updatedMeta.waitlistAssigned
+      delete updatedMeta.seatedWaitlist
 
       // Close any active orders associated with this table
       await prisma.order.updateMany({
@@ -874,24 +720,61 @@ export async function PATCH(request: NextRequest) {
       },
     })
 
-    if (status === 'available') {
-      await offerTableToNextWaitlistEntry(
-        updated.restaurantId,
-        updated.id,
-        updated.tableNumber,
-        updated.capacity || 4
-      )
+    let waitlistAssignment: Awaited<ReturnType<typeof assignFreedTableToWaitlist>> = null
+
+    if (status === 'occupied' && existingMeta.waitlistAssigned?.entryId) {
+      await markWaitlistEntryStatus({
+        restaurantId: existingMeta.waitlistAssigned.restaurantId || updated.restaurantId,
+        organizationId: updated.organizationId,
+        entryId: existingMeta.waitlistAssigned.entryId,
+        tableId: updated.id,
+        nextStatus: 'seated',
+      })
+    } else if (status === 'available') {
+      if (existingMeta.waitlistAssigned?.entryId) {
+        await markWaitlistEntryStatus({
+          restaurantId: existingMeta.waitlistAssigned.restaurantId || updated.restaurantId,
+          organizationId: updated.organizationId,
+          entryId: existingMeta.waitlistAssigned.entryId,
+          tableId: updated.id,
+          nextStatus: 'cancelled',
+        })
+      }
+      waitlistAssignment = await assignFreedTableToWaitlist({
+        tableId: updated.id,
+        tableNumber: updated.tableNumber,
+        capacity: updated.capacity || 4,
+        restaurantId: updated.restaurantId,
+        organizationId: updated.organizationId,
+        branchId: updated.branchId,
+      })
     } else {
-      waitlistCache.delete(updated.restaurantId)
+      invalidateTurnoverSnapshotCache(updated.restaurantId)
     }
 
     invalidatePOSTablesCache()
     invalidateDashboardStatsCache(updated.branchId)
-    return NextResponse.json(successResponse(updated, 'Table updated successfully'), {
-      headers: {
-        'Cache-Control': 'no-store, no-cache, must-revalidate',
-      },
-    })
+
+    const responseTable = waitlistAssignment
+      ? await prisma.restaurantTable.findUnique({ where: { id: updated.id } }) || updated
+      : updated
+
+    return NextResponse.json(
+      successResponse(
+        {
+          ...responseTable,
+          ...(waitlistAssignment ? { waitlistAssigned: waitlistAssignment } : {}),
+        },
+        waitlistAssignment
+          ? `Table ${updated.tableNumber} is now available and auto-assigned to ${waitlistAssignment.entry.customerName}`
+          : 'Table updated successfully'
+      ),
+      {
+        headers: {
+          'Cache-Control': 'no-store, no-cache, must-revalidate',
+        },
+      }
+    )
   } catch (error: any) {
     console.error('Error updating table:', error)
     if (error instanceof ValidationError) {
@@ -910,29 +793,95 @@ export async function DELETE(request: NextRequest) {
       if (!entryId) {
         return NextResponse.json(errorResponse('Waitlist entry ID is required', 'VALIDATION_ERROR'), { status: 400 })
       }
-      const restaurant = await resolveWaitlistRestaurant(reqRestId)
+      const [customerSession, restaurant] = await Promise.all([
+        getCustomerSession(request),
+        resolveWaitlistRestaurant(reqRestId),
+      ])
       if (!restaurant) {
         return NextResponse.json(errorResponse('Restaurant not found', 'NOT_FOUND'), { status: 404 })
       }
-      const meta = (restaurant.metadata as Record<string, any>) || {}
-      const existingList: WaitlistEntry[] = Array.isArray(meta.waitlist) ? [...meta.waitlist] : []
-      const updatedWaitlist = existingList.map((e) =>
-        e.id === entryId ? { ...e, status: 'cancelled' as const } : e
-      )
-      const [, snapshot] = await Promise.all([
-        prisma.restaurant.update({
+      const { updatedWaitlist, releasedTable } = await prisma.$transaction(async (tx) => {
+        const freshRest = await tx.restaurant.findUnique({
           where: { id: restaurant.id },
-          data: { metadata: { ...meta, waitlist: updatedWaitlist } as any },
-        }),
-        computeRestaurantTurnoverSnapshot(restaurant.id, restaurant.organizationId),
-      ])
-      waitlistCache.set(restaurant.id, {
-        entries: updatedWaitlist,
-        ...snapshot,
-        expiresAt: Date.now() + WAITLIST_CACHE_TTL_MS,
+          select: { metadata: true },
+        })
+        const meta = (freshRest?.metadata as Record<string, any>) || {}
+        const existingList: WaitlistEntry[] = Array.isArray(meta.waitlist) ? [...meta.waitlist] : []
+        const target = existingList.find((e) => e.id === entryId)
+        if (target?.customerId && target.customerId !== customerSession?.customerId) {
+          throw new ValidationError('Cannot remove another customer waitlist entry')
+        }
+        const nextList = existingList.map((e) =>
+          e.id === entryId ? { ...e, status: 'cancelled' as const } : e
+        )
+        await tx.restaurant.update({
+          where: { id: restaurant.id },
+          data: { metadata: { ...meta, waitlist: nextList } as any },
+        })
+
+        let freedTbl: {
+          id: string
+          tableNumber: string
+          capacity: number
+          restaurantId: string
+          organizationId: string
+          branchId: string
+        } | null = null
+        const targetTableId = target?.assignedTableId || target?.offeredTableId
+        if (target && (target.status === 'assigned' || target.status === 'notified') && targetTableId) {
+          const tbl = await tx.restaurantTable.findUnique({
+            where: { id: targetTableId },
+            select: {
+              id: true,
+              tableNumber: true,
+              capacity: true,
+              restaurantId: true,
+              organizationId: true,
+              branchId: true,
+              status: true,
+              metadata: true,
+            },
+          })
+          const tblMeta = (tbl?.metadata as Record<string, any>) || {}
+          if (tbl && tbl.status === 'reserved' && tblMeta.waitlistAssigned?.entryId === target.id) {
+            const cleanMeta = { ...tblMeta }
+            delete cleanMeta.waitlistAssigned
+            delete cleanMeta.guestCount
+            await tx.restaurantTable.update({
+              where: { id: tbl.id },
+              data: { status: 'available', metadata: cleanMeta as any },
+            })
+            freedTbl = {
+              id: tbl.id,
+              tableNumber: tbl.tableNumber,
+              capacity: tbl.capacity,
+              restaurantId: tbl.restaurantId,
+              organizationId: tbl.organizationId,
+              branchId: tbl.branchId,
+            }
+          }
+        }
+        return { updatedWaitlist: nextList, releasedTable: freedTbl }
       })
+      if (releasedTable) {
+        await assignFreedTableToWaitlist({
+          tableId: releasedTable.id,
+          tableNumber: releasedTable.tableNumber,
+          capacity: releasedTable.capacity,
+          restaurantId: releasedTable.restaurantId,
+          organizationId: releasedTable.organizationId,
+          branchId: releasedTable.branchId,
+        })
+        invalidatePOSTablesCache()
+      }
+      const snapshot = await getTurnoverSnapshotCached(restaurant.id, restaurant.organizationId, true)
       return NextResponse.json(
-        successResponse({ restaurantId: restaurant.id, ...buildWaitlistSummary(updatedWaitlist, snapshot, null) })
+        successResponse({
+          restaurantId: restaurant.id,
+          ...buildWaitlistSummary(updatedWaitlist, snapshot, {
+            customerId: customerSession?.customerId || null,
+          }),
+        })
       )
     }
 

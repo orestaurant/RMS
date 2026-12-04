@@ -182,7 +182,6 @@ export function MenuScanImportDialog({
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [warnings, setWarnings] = useState<string[]>([])
   const [draftId, setDraftId] = useState<string | null>(null)
-  const [parserEngine, setParserEngine] = useState<string>('')
   const [rows, setRows] = useState<ScannedMenuDraftItem[]>([])
   const [duplicateMode, setDuplicateMode] = useState<'skip' | 'update'>('skip')
 
@@ -236,7 +235,6 @@ export function MenuScanImportDialog({
     setWarnings([])
     setErrorMsg(null)
     setCameraError(null)
-    setParserEngine('')
     setStep('upload')
     stopCamera()
   }
@@ -289,12 +287,92 @@ export function MenuScanImportDialog({
     }
   }
 
+  const optimizeMenuImageFile = async (file: File): Promise<File> => {
+    const ext = file.name.toLowerCase().split('.').pop() || ''
+    const isImage =
+      file.type.startsWith('image/') || ['jpg', 'jpeg', 'png', 'webp', 'bmp'].includes(ext)
+    if (!isImage || file.type === 'image/svg+xml') return file
+
+    const MAX_DIM = 1600
+    const TARGET_BYTES = 350 * 1024
+
+    try {
+      let width = 0
+      let height = 0
+      let drawSource: CanvasImageSource | null = null
+      let cleanup: (() => void) | null = null
+
+      if (typeof createImageBitmap === 'function') {
+        const bitmap = await createImageBitmap(file)
+        width = bitmap.width
+        height = bitmap.height
+        drawSource = bitmap
+        cleanup = () => bitmap.close()
+      } else {
+        const objectUrl = URL.createObjectURL(file)
+        const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+          const el = new Image()
+          el.onload = () => resolve(el)
+          el.onerror = reject
+          el.src = objectUrl
+        })
+        width = img.naturalWidth || img.width
+        height = img.naturalHeight || img.height
+        drawSource = img
+        cleanup = () => URL.revokeObjectURL(objectUrl)
+      }
+
+      if (!width || !height || !drawSource) {
+        cleanup?.()
+        return file
+      }
+
+      const longest = Math.max(width, height)
+      if (longest <= MAX_DIM && file.size <= TARGET_BYTES) {
+        cleanup?.()
+        return file
+      }
+
+      const scale = longest > MAX_DIM ? MAX_DIM / longest : 1
+      const targetW = Math.max(1, Math.round(width * scale))
+      const targetH = Math.max(1, Math.round(height * scale))
+
+      const canvas = document.createElement('canvas')
+      canvas.width = targetW
+      canvas.height = targetH
+      const ctx = canvas.getContext('2d')
+      if (!ctx) {
+        cleanup?.()
+        return file
+      }
+      ctx.fillStyle = '#ffffff'
+      ctx.fillRect(0, 0, targetW, targetH)
+      ctx.drawImage(drawSource, 0, 0, targetW, targetH)
+      cleanup?.()
+
+      const blob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.84)
+      )
+      if (!blob || blob.size >= file.size) {
+        return file
+      }
+
+      const baseName = file.name.replace(/\.[^.]+$/, '') || 'menu-photo'
+      return new File([blob], `${baseName}.jpg`, { type: 'image/jpeg' })
+    } catch {
+      return file
+    }
+  }
+
   const captureCameraPage = () => {
     const video = videoRef.current
     if (!video || !video.videoWidth || !video.videoHeight) return
+    const MAX_DIM = 1600
+    const longest = Math.max(video.videoWidth, video.videoHeight)
+    const scale = longest > MAX_DIM ? MAX_DIM / longest : 1
     const canvas = document.createElement('canvas')
-    canvas.width = video.videoWidth
-    canvas.height = video.videoHeight
+    canvas.width = Math.max(1, Math.round(video.videoWidth * scale))
+    canvas.height = Math.max(1, Math.round(video.videoHeight * scale))
     const ctx = canvas.getContext('2d')
     if (!ctx) return
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height)
@@ -306,7 +384,7 @@ export function MenuScanImportDialog({
         addSelectedFiles([captured])
       },
       'image/jpeg',
-      0.92
+      0.85
     )
   }
 
@@ -321,17 +399,24 @@ export function MenuScanImportDialog({
     setWarnings([])
     stopCamera()
 
+    const clientController = new AbortController()
+    const clientTimer = setTimeout(() => clientController.abort(), 120_000)
+
     try {
+      const optimizedFiles = await Promise.all(
+        files.map((item) => optimizeMenuImageFile(item.file))
+      )
       const formData = new FormData()
       if (targetRestaurantId) formData.append('restaurantId', targetRestaurantId)
       if (rawText.trim()) formData.append('rawText', rawText.trim())
-      for (const item of files) {
-        formData.append('files', item.file)
+      for (const file of optimizedFiles) {
+        formData.append('files', file)
       }
 
       const res = await fetch('/api/menu/items', {
         method: 'PUT',
         body: formData,
+        signal: clientController.signal,
       })
       const json = await res.json()
 
@@ -355,7 +440,6 @@ export function MenuScanImportDialog({
       }
 
       setDraftId(json.data?.draftId || null)
-      setParserEngine(json.data?.parserEngine || '')
       setWarnings(Array.isArray(json.data?.warnings) ? json.data.warnings : [])
       setRows(
         parsedItems.map((item, idx) => ({
@@ -373,8 +457,13 @@ export function MenuScanImportDialog({
       )
       setStep('review')
     } catch (err: any) {
-      setErrorMsg(err?.message || 'Network error while scanning menu.')
+      if (err?.name === 'AbortError') {
+        setErrorMsg('Menu scan request took too long. Please try scanning 1–2 pages at a time.')
+      } else {
+        setErrorMsg(err?.message || 'Network error while scanning menu.')
+      }
     } finally {
+      clearTimeout(clientTimer)
       setScanning(false)
     }
   }
@@ -474,11 +563,6 @@ export function MenuScanImportDialog({
                 </DialogDescription>
               </div>
             </div>
-            {step === 'review' && parserEngine && (
-              <Badge variant="outline" className="text-[10px] font-mono hidden sm:inline-flex">
-                {parserEngine}
-              </Badge>
-            )}
           </div>
         </DialogHeader>
 

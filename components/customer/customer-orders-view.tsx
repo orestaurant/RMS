@@ -38,10 +38,12 @@ import { SongRequestModal } from '@/components/customer/song-request-modal'
 import { CustomerBillModal } from '@/components/billing/customer-bill-modal'
 import { CustomerReceiptModal, type OrderReceiptData } from '@/components/customer/customer-receipt-modal'
 import {
+  clearCustomerClientSessionState,
   CUSTOMER_CACHE_KEYS,
   readCustomerClientCache,
   writeCustomerClientCache,
 } from '@/lib/utils'
+import { clearAuthCache } from '@/hooks/useAuthContext'
 
 interface CustomerProfile {
   id: string
@@ -534,6 +536,8 @@ export function CustomerOrdersView({ hideHeader = false }: CustomerOrdersViewPro
 
   const handleLogout = async () => {
     try {
+      clearAuthCache()
+      clearCustomerClientSessionState()
       await fetch('/api/customer/auth/logout', { method: 'POST' })
       router.push('/customer/auth')
       router.refresh()

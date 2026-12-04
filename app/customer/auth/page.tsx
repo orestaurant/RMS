@@ -28,6 +28,7 @@ import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle }
 import { Badge } from '@/components/ui/badge'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { clearAuthCache, seedAuthCache } from '@/hooks/useAuthContext'
+import { clearCustomerClientSessionState } from '@/lib/utils'
 
 interface CustomerAuthPageProps {
   initialTab?: 'guest' | 'signin' | 'register'
@@ -44,9 +45,10 @@ function CustomerAuthContent({ initialTab = 'guest' }: CustomerAuthPageProps) {
     urlTab || (urlTable ? 'guest' : initialTab)
   )
 
-  // Clear any existing admin cached auth context when accessing customer portal
+  // Clear any existing cached auth/waitlist context when accessing customer portal
   useEffect(() => {
     clearAuthCache()
+    clearCustomerClientSessionState({ preserveGuestPrefill: true })
   }, [])
 
   // Guest Login State (Instant Table QR / Mobile Session)
@@ -194,6 +196,7 @@ function CustomerAuthContent({ initialTab = 'guest' }: CustomerAuthPageProps) {
       }
 
       if (typeof window !== 'undefined' && data.customer) {
+        clearCustomerClientSessionState()
         localStorage.setItem('rms_customer_name', data.customer.name || '')
         if (data.customer.mobile) localStorage.setItem('rms_customer_phone', data.customer.mobile)
       }
@@ -256,6 +259,7 @@ function CustomerAuthContent({ initialTab = 'guest' }: CustomerAuthPageProps) {
       }
 
       if (typeof window !== 'undefined' && data.customer) {
+        clearCustomerClientSessionState()
         localStorage.setItem('rms_customer_name', data.customer.name || regName)
         if (regMobile) localStorage.setItem('rms_customer_phone', regMobile)
       }

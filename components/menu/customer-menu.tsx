@@ -76,9 +76,12 @@ import {
 import {
   cn,
   findMatchingTable,
+  formatTableLabel,
   formatUnavailableTableMessage,
   isTableAvailableStatus,
+  normalizeTableLookupKey,
 } from '@/lib/utils'
+import { triggerNotificationFeedback } from '@/lib/sound-vibrate'
 import { LiveBatchAddonBanner } from '@/components/orders/LiveBatchAddonBanner'
 
 export interface CustomerMenuItem {
@@ -323,6 +326,7 @@ export function CustomerMenu() {
     id: string
     ticketNumber: string
     restaurantId: string
+    customerId?: string
     customerName: string
     customerPhone: string
     partySize: number
@@ -330,8 +334,25 @@ export function CustomerMenu() {
     status: string
     offeredTableId?: string
     offeredTableNumber?: string
+    assignedTableId?: string
+    assignedTableNumber?: string
+    autoAssigned?: boolean
+    notificationMessage?: string
     notifiedAt?: string
+    assignedAt?: string
   } | null>(null)
+  const [assignedWaitlistInfo, setAssignedWaitlistInfo] = useState<{
+    entryId: string
+    tableId?: string
+    tableNumber: string
+    message: string
+  } | null>(null)
+  const [waitlistNotificationBanner, setWaitlistNotificationBanner] = useState<{
+    entryId: string
+    tableNumber: string
+    message: string
+  } | null>(null)
+  const [waitlistRestaurantId, setWaitlistRestaurantId] = useState<string>('')
   const [waitlistPosition, setWaitlistPosition] = useState<number | null>(null)
   const [waitlistTotal, setWaitlistTotal] = useState<number>(0)
   const [waitlistEtaMins, setWaitlistEtaMins] = useState<number>(30)
@@ -344,6 +365,13 @@ export function CustomerMenu() {
   const [waitlistTableNumber, setWaitlistTableNumber] = useState<string>('')
   const [waitlistLoading, setWaitlistLoading] = useState<boolean>(false)
   const [waitlistError, setWaitlistError] = useState<string | null>(null)
+
+  const lastSyncedCustomerIdRef = useRef<string | null>(null)
+  const waitlistEntryRef = useRef(waitlistEntry)
+  waitlistEntryRef.current = waitlistEntry
+  const customerAuthIdRef = useRef<string | null>(null)
+  const lastNotifiedAssignmentKeyRef = useRef<string | null>(null)
+  const autoClaimedLegacyIdsRef = useRef<Set<string>>(new Set())
 
   // Append Mode State (Attach dishes to active running live order)
   const [isAppendMode, setIsAppendMode] = useState<boolean>(false)
@@ -464,23 +492,32 @@ export function CustomerMenu() {
     reviewDiscountCode: string | null
     reviewDiscountClaimed: boolean
   } | null>(null)
+  customerAuthIdRef.current = customerAuth?.id || null
 
   // Fetch & sync customer profile and default coupon eligibility with server state
   const refreshCustomerAuth = useCallback(async () => {
     try {
       const res = await fetch('/api/customer/auth/me', { cache: 'no-store' })
-      const data = await res.json()
-      if (!data.success || !data.customer) return
+      const data = await res.json().catch(() => null)
+      if (!data?.success || !data?.customer) {
+        if (res.status === 401) {
+          lastSyncedCustomerIdRef.current = 'guest'
+          if (waitlistEntryRef.current?.customerId) {
+            setWaitlistEntry(null)
+            setWaitlistPosition(null)
+            try {
+              sessionStorage.removeItem('rms_waitlist_entry_tab')
+            } catch { }
+          }
+        }
+        return
+      }
 
       const cust = data.customer
       setCustomerAuth(cust)
+      customerAuthIdRef.current = cust.id
       if (cust.mobile) {
         setCustomerWhatsappPhone((prev) => prev || cust.mobile)
-        try {
-          if (!localStorage.getItem('rms_customer_phone')) {
-            localStorage.setItem('rms_customer_phone', cust.mobile)
-          }
-        } catch {}
       }
 
       if (cust.isFirstOrder) {
@@ -502,7 +539,7 @@ export function CustomerMenu() {
         if (cust.reviewDiscountClaimed) {
           try {
             localStorage.removeItem('resto_saved_coupon')
-          } catch {}
+          } catch { }
         }
       }
     } catch {
@@ -522,7 +559,7 @@ export function CustomerMenu() {
           setCouponInput(saved)
         }
       }
-    } catch (e) {}
+    } catch (e) { }
 
     refreshCustomerAuth()
   }, [refreshCustomerAuth])
@@ -740,28 +777,46 @@ export function CustomerMenu() {
   const urlPartyCode = searchParams?.get('party')
   const isPartyTableSession = Boolean(
     urlPartyCode ||
-      (partyGroup &&
-        (partyMemberId ||
-          (partyGroup.tableNumber &&
-            matchedSelectedTable?.tableNumber &&
-            partyGroup.tableNumber.toLowerCase() === matchedSelectedTable.tableNumber.toLowerCase())))
+    (partyGroup &&
+      (partyMemberId ||
+        (partyGroup.tableNumber &&
+          matchedSelectedTable?.tableNumber &&
+          partyGroup.tableNumber.toLowerCase() === matchedSelectedTable.tableNumber.toLowerCase())))
+  )
+
+  const isAssignedWaitlistTable = Boolean(
+    assignedWaitlistInfo &&
+    matchedSelectedTable &&
+    String(matchedSelectedTable.status).toLowerCase() === 'reserved' &&
+    (assignedWaitlistInfo.tableId === matchedSelectedTable.id ||
+      normalizeTableLookupKey(assignedWaitlistInfo.tableNumber) ===
+      normalizeTableLookupKey(matchedSelectedTable.tableNumber))
   )
 
   const isSelectedTableUnavailable = Boolean(
     orderMode === 'dine_in' &&
-      !isAppendMode &&
-      tableNumber &&
-      matchedSelectedTable &&
-      !isTableAvailableStatus(matchedSelectedTable.status) &&
-      !(isPartyTableSession && String(matchedSelectedTable.status).toLowerCase() === 'occupied')
+    !isAppendMode &&
+    tableNumber &&
+    matchedSelectedTable &&
+    !isTableAvailableStatus(matchedSelectedTable.status) &&
+    !(isPartyTableSession && String(matchedSelectedTable.status).toLowerCase() === 'occupied') &&
+    !isAssignedWaitlistTable
   )
 
   // Clear or warn immediately when pre-selected/cached table is occupied or unavailable
-  // (Skip clearing for active Party Group sessions so QR-scanning guests stay locked on the party table)
+  // (Skip clearing for active Party Group sessions or auto-assigned Waitlist tables)
   useEffect(() => {
     if (orderMode !== 'dine_in' || isAppendMode || !tableNumber || !matchedSelectedTable) return
 
     if (isPartyTableSession && String(matchedSelectedTable.status).toLowerCase() === 'occupied') {
+      if (selectedTableId !== matchedSelectedTable.id) {
+        setSelectedTableId(matchedSelectedTable.id)
+      }
+      setTableSelectionError(null)
+      return
+    }
+
+    if (isAssignedWaitlistTable) {
       if (selectedTableId !== matchedSelectedTable.id) {
         setSelectedTableId(matchedSelectedTable.id)
       }
@@ -775,6 +830,7 @@ export function CustomerMenu() {
         matchedSelectedTable.status
       )
       setTableSelectionError(msg)
+      setWaitlistTableNumber((prev) => prev || matchedSelectedTable.tableNumber)
       setTableNumber('')
       setSelectedTableId(null)
       setManualTableInput('')
@@ -785,7 +841,15 @@ export function CustomerMenu() {
     } else if (selectedTableId !== matchedSelectedTable.id) {
       setSelectedTableId(matchedSelectedTable.id)
     }
-  }, [orderMode, isAppendMode, tableNumber, matchedSelectedTable, selectedTableId, isPartyTableSession])
+  }, [
+    orderMode,
+    isAppendMode,
+    tableNumber,
+    matchedSelectedTable,
+    selectedTableId,
+    isPartyTableSession,
+    isAssignedWaitlistTable,
+  ])
 
   const handledPartyJoinRef = useRef<string | null>(null)
   const autoJoiningPartyRef = useRef<boolean>(false)
@@ -1238,51 +1302,210 @@ export function CustomerMenu() {
     }
   }
 
-  // Restore saved waitlist entry & prefill waitlist inputs
-  useEffect(() => {
+  const getGuestWaitlistSessionId = useCallback((): string => {
+    if (typeof window === 'undefined') return ''
+    try {
+      let gid = sessionStorage.getItem('rms_waitlist_guest_id')
+      if (!gid) {
+        gid = `wlguest-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+        sessionStorage.setItem('rms_waitlist_guest_id', gid)
+      }
+      return gid
+    } catch {
+      return ''
+    }
+  }, [])
+
+  const persistWaitlistEntry = useCallback(
+    (entry: typeof waitlistEntry, customerIdOverride?: string | null) => {
+      if (typeof window === 'undefined') return
+      const custId =
+        customerIdOverride !== undefined ? customerIdOverride : customerAuthIdRef.current
+      try {
+        // Remove legacy un-scoped key so one account's entry never leaks into another account
+        localStorage.removeItem('rms_waitlist_entry')
+        if (!entry) {
+          sessionStorage.removeItem('rms_waitlist_entry_tab')
+          if (custId) localStorage.removeItem(`rms_waitlist_entry_${custId}`)
+          return
+        }
+        const serialized = JSON.stringify(entry)
+        sessionStorage.setItem('rms_waitlist_entry_tab', serialized)
+        if (custId) {
+          localStorage.setItem(`rms_waitlist_entry_${custId}`, serialized)
+        }
+      } catch {
+        // ignore storage errors
+      }
+    },
+    []
+  )
+
+  const notifyWaitlistUpdated = useCallback(() => {
     if (typeof window === 'undefined') return
     try {
-      const savedWl = localStorage.getItem('rms_waitlist_entry')
-      if (savedWl) {
-        const parsed = JSON.parse(savedWl)
-        if (parsed?.id) setWaitlistEntry(parsed)
+      if (typeof BroadcastChannel !== 'undefined') {
+        const ch = new BroadcastChannel('rms_waitlist_sync')
+        ch.postMessage({ ts: Date.now() })
+        ch.close()
       }
-      const savedName =
-        localStorage.getItem('rms_customer_name') ||
-        localStorage.getItem('rms_party_member_name') ||
-        ''
-      const savedPhone = localStorage.getItem('rms_customer_phone') || ''
-      if (savedName) setWaitlistName((prev) => prev || savedName)
-      if (savedPhone) setWaitlistPhone((prev) => prev || savedPhone)
+      localStorage.setItem('rms_waitlist_sync_ts', String(Date.now()))
     } catch {
       // ignore
     }
   }, [])
 
+  // Restore per-tab waitlist entry on initial mount (strictly sessionStorage, never shared across accounts)
   useEffect(() => {
-    if (customerAuth?.name) setWaitlistName((prev) => prev || customerAuth.name)
-    if (customerAuth?.mobile) setWaitlistPhone((prev) => prev || customerAuth.mobile || '')
-  }, [customerAuth?.name, customerAuth?.mobile])
+    if (typeof window === 'undefined') return
+    try {
+      localStorage.removeItem('rms_waitlist_entry')
+      const savedTabWl = sessionStorage.getItem('rms_waitlist_entry_tab')
+      if (savedTabWl) {
+        const parsed = JSON.parse(savedTabWl)
+        if (parsed?.id) setWaitlistEntry(parsed)
+      }
+      if (!customerAuthIdRef.current) {
+        const savedName =
+          localStorage.getItem('rms_customer_name') ||
+          localStorage.getItem('rms_party_member_name') ||
+          ''
+        const savedPhone = localStorage.getItem('rms_customer_phone') || ''
+        if (savedName) setWaitlistName((prev) => prev || savedName)
+        if (savedPhone) setWaitlistPhone((prev) => prev || savedPhone)
+      }
+    } catch {
+      // ignore
+    }
+  }, [])
+
+  const applyAutoAssignedWaitlistEntry = useCallback(
+    (entry: NonNullable<typeof waitlistEntry>) => {
+      const rawTableNumber = entry.assignedTableNumber || entry.offeredTableNumber
+      if (!rawTableNumber) return
+      if (entry.status !== 'assigned' && entry.status !== 'notified') return
+
+      const assignedNum = String(rawTableNumber).trim()
+      const assignedId = entry.assignedTableId || entry.offeredTableId || undefined
+      const tableLabel = formatTableLabel(assignedNum)
+      const notifMessage =
+        entry.notificationMessage ||
+        `Your table is now available! ${tableLabel} assigned to you.`
+
+      setAssignedWaitlistInfo({
+        entryId: entry.id,
+        tableId: assignedId,
+        tableNumber: assignedNum,
+        message: notifMessage,
+      })
+
+      // Auto-assign the table immediately without requiring customer re-selection or confirmation
+      setTableNumber(assignedNum)
+      setSelectedTableId(assignedId || null)
+      setManualTableInput(assignedNum)
+      setOrderMode('dine_in')
+      setIsTableLocked(true)
+      setTableSelectionError(null)
+      setOrderError(null)
+      setShowWaitlistForm(false)
+      setShowTableModal(false)
+      setShowCartTablePicker(false)
+
+      if (typeof window !== 'undefined') {
+        try {
+          localStorage.setItem('rms_customer_table', assignedNum)
+          localStorage.setItem('rms_customer_order_mode', 'dine_in')
+        } catch { }
+      }
+
+      // If this came from a legacy 'notified' entry that wasn't auto-reserved yet, claim/reserve silently
+      if (!entry.autoAssigned && entry.status === 'notified' && !autoClaimedLegacyIdsRef.current.has(entry.id)) {
+        autoClaimedLegacyIdsRef.current.add(entry.id)
+        fetch('/api/tables', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            waitlistAction: 'claim',
+            entryId: entry.id,
+            restaurantId: entry.restaurantId,
+          }),
+        }).catch(() => { })
+      }
+
+      loadLiveTables(true)
+
+      const assignmentKey = `${entry.id}:${assignedNum}`
+      let alreadyNotified = lastNotifiedAssignmentKeyRef.current === assignmentKey
+      if (!alreadyNotified && typeof window !== 'undefined') {
+        try {
+          alreadyNotified = sessionStorage.getItem('rms_waitlist_notified_key') === assignmentKey
+        } catch { }
+      }
+
+      if (!alreadyNotified) {
+        lastNotifiedAssignmentKeyRef.current = assignmentKey
+        if (typeof window !== 'undefined') {
+          try {
+            sessionStorage.setItem('rms_waitlist_notified_key', assignmentKey)
+          } catch { }
+        }
+        setWaitlistNotificationBanner({
+          entryId: entry.id,
+          tableNumber: assignedNum,
+          message: notifMessage,
+        })
+        triggerNotificationFeedback('order')
+        if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
+          try {
+            new Notification(`${tableLabel} Assigned`, { body: notifMessage })
+          } catch { }
+        }
+      }
+    },
+    [loadLiveTables]
+  )
 
   const fetchWaitlistStatus = useCallback(
-    async (entryOverrideId?: string) => {
+    async (
+      entryOverrideId?: string,
+      forceFresh = false,
+      customerIdOverride?: string | null
+    ) => {
+      const activeCustId =
+        customerIdOverride !== undefined ? customerIdOverride : customerAuthIdRef.current
+      const currentEntry = waitlistEntryRef.current
       const targetRestId =
-        waitlistEntry?.restaurantId ||
+        currentEntry?.restaurantId ||
+        waitlistRestaurantId ||
         urlRestaurantId ||
         activeRestaurant?.id ||
         diningTables[0]?.restaurantId ||
         ''
-      const activeEntryId = entryOverrideId || waitlistEntry?.id || ''
+      const activeEntryId =
+        entryOverrideId ||
+        (currentEntry && (!activeCustId || currentEntry.customerId === activeCustId)
+          ? currentEntry.id
+          : '')
       try {
         const params = new URLSearchParams({ waitlist: '1' })
         if (targetRestId) params.set('restaurantId', targetRestId)
         if (activeEntryId) params.set('entryId', activeEntryId)
-        const partyNum = waitlistEntry?.partySize || Math.max(1, Math.min(100, Math.floor(Number(waitlistPartySize) || 2)))
+        if (!activeCustId) {
+          const gid = getGuestWaitlistSessionId()
+          if (gid) params.set('guestSessionId', gid)
+        }
+        if (forceFresh) params.set('fresh', '1')
+        const partyNum =
+          currentEntry?.partySize ||
+          Math.max(1, Math.min(100, Math.floor(Number(waitlistPartySize) || 2)))
         params.set('partySize', String(partyNum))
         const res = await fetch(`/api/tables?${params.toString()}`, { cache: 'no-store' })
         if (!res.ok) return
         const json = await res.json()
         if (!json?.success || !json.data) return
+        if (json.data.restaurantId) {
+          setWaitlistRestaurantId(String(json.data.restaurantId))
+        }
         setWaitlistTotal(Number(json.data.totalWaiting || 0))
         setWaitlistEtaMins(Number(json.data.estimatedWaitMinutes ?? 30))
         if (json.data.estimatedWaitLabel) {
@@ -1292,39 +1515,156 @@ export function CustomerMenu() {
           setWaitlistAvailableTables(json.data.availableTables)
         }
         setWaitlistPosition(json.data.position ?? null)
-        if (activeEntryId && !json.data.entry) {
-          setWaitlistEntry(null)
-          if (typeof window !== 'undefined') localStorage.removeItem('rms_waitlist_entry')
-        } else if (json.data.entry) {
+        if (json.data.entry) {
           setWaitlistEntry(json.data.entry)
-          if (typeof window !== 'undefined') {
-            localStorage.setItem('rms_waitlist_entry', JSON.stringify(json.data.entry))
+          persistWaitlistEntry(json.data.entry, activeCustId)
+          if (
+            (json.data.entry.status === 'assigned' || json.data.entry.status === 'notified') &&
+            (json.data.entry.assignedTableNumber || json.data.entry.offeredTableNumber)
+          ) {
+            applyAutoAssignedWaitlistEntry(json.data.entry)
           }
+        } else if (activeEntryId || activeCustId) {
+          setWaitlistEntry(null)
+          setAssignedWaitlistInfo(null)
+          persistWaitlistEntry(null, activeCustId)
         }
       } catch {
         // silent
       }
     },
-    [waitlistEntry?.id, waitlistEntry?.restaurantId, waitlistEntry?.partySize, waitlistPartySize, urlRestaurantId, activeRestaurant?.id, diningTables]
+    [
+      waitlistRestaurantId,
+      waitlistPartySize,
+      urlRestaurantId,
+      activeRestaurant?.id,
+      diningTables,
+      getGuestWaitlistSessionId,
+      persistWaitlistEntry,
+      applyAutoAssignedWaitlistEntry,
+    ]
   )
+
+  // When authenticated customer resolves/switches, isolate waitlist entry & prefill name/phone for this account
+  useEffect(() => {
+    if (!customerAuth?.id) return
+    if (lastSyncedCustomerIdRef.current === customerAuth.id) return
+    lastSyncedCustomerIdRef.current = customerAuth.id
+
+    setWaitlistName(customerAuth.name || '')
+    setWaitlistPhone(customerAuth.mobile || '')
+    if (typeof window !== 'undefined') {
+      try {
+        if (customerAuth.name) localStorage.setItem('rms_customer_name', customerAuth.name)
+        if (customerAuth.mobile) localStorage.setItem('rms_customer_phone', customerAuth.mobile)
+      } catch { }
+    }
+
+    const current = waitlistEntryRef.current
+    if (current && current.customerId !== customerAuth.id) {
+      setWaitlistEntry(null)
+      setWaitlistPosition(null)
+      try {
+        sessionStorage.removeItem('rms_waitlist_entry_tab')
+      } catch { }
+    }
+
+    if (typeof window !== 'undefined') {
+      try {
+        const scopedRaw = localStorage.getItem(`rms_waitlist_entry_${customerAuth.id}`)
+        if (scopedRaw) {
+          const parsed = JSON.parse(scopedRaw)
+          if (parsed?.id && parsed.customerId === customerAuth.id) {
+            setWaitlistEntry(parsed)
+          }
+        }
+      } catch { }
+    }
+
+    fetchWaitlistStatus(undefined, true, customerAuth.id)
+  }, [customerAuth?.id, customerAuth?.name, customerAuth?.mobile, fetchWaitlistStatus])
 
   useEffect(() => {
     if (showTableModal || showCartTablePicker || isCartOpen || waitlistEntry?.id) {
-      fetchWaitlistStatus()
+      fetchWaitlistStatus(undefined, true)
     }
   }, [showTableModal, showCartTablePicker, isCartOpen, waitlistEntry?.id, fetchWaitlistStatus])
 
-  // Auto-poll waitlist position, ETA, and offered table notifications while active
+  // Auto-poll waitlist count, position, ETA, and auto-assigned table notifications + cross-tab sync
   useEffect(() => {
-    if (!waitlistEntry?.id) return
-    const timer = setInterval(() => {
-      fetchWaitlistStatus()
+    const shouldPoll =
+      showTableModal || showCartTablePicker || isCartOpen || Boolean(waitlistEntry?.id)
+    if (!shouldPoll) return
+
+    const refreshAll = () => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return
+      fetchWaitlistStatus(undefined, true)
       if (showTableModal || showCartTablePicker) {
         loadLiveTables(true)
       }
-    }, 10_000)
-    return () => clearInterval(timer)
-  }, [waitlistEntry?.id, showTableModal, showCartTablePicker, fetchWaitlistStatus, loadLiveTables])
+    }
+
+    const pollIntervalMs = waitlistEntry?.id && waitlistEntry.status === 'waiting' ? 3_000 : 5_000
+    const timer = setInterval(refreshAll, pollIntervalMs)
+
+    let channel: BroadcastChannel | null = null
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        channel = new BroadcastChannel('rms_waitlist_sync')
+        channel.onmessage = () => {
+          fetchWaitlistStatus(undefined, true)
+          loadLiveTables(true)
+        }
+      } catch {
+        channel = null
+      }
+    }
+
+    const handleStorage = (e: StorageEvent) => {
+      if (e.key === 'rms_waitlist_sync_ts') {
+        fetchWaitlistStatus(undefined, true)
+        loadLiveTables(true)
+      }
+    }
+    const handleFocus = () => {
+      fetchWaitlistStatus(undefined, true)
+      loadLiveTables(true)
+    }
+    const handleVisibility = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        fetchWaitlistStatus(undefined, true)
+        loadLiveTables(true)
+      }
+    }
+
+    window.addEventListener('storage', handleStorage)
+    window.addEventListener('focus', handleFocus)
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibility)
+    }
+
+    return () => {
+      clearInterval(timer)
+      if (channel) {
+        try {
+          channel.close()
+        } catch { }
+      }
+      window.removeEventListener('storage', handleStorage)
+      window.removeEventListener('focus', handleFocus)
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibility)
+      }
+    }
+  }, [
+    waitlistEntry?.id,
+    waitlistEntry?.status,
+    showTableModal,
+    showCartTablePicker,
+    isCartOpen,
+    fetchWaitlistStatus,
+    loadLiveTables,
+  ])
 
   const handleJoinWaitlist = useCallback(async () => {
     const cleanName = waitlistName.trim()
@@ -1333,7 +1673,13 @@ export function CustomerMenu() {
       return
     }
     const targetRestId =
-      urlRestaurantId || activeRestaurant?.id || diningTables[0]?.restaurantId || ''
+      waitlistRestaurantId ||
+      urlRestaurantId ||
+      activeRestaurant?.id ||
+      diningTables[0]?.restaurantId ||
+      ''
+    const activeCustId = customerAuth?.id || null
+    const guestSessionId = activeCustId ? '' : getGuestWaitlistSessionId()
     setWaitlistLoading(true)
     setWaitlistError(null)
     try {
@@ -1347,6 +1693,7 @@ export function CustomerMenu() {
           customerPhone: waitlistPhone.trim(),
           partySize: Math.max(1, Math.min(100, Math.floor(Number(waitlistPartySize) || 2))),
           preferredTable: waitlistTableNumber.trim() || undefined,
+          ...(guestSessionId ? { guestSessionId } : {}),
         }),
       })
       const json = await res.json()
@@ -1354,6 +1701,9 @@ export function CustomerMenu() {
         throw new Error(json.message || 'Could not join waitlist')
       }
       const entry = json.data?.entry || null
+      if (json.data?.restaurantId) {
+        setWaitlistRestaurantId(String(json.data.restaurantId))
+      }
       setWaitlistEntry(entry)
       setWaitlistPosition(json.data?.position ?? 1)
       setWaitlistTotal(Number(json.data?.totalWaiting || 1))
@@ -1366,18 +1716,33 @@ export function CustomerMenu() {
       }
       setShowWaitlistForm(false)
       setWaitlistTableNumber('')
+      setManualTableInput('')
       setTableSelectionError(null)
+      persistWaitlistEntry(entry, activeCustId)
       if (typeof window !== 'undefined') {
-        if (entry) localStorage.setItem('rms_waitlist_entry', JSON.stringify(entry))
         localStorage.setItem('rms_customer_name', cleanName)
         if (waitlistPhone.trim()) localStorage.setItem('rms_customer_phone', waitlistPhone.trim())
       }
+      notifyWaitlistUpdated()
     } catch (err: any) {
       setWaitlistError(err?.message || 'Could not join waitlist')
     } finally {
       setWaitlistLoading(false)
     }
-  }, [waitlistName, waitlistPhone, waitlistPartySize, waitlistTableNumber, urlRestaurantId, activeRestaurant?.id, diningTables])
+  }, [
+    waitlistName,
+    waitlistPhone,
+    waitlistPartySize,
+    waitlistTableNumber,
+    waitlistRestaurantId,
+    urlRestaurantId,
+    activeRestaurant?.id,
+    diningTables,
+    customerAuth?.id,
+    getGuestWaitlistSessionId,
+    persistWaitlistEntry,
+    notifyWaitlistUpdated,
+  ])
 
   const handleLeaveWaitlist = useCallback(async () => {
     if (!waitlistEntry?.id) return
@@ -1392,49 +1757,19 @@ export function CustomerMenu() {
         throw new Error(json.message || 'Could not leave waitlist')
       }
       setWaitlistEntry(null)
+      setAssignedWaitlistInfo(null)
+      setWaitlistNotificationBanner(null)
       setWaitlistPosition(null)
       setWaitlistTotal(Number(json.data?.totalWaiting || 0))
-      if (typeof window !== 'undefined') localStorage.removeItem('rms_waitlist_entry')
+      persistWaitlistEntry(null, customerAuth?.id || null)
+      notifyWaitlistUpdated()
+      loadLiveTables(true)
     } catch (err: any) {
       setWaitlistError(err?.message || 'Could not leave waitlist')
     } finally {
       setWaitlistLoading(false)
     }
-  }, [waitlistEntry])
-
-  const handleClaimOfferedTable = useCallback(async () => {
-    if (!waitlistEntry?.id || !waitlistEntry.offeredTableNumber) return
-    const offeredNumber = waitlistEntry.offeredTableNumber
-    const offeredId = waitlistEntry.offeredTableId
-    setWaitlistLoading(true)
-    setWaitlistError(null)
-    try {
-      await fetch('/api/tables', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          waitlistAction: 'claim',
-          entryId: waitlistEntry.id,
-          restaurantId: waitlistEntry.restaurantId,
-        }),
-      })
-      setWaitlistEntry(null)
-      setWaitlistPosition(null)
-      if (typeof window !== 'undefined') localStorage.removeItem('rms_waitlist_entry')
-      await loadLiveTables(true)
-      setTableNumber(offeredNumber)
-      setManualTableInput(offeredNumber)
-      if (offeredId) setSelectedTableId(offeredId)
-      setOrderMode('dine_in')
-      setTableSelectionError(null)
-      setShowTableModal(false)
-      setShowCartTablePicker(false)
-    } catch (err: any) {
-      setWaitlistError(err?.message || 'Could not claim offered table')
-    } finally {
-      setWaitlistLoading(false)
-    }
-  }, [waitlistEntry, loadLiveTables])
+  }, [waitlistEntry, customerAuth?.id, persistWaitlistEntry, notifyWaitlistUpdated, loadLiveTables])
 
   const renderWaitlistSection = () => {
     const allTablesBooked = diningTables.length > 0 && availableDiningTables.length === 0
@@ -1442,7 +1777,15 @@ export function CustomerMenu() {
       diningTables.length > 0 ? availableDiningTables.length : (waitlistAvailableTables ?? 0)
 
     if (waitlistEntry) {
-      const isNotified = waitlistEntry.status === 'notified' && Boolean(waitlistEntry.offeredTableNumber)
+      const assignedNum = waitlistEntry.assignedTableNumber || waitlistEntry.offeredTableNumber
+      const isNotified =
+        (waitlistEntry.status === 'assigned' || waitlistEntry.status === 'notified') &&
+        Boolean(assignedNum)
+      const assignedTableLabel = assignedNum ? formatTableLabel(assignedNum) : 'Table'
+      const assignedMessage =
+        waitlistEntry.notificationMessage ||
+        `Your table is now available! ${assignedTableLabel} assigned to you.`
+
       return (
         <div
           className={cn(
@@ -1452,31 +1795,31 @@ export function CustomerMenu() {
               : 'border-amber-500/40 bg-amber-500/10'
           )}
         >
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5 min-w-0">
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-start gap-1.5 min-w-0">
               <span
                 className={cn(
-                  'inline-flex size-2 rounded-full animate-pulse shrink-0',
+                  'inline-flex size-2 rounded-full animate-pulse shrink-0 mt-1',
                   isNotified ? 'bg-emerald-500' : 'bg-amber-500'
                 )}
               />
               <span
                 className={cn(
-                  'text-[11px] font-extrabold truncate',
+                  'text-[11px] font-extrabold leading-snug break-words',
                   isNotified
                     ? 'text-emerald-800 dark:text-emerald-300'
                     : 'text-amber-800 dark:text-amber-300'
                 )}
               >
                 {isNotified
-                  ? `Table ${waitlistEntry.offeredTableNumber} is ready for you!`
-                  : `You are #${waitlistPosition || 1} in the waiting list (${waitlistEntry.ticketNumber}${waitlistEntry.preferredTable ? ` · ${waitlistEntry.preferredTable}` : ''})`}
+                  ? assignedMessage
+                  : `You are #${waitlistPosition || 1} in the waiting list (${waitlistEntry.ticketNumber}${waitlistEntry.preferredTable ? ` · ${formatTableLabel(waitlistEntry.preferredTable)}` : ''})`}
               </span>
             </div>
             <div className="flex items-center gap-2 shrink-0">
               <button
                 type="button"
-                onClick={() => fetchWaitlistStatus()}
+                onClick={() => fetchWaitlistStatus(undefined, true)}
                 className="text-[10px] font-bold text-amber-700 dark:text-amber-300 hover:underline cursor-pointer"
               >
                 Refresh
@@ -1494,18 +1837,12 @@ export function CustomerMenu() {
 
           {isNotified ? (
             <div className="flex items-center justify-between gap-2 pt-0.5">
-              <p className="text-[10px] text-emerald-700 dark:text-emerald-300 font-medium">
-                {waitlistEntry.customerName} · {waitlistEntry.partySize} guests · Tap to seat now
+              <p className="text-[10px] text-emerald-700 dark:text-emerald-300 font-semibold">
+                {waitlistEntry.customerName} · {waitlistEntry.partySize} guests · Auto-assigned, ready to order
               </p>
-              <Button
-                type="button"
-                size="sm"
-                disabled={waitlistLoading}
-                onClick={handleClaimOfferedTable}
-                className="h-7 px-3 rounded-lg text-[11px] font-extrabold bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer shrink-0"
-              >
-                {waitlistLoading ? 'Booking...' : `Select Table ${waitlistEntry.offeredTableNumber}`}
-              </Button>
+              <Badge className="h-6 px-2.5 rounded-lg text-[10px] font-extrabold bg-emerald-600 text-white shrink-0">
+                {assignedTableLabel} Assigned
+              </Badge>
             </div>
           ) : (
             <div className="grid grid-cols-3 gap-1.5 rounded-lg bg-background/70 border border-border/50 px-2 py-1.5 text-[10px]">
@@ -1522,7 +1859,7 @@ export function CustomerMenu() {
               <div>
                 <span className="block text-muted-foreground">Waiting List</span>
                 <span className="font-extrabold text-foreground">
-                  {waitlistTotal} {waitlistTotal === 1 ? 'Person' : 'People'}
+                  {waitlistTotal} {waitlistTotal === 1 ? 'Person Waiting' : 'People Waiting'}
                 </span>
               </div>
             </div>
@@ -1576,6 +1913,35 @@ export function CustomerMenu() {
             onChange={(e) => setWaitlistTableNumber(e.target.value)}
             className="h-8 text-[11px] rounded-lg bg-background"
           />
+          {diningTables.some((t) => !isTableAvailableStatus(t.status)) && (
+            <div className="flex items-center gap-1 flex-wrap">
+              <span className="text-[10px] font-semibold text-muted-foreground">Wait for:</span>
+              {diningTables
+                .filter((t) => !isTableAvailableStatus(t.status))
+                .slice(0, 6)
+                .map((t) => {
+                  const isPicked =
+                    Boolean(waitlistTableNumber.trim()) &&
+                    normalizeTableLookupKey(waitlistTableNumber) ===
+                    normalizeTableLookupKey(t.tableNumber)
+                  return (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => setWaitlistTableNumber(t.tableNumber)}
+                      className={cn(
+                        'px-2 py-0.5 rounded-md text-[10px] font-bold border cursor-pointer',
+                        isPicked
+                          ? 'bg-amber-500 text-white border-amber-500'
+                          : 'bg-background border-border text-foreground hover:bg-muted'
+                      )}
+                    >
+                      {formatTableLabel(t.tableNumber)}
+                    </button>
+                  )
+                })}
+            </div>
+          )}
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1">
               <span className="text-[10px] font-semibold text-muted-foreground">Guests:</span>
@@ -1632,7 +1998,7 @@ export function CustomerMenu() {
           </p>
           <p className="text-[10px] text-muted-foreground truncate">
             {waitlistTotal > 0
-              ? `${waitlistTotal} waiting · Available: ${liveAvailableCount} · Est. ${waitlistEtaLabel || `~${waitlistEtaMins} mins`}`
+              ? `${waitlistTotal} ${waitlistTotal === 1 ? 'person' : 'people'} waiting · Available: ${liveAvailableCount} · Est. ${waitlistEtaLabel || `~${waitlistEtaMins} mins`}`
               : `Available Tables: ${liveAvailableCount} · Auto-calculates wait time`}
           </p>
         </div>
@@ -1642,6 +2008,9 @@ export function CustomerMenu() {
           variant={allTablesBooked ? 'default' : 'outline'}
           onClick={() => {
             setWaitlistError(null)
+            if (!waitlistTableNumber && manualTableInput.trim()) {
+              setWaitlistTableNumber(manualTableInput.trim())
+            }
             setShowWaitlistForm(true)
           }}
           className={cn(
@@ -1740,10 +2109,19 @@ export function CustomerMenu() {
       const clean = tableNum.trim()
       if (diningTables.length > 0) {
         const matched = findMatchingTable(diningTables, clean, tableId)
+        const isAssignedToMe = Boolean(
+          assignedWaitlistInfo &&
+          matched &&
+          String(matched.status).toLowerCase() === 'reserved' &&
+          (assignedWaitlistInfo.tableId === matched.id ||
+            normalizeTableLookupKey(assignedWaitlistInfo.tableNumber) ===
+            normalizeTableLookupKey(matched.tableNumber))
+        )
         if (
           matched &&
           !isTableAvailableStatus(matched.status) &&
-          !(isPartyTableSession && String(matched.status).toLowerCase() === 'occupied')
+          !(isPartyTableSession && String(matched.status).toLowerCase() === 'occupied') &&
+          !isAssignedToMe
         ) {
           setTableSelectionError(formatUnavailableTableMessage(matched.tableNumber, matched.status))
           return
@@ -1763,7 +2141,7 @@ export function CustomerMenu() {
       setShowTableModal(false)
       setShowCartTablePicker(false)
     },
-    [diningTables, isPartyTableSession]
+    [diningTables, isPartyTableSession, assignedWaitlistInfo]
   )
 
   // Handle manual table entry submission with strict occupancy validation
@@ -2294,8 +2672,8 @@ export function CustomerMenu() {
 
       const finalTable = orderMode === 'drive_in'
         ? (locationData.vehicleNumber
-            ? `🚗 ${locationData.vehicleNumber.trim().toUpperCase()}`
-            : locationData.vehicleName
+          ? `🚗 ${locationData.vehicleNumber.trim().toUpperCase()}`
+          : locationData.vehicleName
             ? `🚗 ${locationData.vehicleName.trim()}`
             : '🚗 Car Delivery')
         : tableNumber
@@ -2386,6 +2764,10 @@ export function CustomerMenu() {
           ...(partyGroup?.id ? { partyGroupId: partyGroup.id } : {}),
           ...(partyMemberId ? { partyMemberId } : {}),
           ...(partyMemberName ? { partyMemberName } : {}),
+          ...(assignedWaitlistInfo?.entryId || waitlistEntry?.id
+            ? { waitlistEntryId: assignedWaitlistInfo?.entryId || waitlistEntry?.id }
+            : {}),
+          ...(!customerAuth?.id ? { guestSessionId: getGuestWaitlistSessionId() } : {}),
         }),
       })
 
@@ -2433,10 +2815,18 @@ export function CustomerMenu() {
       setCart({})
       setIsCartOpen(false)
       setOrderNotes('')
+      if (waitlistEntry || assignedWaitlistInfo) {
+        setWaitlistEntry(null)
+        setAssignedWaitlistInfo(null)
+        setWaitlistNotificationBanner(null)
+        setWaitlistPosition(null)
+        persistWaitlistEntry(null, customerAuth?.id || null)
+        notifyWaitlistUpdated()
+      }
       // Clear applied, prefilled, and saved coupon state upon order completion
       try {
         localStorage.removeItem('resto_saved_coupon')
-      } catch (e) {}
+      } catch (e) { }
       const usedReviewCoupon = Boolean(
         appliedCoupon && (appliedCoupon.startsWith('REVIEW10') || appliedCoupon.includes('REVIEW'))
       )
@@ -2451,11 +2841,11 @@ export function CustomerMenu() {
       setCustomerAuth((prev) =>
         prev
           ? {
-              ...prev,
-              isFirstOrder: false,
-              totalOrders: (prev.totalOrders || 0) + 1,
-              ...(usedReviewCoupon ? { reviewDiscountClaimed: true } : {}),
-            }
+            ...prev,
+            isFirstOrder: false,
+            totalOrders: (prev.totalOrders || 0) + 1,
+            ...(usedReviewCoupon ? { reviewDiscountClaimed: true } : {}),
+          }
           : prev
       )
       // Instantly open live order tracker
@@ -2589,8 +2979,8 @@ export function CustomerMenu() {
                   {activeRestaurant?.cuisineType
                     ? `${activeRestaurant.cuisineType} · ${orderMode === 'drive_in' ? 'Drive-In' : 'Dine-In Menu'}`
                     : orderMode === 'drive_in'
-                    ? 'Highway Food Cart / Car Ordering'
-                    : 'Table Self-Ordering Menu'}
+                      ? 'Highway Food Cart / Car Ordering'
+                      : 'Table Self-Ordering Menu'}
                 </p>
               </div>
             </Link>
@@ -2776,6 +3166,52 @@ export function CustomerMenu() {
         </div>
       </header>
 
+      {/* ── WAITLIST TABLE AUTO-ASSIGNED NOTIFICATION BANNER ──────────────────────── */}
+      {waitlistNotificationBanner && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed top-4 left-1/2 -translate-x-1/2 z-[70] w-[calc(100%-2rem)] max-w-lg p-3.5 bg-gradient-to-r from-emerald-600 via-emerald-500 to-teal-600 text-white shadow-2xl rounded-2xl border border-white/25 flex items-center justify-between gap-3 animate-in slide-in-from-top-2"
+        >
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="size-9 rounded-xl bg-white/20 flex items-center justify-center shrink-0">
+              <BellRing className="size-4.5 animate-bounce" />
+            </div>
+            <div className="min-w-0 text-xs">
+              <p className="font-extrabold leading-snug">
+                {waitlistNotificationBanner.message}
+              </p>
+              <p className="text-[11px] text-white/90 truncate">
+                Automatically assigned — you can browse menu or place your order right away.
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {cartItemCount > 0 && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setIsCartOpen(true)}
+                className="h-8 px-3 text-xs font-bold bg-white text-emerald-700 border-white hover:bg-white/90 cursor-pointer shadow-sm"
+              >
+                View Cart
+              </Button>
+            )}
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              onClick={() => setWaitlistNotificationBanner(null)}
+              aria-label="Dismiss table notification"
+              className="size-7 rounded-full text-white hover:bg-white/20 cursor-pointer"
+            >
+              <X className="size-4" />
+            </Button>
+          </div>
+        </div>
+      )}
+
       {/* ── APPEND MODE ACTIVE BANNER ──────────────────────── */}
       {isAppendMode && appendTargetOrder && (
         <div className="sticky top-16 z-30 p-3.5 bg-gradient-to-r from-orange-500 via-amber-500 to-orange-600 text-white shadow-xl rounded-2xl mx-4 my-2 flex items-center justify-between gap-3 animate-in slide-in-from-top-2">
@@ -2844,15 +3280,14 @@ export function CustomerMenu() {
                 <span className="text-xs text-muted-foreground">Live Status</span>
                 <Badge
                   variant="outline"
-                  className={`text-xs capitalize font-bold px-2.5 py-0.5 ${
-                    liveStatus === 'confirmed' || liveStatus === 'accepted'
-                      ? 'border-blue-500/40 bg-blue-500/10 text-blue-600'
-                      : liveStatus === 'preparing' || liveStatus === 'cooking'
+                  className={`text-xs capitalize font-bold px-2.5 py-0.5 ${liveStatus === 'confirmed' || liveStatus === 'accepted'
+                    ? 'border-blue-500/40 bg-blue-500/10 text-blue-600'
+                    : liveStatus === 'preparing' || liveStatus === 'cooking'
                       ? 'border-amber-500/40 bg-amber-500/10 text-amber-600 animate-pulse'
                       : liveStatus === 'ready' || liveStatus === 'served'
-                      ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-600'
-                      : 'border-neutral-400 bg-neutral-100 dark:bg-neutral-800 text-foreground'
-                  }`}
+                        ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-600'
+                        : 'border-neutral-400 bg-neutral-100 dark:bg-neutral-800 text-foreground'
+                    }`}
                 >
                   <ChefHat className="size-3 mr-1" />
                   {liveStatus}
@@ -2894,8 +3329,8 @@ export function CustomerMenu() {
                       liveStatus === 'completed' || liveStatus === 'served'
                         ? '100%'
                         : liveStatus === 'preparing' || liveStatus === 'ready'
-                        ? '66%'
-                        : '33%',
+                          ? '66%'
+                          : '33%',
                   }}
                 />
               </div>
@@ -2976,7 +3411,10 @@ export function CustomerMenu() {
                 </label>
                 <button
                   type="button"
-                  onClick={() => loadLiveTables()}
+                  onClick={() => {
+                    loadLiveTables(true)
+                    fetchWaitlistStatus(undefined, true)
+                  }}
                   className="text-[10px] font-bold text-primary hover:underline flex items-center gap-1 cursor-pointer"
                 >
                   <RefreshCw className="size-2.5" />
@@ -3005,12 +3443,12 @@ export function CustomerMenu() {
                       t.status === 'occupied'
                         ? 'Occupied'
                         : t.status === 'reserved'
-                        ? 'Reserved'
-                        : t.status === 'cleaning'
-                        ? 'Cleaning'
-                        : isAvailable
-                        ? 'Available'
-                        : 'Unavailable'
+                          ? 'Reserved'
+                          : t.status === 'cleaning'
+                            ? 'Cleaning'
+                            : isAvailable
+                              ? 'Available'
+                              : 'Unavailable'
 
                     return (
                       <button
@@ -3040,8 +3478,8 @@ export function CustomerMenu() {
                               isSelected
                                 ? 'bg-white/20 text-white'
                                 : isAvailable
-                                ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
-                                : 'bg-destructive/15 text-destructive'
+                                  ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                                  : 'bg-destructive/15 text-destructive'
                             )}
                           >
                             {statusLabel}
@@ -3091,28 +3529,57 @@ export function CustomerMenu() {
               )}
             </div>
 
-            {!showWaitlistForm && (
-              <form onSubmit={handleSetTable} className="space-y-3 pt-1">
-                <Input
-                  type="text"
-                  placeholder="Or enter available table (e.g. T2, Table 4)"
-                  value={manualTableInput}
-                  onChange={(e) => {
-                    setManualTableInput(e.target.value)
-                    setTableSelectionError(null)
+            {!showWaitlistForm && (() => {
+              const allTablesBooked = diningTables.length > 0 && availableDiningTables.length === 0
+              const isManualInputDisabled = Boolean(waitlistEntry) || allTablesBooked
+              return (
+                <form
+                  onSubmit={(e) => {
+                    if (isManualInputDisabled) {
+                      e.preventDefault()
+                      return
+                    }
+                    handleSetTable(e)
                   }}
-                  autoFocus
-                  className="text-center font-bold text-base h-11 rounded-xl"
-                />
-                <Button
-                  type="submit"
-                  disabled={!manualTableInput.trim()}
-                  className="w-full h-11 rounded-xl font-bold cursor-pointer bg-emerald-600 hover:bg-emerald-700 text-white"
+                  className={cn('space-y-3 pt-1', isManualInputDisabled && 'opacity-50')}
                 >
-                  Confirm Available Table
-                </Button>
-              </form>
-            )}
+                  <Input
+                    type="text"
+                    disabled={isManualInputDisabled}
+                    placeholder={
+                      waitlistEntry
+                        ? waitlistEntry.preferredTable
+                          ? `Waitlist active for ${formatTableLabel(waitlistEntry.preferredTable)}`
+                          : 'Waitlist active — table auto-assigns'
+                        : allTablesBooked
+                        ? 'No tables available right now'
+                        : 'Or enter available table (e.g. T2, Table 4)'
+                    }
+                    value={isManualInputDisabled ? '' : manualTableInput}
+                    onChange={(e) => {
+                      if (isManualInputDisabled) return
+                      setManualTableInput(e.target.value)
+                      setTableSelectionError(null)
+                    }}
+                    autoFocus={!isManualInputDisabled}
+                    className={cn(
+                      'text-center font-bold text-base h-11 rounded-xl',
+                      isManualInputDisabled && 'cursor-not-allowed bg-muted/50'
+                    )}
+                  />
+                  <Button
+                    type="submit"
+                    disabled={isManualInputDisabled || !manualTableInput.trim()}
+                    className={cn(
+                      'w-full h-11 rounded-xl font-bold bg-emerald-600 hover:bg-emerald-700 text-white',
+                      isManualInputDisabled ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'
+                    )}
+                  >
+                    Confirm Available Table
+                  </Button>
+                </form>
+              )
+            })()}
 
             <div className="relative my-2">
               <div className="absolute inset-0 flex items-center">
@@ -3319,8 +3786,8 @@ export function CustomerMenu() {
                                     isDone && !isCurrent
                                       ? 'bg-emerald-500 text-black shadow-xs font-black'
                                       : isCurrent
-                                      ? 'bg-primary text-primary-foreground ring-2 sm:ring-4 ring-primary/20 animate-pulse shadow-md font-black scale-105 sm:scale-110'
-                                      : 'bg-card border border-border text-muted-foreground/60'
+                                        ? 'bg-primary text-primary-foreground ring-2 sm:ring-4 ring-primary/20 animate-pulse shadow-md font-black scale-105 sm:scale-110'
+                                        : 'bg-card border border-border text-muted-foreground/60'
                                   )}
                                 >
                                   {isDone && !isCurrent ? (
@@ -3335,8 +3802,8 @@ export function CustomerMenu() {
                                     isCurrent
                                       ? 'font-black text-foreground'
                                       : isDone
-                                      ? 'font-bold text-emerald-600 dark:text-emerald-400'
-                                      : 'text-muted-foreground/60 font-medium'
+                                        ? 'font-bold text-emerald-600 dark:text-emerald-400'
+                                        : 'text-muted-foreground/60 font-medium'
                                   )}
                                 >
                                   {st.shortLabel}
@@ -3835,8 +4302,8 @@ export function CustomerMenu() {
                   {queueOrders.length > 0 && prepOrders.length > 0
                     ? `${queueOrders.length} in Queue · ${prepOrders.length} in Kitchen Prep`
                     : queueOrders.length > 0
-                    ? `${queueOrders.length} order waiting in Kitchen Queue`
-                    : `${prepOrders.length} order actively cooking in Kitchen`}
+                      ? `${queueOrders.length} order waiting in Kitchen Queue`
+                      : `${prepOrders.length} order actively cooking in Kitchen`}
                 </p>
                 <p className="text-[11px] text-muted-foreground">
                   Tap to track live cooking progress & queue orders
@@ -4247,7 +4714,7 @@ export function CustomerMenu() {
                                     isOutOfStock ? 'grayscale opacity-60' : 'group-hover:scale-105'
                                   )}
                                   onError={(e) => {
-                                    ;(e.target as HTMLElement).style.display = 'none'
+                                    ; (e.target as HTMLElement).style.display = 'none'
                                   }}
                                 />
                               ) : (
@@ -4529,10 +4996,10 @@ export function CustomerMenu() {
                         {locationData.vehicleName && locationData.vehicleNumber
                           ? `🚗 ${locationData.vehicleName} (${locationData.vehicleNumber})`
                           : locationData.vehicleNumber
-                          ? `🚗 ${locationData.vehicleNumber}`
-                          : locationData.vehicleName
-                          ? `🚗 ${locationData.vehicleName}`
-                          : 'Car Spot Unset'}
+                            ? `🚗 ${locationData.vehicleNumber}`
+                            : locationData.vehicleName
+                              ? `🚗 ${locationData.vehicleName}`
+                              : 'Car Spot Unset'}
                       </p>
                     </div>
                   </div>
@@ -4602,7 +5069,7 @@ export function CustomerMenu() {
                   <div className="flex items-center gap-1.5 shrink-0">
                     {tableNumber && !isSelectedTableUnavailable && (
                       <Badge variant="outline" className="text-[10px] bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30">
-                        Available
+                        {isAssignedWaitlistTable ? 'Assigned' : 'Available'}
                       </Badge>
                     )}
                     {!isAppendMode && (
@@ -4621,8 +5088,8 @@ export function CustomerMenu() {
                             ? 'Done'
                             : 'Change'
                           : showCartTablePicker
-                          ? 'Hide'
-                          : 'Tables'}
+                            ? 'Hide'
+                            : 'Tables'}
                       </Button>
                     )}
                   </div>
@@ -4637,7 +5104,10 @@ export function CustomerMenu() {
                       </span>
                       <button
                         type="button"
-                        onClick={() => loadLiveTables(true)}
+                        onClick={() => {
+                          loadLiveTables(true)
+                          fetchWaitlistStatus(undefined, true)
+                        }}
                         className="text-[10px] font-bold text-primary hover:underline inline-flex items-center gap-1 cursor-pointer"
                       >
                         <RefreshCw className="size-2.5" />
@@ -4688,12 +5158,12 @@ export function CustomerMenu() {
                               t.status === 'occupied'
                                 ? 'Occupied'
                                 : t.status === 'reserved'
-                                ? 'Reserved'
-                                : t.status === 'cleaning'
-                                ? 'Cleaning'
-                                : isAvailable
-                                ? 'Available'
-                                : 'Unavailable'
+                                  ? 'Reserved'
+                                  : t.status === 'cleaning'
+                                    ? 'Cleaning'
+                                    : isAvailable
+                                      ? 'Available'
+                                      : 'Unavailable'
 
                             return (
                               <button
@@ -4735,8 +5205,8 @@ export function CustomerMenu() {
                                       isSelected
                                         ? 'bg-white/20 text-white'
                                         : isAvailable
-                                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
-                                        : 'bg-destructive/15 text-destructive'
+                                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
+                                          : 'bg-destructive/15 text-destructive'
                                     )}
                                   >
                                     {statusLabel}
@@ -4929,7 +5399,7 @@ export function CustomerMenu() {
                           } else {
                             localStorage.removeItem('rms_customer_phone')
                           }
-                        } catch {}
+                        } catch { }
                       }}
                       className="h-9 text-xs rounded-xl"
                     />

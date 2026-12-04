@@ -99,10 +99,15 @@ export function findMatchingTable<T extends { id?: string; tableNumber: string }
   return tables.find((t) => normalizeTableLookupKey(t.tableNumber) === normalizedRef)
 }
 
+export function formatTableLabel(tableNumber?: string | number | null): string {
+  const raw = String(tableNumber ?? '').trim()
+  if (!raw) return 'Table'
+  if (/^table\b/i.test(raw)) return raw
+  return `Table ${raw}`
+}
+
 export function formatUnavailableTableMessage(tableNumber: string, status: string): string {
-  const label = tableNumber.toLowerCase().startsWith('table')
-    ? tableNumber
-    : `Table ${tableNumber}`
+  const label = formatTableLabel(tableNumber)
 
   switch (status.toLowerCase()) {
     case 'occupied':
@@ -168,5 +173,28 @@ export function writeCustomerClientCache<T>(
     window.sessionStorage.setItem(key, JSON.stringify(envelope))
   } catch {
     // Ignore storage quota / privacy mode errors
+  }
+}
+
+export function clearCustomerClientSessionState(options?: { preserveGuestPrefill?: boolean }): void {
+  if (typeof window === 'undefined') return
+  try {
+    window.sessionStorage.removeItem('rms_waitlist_entry_tab')
+    window.sessionStorage.removeItem('rms_waitlist_guest_id')
+    window.sessionStorage.removeItem('rms_waitlist_notified_key')
+    Object.values(CUSTOMER_CACHE_KEYS).forEach((cacheKey) => {
+      window.sessionStorage.removeItem(cacheKey)
+    })
+    window.localStorage.removeItem('rms_waitlist_entry')
+    if (!options?.preserveGuestPrefill) {
+      window.localStorage.removeItem('rms_customer_name')
+      window.localStorage.removeItem('rms_customer_phone')
+      window.localStorage.removeItem('rms_customer_table')
+      window.localStorage.removeItem('rms_party_member_id')
+      window.localStorage.removeItem('rms_party_member_name')
+      window.localStorage.removeItem('resto_saved_coupon')
+    }
+  } catch {
+    // Ignore storage errors
   }
 }

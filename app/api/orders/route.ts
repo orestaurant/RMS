@@ -28,6 +28,7 @@ import { buildTableNumberVariants, getEffectiveTableStatus, formatUnavailableTab
 import {
   resolveDineInTable,
   validateAndClaimDineInTable,
+  markWaitlistEntryStatus,
   TableBookingConflictError,
   type ResolvedTableRecord,
 } from '@/api/services/tables.service'
@@ -519,6 +520,25 @@ export async function POST(request: NextRequest) {
 
     let claimedTableRecord: ResolvedTableRecord | null = resolvedTableData
     const claimedPartyGroup = (claimedTableRecord?.metadata as any)?.partyGroup || null
+    const claimedWaitlistMeta =
+      (claimedTableRecord?.metadata as any)?.waitlistAssigned ||
+      (claimedTableRecord?.metadata as any)?.seatedWaitlist ||
+      null
+    const isWaitlistAssignedOrder = Boolean(
+      claimedWaitlistMeta &&
+        ((resolvedCustomerId &&
+          claimedWaitlistMeta.customerId &&
+          String(resolvedCustomerId) === String(claimedWaitlistMeta.customerId)) ||
+          (body.waitlistEntryId &&
+            claimedWaitlistMeta.entryId &&
+            String(body.waitlistEntryId) === String(claimedWaitlistMeta.entryId)) ||
+          (body.guestSessionId &&
+            claimedWaitlistMeta.guestSessionId &&
+            String(body.guestSessionId) === String(claimedWaitlistMeta.guestSessionId)) ||
+          (normalizedCustomerPhone &&
+            claimedWaitlistMeta.customerPhone &&
+            normalizedCustomerPhone === normalizePhoneForStorage(claimedWaitlistMeta.customerPhone)))
+    )
     const isPartyGroupOrder = Boolean(
       claimedPartyGroup &&
         ((body.partyGroupId && String(body.partyGroupId) === String(claimedPartyGroup.id)) ||
@@ -535,13 +555,17 @@ export async function POST(request: NextRequest) {
       finalTableNumber = claimedTableRecord.tableNumber
 
       // Fast-fail for customer orders if table is already occupied or unavailable
-      // (unless this order belongs to an active Party Group on the occupied table)
+      // (unless this order belongs to an active Party Group or the waitlist-assigned customer)
       if (isDineIn && !isStaffPosOrder) {
         const effectiveStatus = getEffectiveTableStatus(
           claimedTableRecord.status,
           claimedTableRecord.metadata
         )
-        if (effectiveStatus !== 'available' && !(isPartyGroupOrder && effectiveStatus === 'occupied')) {
+        if (
+          effectiveStatus !== 'available' &&
+          !(isPartyGroupOrder && effectiveStatus === 'occupied') &&
+          !(isWaitlistAssignedOrder && (effectiveStatus === 'reserved' || effectiveStatus === 'occupied'))
+        ) {
           return NextResponse.json(
             {
               success: false,
@@ -906,6 +930,7 @@ export async function POST(request: NextRequest) {
           table: claimedTableRecord,
           isStaffPosOrder,
           allowOccupiedPartyOrder: isPartyGroupOrder,
+          allowWaitlistAssignedOrder: isWaitlistAssignedOrder,
         })
       }
 
@@ -1010,6 +1035,20 @@ export async function POST(request: NextRequest) {
           .catch((e) => {
             console.warn('Could not mark review discount claimed:', e)
           })
+      )
+    }
+
+    if (isDineIn && isWaitlistAssignedOrder && claimedTableRecord) {
+      postOrderUpdates.push(
+        markWaitlistEntryStatus({
+          restaurantId: claimedWaitlistMeta?.restaurantId || restaurantId,
+          organizationId,
+          entryId: claimedWaitlistMeta?.entryId || body.waitlistEntryId || null,
+          tableId: claimedTableRecord.id,
+          customerId: resolvedCustomerId,
+          guestSessionId: body.guestSessionId || null,
+          nextStatus: 'seated',
+        })
       )
     }
 

@@ -12,6 +12,7 @@ import { verifyJWT, getAdminTokenFromRequest } from '@/lib/auth'
 import { syncCustomerOrderStats } from '@/lib/customer-stats'
 import { invalidatePOSTablesCache } from '@/lib/pos-cache'
 import { normalizePhoneForStorage } from '@/lib/phone'
+import { assignFreedTableToWaitlist } from '@/api/services/tables.service'
 
 export async function POST(
   request: NextRequest,
@@ -287,6 +288,16 @@ export async function POST(
     ])
 
     invalidatePOSTablesCache()
+    if (existing.tableId) {
+      assignFreedTableToWaitlist({
+        tableId: existing.tableId,
+        tableNumber: existing.table?.tableNumber || '',
+        capacity: existing.table?.capacity || 4,
+        restaurantId: existing.restaurantId,
+        organizationId: existing.organizationId,
+        branchId: existing.branchId,
+      }).catch(() => {})
+    }
     removeBillRequestNotifications({
       tableNumber: existing.table?.tableNumber || null,
       billId: existing.id,

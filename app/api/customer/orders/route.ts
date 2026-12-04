@@ -18,6 +18,7 @@ import { getEffectiveTableStatus, formatUnavailableTableMessage } from '@/lib/ut
 import {
   resolveDineInTable,
   validateAndClaimDineInTable,
+  markWaitlistEntryStatus,
   TableBookingConflictError,
 } from '@/api/services/tables.service'
 import { buildLiveBatchOrderIndex, getLiveBatchWindowSeconds } from '@/lib/live-batch-manager'
@@ -812,6 +813,9 @@ export async function POST(request: NextRequest) {
             select: { id: true, tableNumber: true, status: true, metadata: true },
           })
 
+    let isWaitlistAssignedOrder = false
+    let claimedWaitlistMeta: any = null
+
     if (!resolvedTable) {
       const hasTables =
         (await prisma.restaurantTable.count({
@@ -834,7 +838,23 @@ export async function POST(request: NextRequest) {
       }
     } else {
       const effectiveStatus = getEffectiveTableStatus(resolvedTable.status, resolvedTable.metadata)
-      if (effectiveStatus !== 'available') {
+      claimedWaitlistMeta =
+        (resolvedTable.metadata as any)?.waitlistAssigned ||
+        (resolvedTable.metadata as any)?.seatedWaitlist ||
+        null
+      isWaitlistAssignedOrder = Boolean(
+        claimedWaitlistMeta &&
+          ((session.customerId &&
+            claimedWaitlistMeta.customerId &&
+            String(session.customerId) === String(claimedWaitlistMeta.customerId)) ||
+            (body.waitlistEntryId &&
+              claimedWaitlistMeta.entryId &&
+              String(body.waitlistEntryId) === String(claimedWaitlistMeta.entryId)))
+      )
+      if (
+        effectiveStatus !== 'available' &&
+        !(isWaitlistAssignedOrder && (effectiveStatus === 'reserved' || effectiveStatus === 'occupied'))
+      ) {
         return NextResponse.json(
           {
             success: false,
@@ -908,6 +928,7 @@ export async function POST(request: NextRequest) {
         await validateAndClaimDineInTable(tx, {
           table: resolvedTable,
           isStaffPosOrder: false,
+          allowWaitlistAssignedOrder: isWaitlistAssignedOrder,
         })
       }
 
@@ -950,6 +971,17 @@ export async function POST(request: NextRequest) {
     }).catch((err) => {
       console.warn('Failed to increment customer stats:', err)
     })
+
+    if (isWaitlistAssignedOrder && resolvedTable) {
+      await markWaitlistEntryStatus({
+        restaurantId: claimedWaitlistMeta?.restaurantId || branch.restaurantId,
+        organizationId: branch.organizationId,
+        entryId: claimedWaitlistMeta?.entryId || body.waitlistEntryId || null,
+        tableId: resolvedTable.id,
+        customerId: session.customerId,
+        nextStatus: 'seated',
+      }).catch(() => {})
+    }
 
     // 5. Register directly in KDS live order queue
     registerActiveLiveOrder({

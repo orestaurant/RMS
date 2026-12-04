@@ -72,6 +72,7 @@ import {
 } from '@/components/ui/dropdown-menu'
 import { useAuthContext, clearAuthCache } from '@/hooks/useAuthContext'
 import { useSidebarCounts } from '@/hooks/useSidebarCounts'
+import { clearCustomerClientSessionState } from '@/lib/utils'
 
 const REST_EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 
@@ -196,6 +197,7 @@ export function AppSidebar() {
       setLoggingOut(true)
       clearAuthCache()
       if (isCustomer) {
+        clearCustomerClientSessionState()
         await fetch('/api/customer/auth/logout', { method: 'POST' })
         router.refresh()
         window.location.href = '/customer/login'

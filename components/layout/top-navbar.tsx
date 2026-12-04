@@ -213,12 +213,16 @@ export function TopNavbar({ title, subtitle, leftSlot, children }: TopNavbarProp
             }
             const body = (n.body || '').toLowerCase()
             const notifTitle = (n.title || '').toLowerCase()
+            const isWaitlistAssignment =
+              Boolean((n.metadata as any)?.waitlistEntryId) ||
+              body.includes('assigned to you')
             if (
-              notifTitle.includes('new order #') ||
-              body.includes('table is now available') ||
-              body.includes('ready for customer settlement') ||
-              notifTitle.includes('invoice #') ||
-              notifTitle.includes('bill #')
+              !isWaitlistAssignment &&
+              (notifTitle.includes('new order #') ||
+                body.includes('table is now available') ||
+                body.includes('ready for customer settlement') ||
+                notifTitle.includes('invoice #') ||
+                notifTitle.includes('bill #'))
             ) {
               return false
             }

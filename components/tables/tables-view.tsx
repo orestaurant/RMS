@@ -616,6 +616,7 @@ export function TablesView() {
 
   // KPI Detail Drawer state
   const [kpiDrawerStatus, setKpiDrawerStatus] = useState<TableStatus | null>(null)
+  const [waitlistToast, setWaitlistToast] = useState<string | null>(null)
 
   // Add Table Modal state
   const [isAddOpen, setIsAddOpen] = useState(false)
@@ -940,6 +941,25 @@ export function TablesView() {
       if (!res.ok || !json.success) {
         throw new Error(json.message || 'Failed to update table status')
       }
+
+      if (newStatus === 'available') {
+        try {
+          if (typeof BroadcastChannel !== 'undefined') {
+            const ch = new BroadcastChannel('rms_waitlist_sync')
+            ch.postMessage({ ts: Date.now(), tableId })
+            ch.close()
+          }
+          localStorage.setItem('rms_waitlist_sync_ts', String(Date.now()))
+        } catch {}
+
+        if (json.data?.waitlistAssigned) {
+          const assigned = json.data.waitlistAssigned
+          const custName = assigned.entry?.customerName || 'Waitlist Guest'
+          const tblLabel = assigned.tableLabel || `Table ${assigned.tableNumber}`
+          setWaitlistToast(`${tblLabel} freed and auto-assigned to ${custName}.`)
+          fetchTables()
+        }
+      }
     } catch (err) {
       console.error('Failed to update table status, reverting:', err)
       fetchTables()
@@ -1083,6 +1103,19 @@ export function TablesView() {
 
   return (
     <main className="flex flex-col gap-6 p-4 sm:p-6">
+      {waitlistToast && (
+        <div className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-4 py-2.5 flex items-center justify-between gap-3 text-xs font-semibold text-emerald-700 dark:text-emerald-300 animate-in fade-in">
+          <span>{waitlistToast}</span>
+          <button
+            type="button"
+            onClick={() => setWaitlistToast(null)}
+            className="text-[11px] font-bold hover:underline cursor-pointer shrink-0"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {/* Top Banner: Waiter Tip Tracker with Compact Walk-In Mode */}
       {isWaiter && <WaiterTipTracker waiterId={auth?.id} />}
 

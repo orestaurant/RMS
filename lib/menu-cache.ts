@@ -3,8 +3,16 @@
  * Eliminates redundant PostgreSQL queries and delivers sub-5ms API response times.
  */
 
+import dns from 'dns'
 import { inflateRawSync, inflateSync } from 'zlib'
 import { invalidatePOSMenuCache } from './pos-cache'
+
+// Prefer IPv4 on Windows/dual-stack hosts where broken IPv6 routes cause fetch stalls/timeouts
+try {
+  dns.setDefaultResultOrder('ipv4first')
+} catch {
+  // Ignore in edge/non-Node runtimes
+}
 
 export interface CachedRecipeIngredient {
   inventoryItemId?: string
@@ -797,7 +805,7 @@ Return ONLY valid JSON with this exact schema:
       "name": "Paneer Tikka",
       "category": "Starters",
       "price": 260,
-      "description": "Short description if visible, else empty string",
+      "description": "",
       "isVeg": true,
       "isSpicy": false,
       "prepTime": 15,
@@ -810,6 +818,7 @@ Return ONLY valid JSON with this exact schema:
 Rules:
 - If an item has multiple sizes/portions (Half/Full, Small/Medium/Large, Regular/Large), set "price" to the base/smallest numeric price and list all portions in "variants". Otherwise omit "variants" or leave [].
 - "price" must be a positive number (no currency symbols).
+- Keep "description" empty string "" unless a brief description is explicitly printed on the menu.
 - Infer "isVeg" accurately from green/red dots, [V]/[NV], or dish ingredients (chicken/mutton/fish/egg/prawns = false).
 - Group items cleanly under their menu section/category name (default "Main Course" if none visible).
 - Do not invent dishes that are not in the menu.`
@@ -883,10 +892,101 @@ function extractJsonObjectFromModelText(rawText: string): any | null {
       try {
         return JSON.parse(cleaned.slice(start, end + 1))
       } catch {
-        return null
+        // Fall through to truncated-array recovery
+      }
+    }
+    // Recover complete item objects if response was truncated mid-stream
+    const itemsKeyIdx = cleaned.indexOf('"items"')
+    if (itemsKeyIdx !== -1) {
+      const arrayStart = cleaned.indexOf('[', itemsKeyIdx)
+      if (arrayStart !== -1) {
+        const recovered: any[] = []
+        let depth = 0
+        let objStart = -1
+        let inString = false
+        let escaped = false
+        for (let i = arrayStart + 1; i < cleaned.length; i++) {
+          const ch = cleaned[i]
+          if (escaped) {
+            escaped = false
+            continue
+          }
+          if (ch === '\\') {
+            if (inString) escaped = true
+            continue
+          }
+          if (ch === '"') {
+            inString = !inString
+            continue
+          }
+          if (inString) continue
+          if (ch === '{') {
+            if (depth === 0) objStart = i
+            depth++
+          } else if (ch === '}') {
+            depth--
+            if (depth === 0 && objStart !== -1) {
+              try {
+                recovered.push(JSON.parse(cleaned.slice(objStart, i + 1)))
+              } catch {
+                // Skip malformed partial object
+              }
+              objStart = -1
+            }
+          }
+        }
+        if (recovered.length > 0) {
+          return { items: recovered, warnings: [] }
+        }
       }
     }
     return null
+  }
+}
+
+async function fetchWithAttemptTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number
+): Promise<Response> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    return await fetch(url, { ...init, signal: controller.signal })
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+function mergeParsedMenuResults(
+  results: ParsedMenuResult[],
+  engineFallback: ParsedMenuResult['parserEngine']
+): ParsedMenuResult {
+  const items: ParsedMenuItem[] = []
+  const catSet = new Set<string>()
+  const seen = new Set<string>()
+  const warnings: string[] = []
+  let parserEngine = engineFallback
+
+  for (const res of results) {
+    if (res.parserEngine) parserEngine = res.parserEngine
+    for (const w of res.warnings || []) {
+      if (w && !warnings.includes(w)) warnings.push(w)
+    }
+    for (const item of res.items || []) {
+      const key = `${item.category.toLowerCase()}::${item.name.toLowerCase()}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      catSet.add(item.category)
+      items.push(item)
+    }
+  }
+
+  return {
+    categories: Array.from(catSet),
+    items,
+    warnings,
+    parserEngine,
   }
 }
 
@@ -896,94 +996,145 @@ async function callVisionOrTextAI(params: {
 }): Promise<{ result: ParsedMenuResult | null; error?: string }> {
   const geminiKey = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '').trim()
   const openaiKey = (process.env.OPENAI_API_KEY || '').trim()
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), 55_000)
+  const hasPdf = (params.inlineFiles || []).some((f) => f.mimeType === 'application/pdf')
+  const attemptTimeoutMs = hasPdf ? 35_000 : 25_000
   let lastError: string | undefined
+  let anyTimedOut = false
 
-  try {
-    if (geminiKey) {
-      const parts: any[] = [{ text: AI_MENU_PROMPT }]
-      if (params.extractedText) {
-        parts.push({ text: `\n\nExtracted Menu Content:\n${params.extractedText.slice(0, 45000)}` })
-      }
-      for (const f of params.inlineFiles || []) {
-        parts.push({
-          inline_data: {
-            mime_type: f.mimeType,
-            data: f.base64,
-          },
-        })
-      }
+  if (geminiKey) {
+    const parts: any[] = [{ text: AI_MENU_PROMPT }]
+    if (params.extractedText) {
+      parts.push({ text: `\n\nExtracted Menu Content:\n${params.extractedText.slice(0, 45000)}` })
+    }
+    for (const f of params.inlineFiles || []) {
+      parts.push({
+        inline_data: {
+          mime_type: f.mimeType,
+          data: f.base64,
+        },
+      })
+    }
 
-      const geminiModels = [
-        'gemini-flash-latest',
-        'gemini-3.8-flash',
-        'gemini-3.5-flash-lite',
-        'gemini-flash-lite-latest',
-      ]
+    // Verified active, low-latency Vision models in priority order (avoiding retired 2.0/2.5 404s and slow thinking defaults)
+    const geminiModels: Array<{ id: string; disableThinking: boolean; timeoutMs: number }> = [
+      { id: 'gemini-3.5-flash-lite', disableThinking: false, timeoutMs: hasPdf ? 30_000 : 20_000 },
+      { id: 'gemini-flash-lite-latest', disableThinking: false, timeoutMs: hasPdf ? 30_000 : 20_000 },
+      { id: 'gemini-3.5-flash', disableThinking: false, timeoutMs: hasPdf ? 35_000 : 25_000 },
+      { id: 'gemini-3.8-flash', disableThinking: false, timeoutMs: hasPdf ? 30_000 : 20_000 },
+      { id: 'gemini-3.1-flash-lite', disableThinking: false, timeoutMs: hasPdf ? 30_000 : 20_000 },
+      { id: 'gemini-3-flash-preview', disableThinking: false, timeoutMs: 30_000 },
+      { id: 'gemini-flash-latest', disableThinking: true, timeoutMs: 35_000 },
+    ]
 
-      for (const geminiModel of geminiModels) {
-        const res = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent`,
-          {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'x-goog-api-key': geminiKey,
-            },
-            signal: controller.signal,
-            body: JSON.stringify({
-              contents: [{ parts }],
-              generationConfig: {
-                temperature: 0.1,
-                responseMimeType: 'application/json',
+    for (const modelCfg of geminiModels) {
+      let useThinkingBudgetZero = modelCfg.disableThinking
+      const modelTimeoutMs = modelCfg.timeoutMs || attemptTimeoutMs
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const generationConfig: Record<string, any> = {
+            temperature: 0.1,
+            maxOutputTokens: 8192,
+            responseMimeType: 'application/json',
+          }
+          if (useThinkingBudgetZero) {
+            generationConfig.thinkingConfig = { thinkingBudget: 0 }
+          }
+
+          const res = await fetchWithAttemptTimeout(
+            `https://generativelanguage.googleapis.com/v1beta/models/${modelCfg.id}:generateContent`,
+            {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'x-goog-api-key': geminiKey,
               },
-            }),
-          }
-        )
+              body: JSON.stringify({
+                contents: [{ parts }],
+                generationConfig,
+              }),
+            },
+            modelTimeoutMs
+          )
 
-        if (res.ok) {
-          const json = await res.json()
-          const candidateParts: any[] = json?.candidates?.[0]?.content?.parts || []
-          const textPart =
-            candidateParts.find((p) => !p?.thought && typeof p?.text === 'string' && p.text.trim()) ||
-            candidateParts.find((p) => typeof p?.text === 'string' && p.text.trim())
-          const text = textPart?.text || ''
-          if (text) {
-            const parsed = extractJsonObjectFromModelText(text)
-            if (parsed) {
-              const normalized = normalizeAiParsedPayload(parsed, 'gemini-vision')
-              if (normalized.items.length > 0) {
-                return { result: normalized }
+          if (res.ok) {
+            const json = await res.json()
+            const candidateParts: any[] = json?.candidates?.[0]?.content?.parts || []
+            const textPart =
+              candidateParts.find(
+                (p) => !p?.thought && typeof p?.text === 'string' && p.text.trim()
+              ) || candidateParts.find((p) => typeof p?.text === 'string' && p.text.trim())
+            const text = textPart?.text || ''
+            if (text) {
+              const parsed = extractJsonObjectFromModelText(text)
+              if (parsed) {
+                const normalized = normalizeAiParsedPayload(parsed, 'gemini-vision')
+                if (normalized.items.length > 0) {
+                  return { result: normalized }
+                }
+                lastError = 'Gemini read the image but found 0 dishes with valid prices.'
+              } else {
+                lastError = 'Gemini returned an unreadable response format.'
               }
-              lastError = 'Gemini read the image but found 0 dishes with valid prices.'
             } else {
-              lastError = 'Gemini returned an unreadable response format.'
+              lastError = `Gemini (${modelCfg.id}) returned an empty response.`
             }
+            break
           }
-        } else {
+
           const errBody = await res.text().catch(() => '')
-          console.warn(`Gemini (${geminiModel}) menu parse error:`, res.status, errBody)
+          console.warn(`Gemini (${modelCfg.id}) menu parse error:`, res.status, errBody)
+
+          if (
+            res.status === 400 &&
+            useThinkingBudgetZero &&
+            /thinking/i.test(errBody)
+          ) {
+            useThinkingBudgetZero = false
+            continue
+          }
+
           try {
             const errJson = JSON.parse(errBody)
             lastError = errJson?.error?.message || `Gemini API error (${res.status})`
           } catch {
             lastError = `Gemini API error (${res.status})`
           }
-          // Stop trying fallback models if API key itself is invalid/unauthorized
+
           if (res.status === 401 || res.status === 403) {
             break
           }
+          break
+        } catch (err: any) {
+          if (err?.name === 'AbortError') {
+            anyTimedOut = true
+            console.warn(
+              `Gemini (${modelCfg.id}) timed out after ${modelTimeoutMs}ms, trying next fallback...`
+            )
+            lastError = 'AI menu scan timed out. Please try a smaller or clearer image.'
+          } else {
+            console.warn(`Gemini (${modelCfg.id}) request failed:`, err?.message || err)
+            lastError = err?.message || 'AI vision request failed.'
+          }
+          break
         }
       }
-    }
 
-    if (openaiKey) {
-      const imageFiles = (params.inlineFiles || []).filter((f) => f.mimeType.startsWith('image/'))
-      if (imageFiles.length > 0 || params.extractedText) {
+      if (lastError && /api key|permission|unauthorized|forbidden/i.test(lastError)) {
+        break
+      }
+    }
+  }
+
+  if (openaiKey) {
+    const imageFiles = (params.inlineFiles || []).filter((f) => f.mimeType.startsWith('image/'))
+    if (imageFiles.length > 0 || params.extractedText) {
+      try {
         const content: any[] = [{ type: 'text', text: AI_MENU_PROMPT }]
         if (params.extractedText) {
-          content.push({ type: 'text', text: `\n\nExtracted Menu Content:\n${params.extractedText.slice(0, 45000)}` })
+          content.push({
+            type: 'text',
+            text: `\n\nExtracted Menu Content:\n${params.extractedText.slice(0, 45000)}`,
+          })
         }
         for (const img of imageFiles) {
           content.push({
@@ -992,20 +1143,24 @@ async function callVisionOrTextAI(params: {
           })
         }
 
-        const res = await fetch('https://api.openai.com/v1/chat/completions', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${openaiKey}`,
+        const res = await fetchWithAttemptTimeout(
+          'https://api.openai.com/v1/chat/completions',
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${openaiKey}`,
+            },
+            body: JSON.stringify({
+              model: 'gpt-4o-mini',
+              temperature: 0.1,
+              max_tokens: 4096,
+              response_format: { type: 'json_object' },
+              messages: [{ role: 'user', content }],
+            }),
           },
-          signal: controller.signal,
-          body: JSON.stringify({
-            model: 'gpt-4o-mini',
-            temperature: 0.1,
-            response_format: { type: 'json_object' },
-            messages: [{ role: 'user', content }],
-          }),
-        })
+          30_000
+        )
 
         if (res.ok) {
           const json = await res.json()
@@ -1024,18 +1179,25 @@ async function callVisionOrTextAI(params: {
           console.warn('OpenAI menu parse error:', res.status, errBody)
           lastError = lastError || `OpenAI API error (${res.status})`
         }
+      } catch (err: any) {
+        if (err?.name === 'AbortError') {
+          anyTimedOut = true
+          lastError = lastError || 'AI menu scan timed out. Please try a smaller or clearer image.'
+        } else {
+          console.warn('OpenAI menu parse failed:', err?.message || err)
+          lastError = lastError || err?.message || 'AI vision request failed.'
+        }
       }
     }
+  }
 
-    return { result: null, error: lastError }
-  } catch (err: any) {
-    console.warn('Vision/Text AI parse error:', err)
-    return {
-      result: null,
-      error: err?.name === 'AbortError' ? 'AI menu scan timed out. Please try a smaller image.' : (err?.message || 'AI vision request failed.'),
-    }
-  } finally {
-    clearTimeout(timer)
+  return {
+    result: null,
+    error:
+      lastError ||
+      (anyTimedOut
+        ? 'AI menu scan timed out. Please try a smaller or clearer image.'
+        : 'AI vision request failed.'),
   }
 }
 
@@ -1126,20 +1288,61 @@ export async function parseMenuSources(params: {
       }
     }
 
-    const aiAttempt = await callVisionOrTextAI({
-      inlineFiles: visionFiles,
-      extractedText: combinedText || undefined,
-    })
-    if (aiAttempt.result && aiAttempt.result.items.length > 0) {
-      return {
-        ...aiAttempt.result,
-        warnings: [...warnings, ...aiAttempt.result.warnings],
+    if (visionFiles.length <= 2) {
+      const aiAttempt = await callVisionOrTextAI({
+        inlineFiles: visionFiles,
+        extractedText: combinedText || undefined,
+      })
+      if (aiAttempt.result && aiAttempt.result.items.length > 0) {
+        return {
+          ...aiAttempt.result,
+          warnings: [...warnings, ...aiAttempt.result.warnings],
+        }
       }
+      warnings.push(
+        aiAttempt.error ||
+          'Could not extract dishes from the uploaded image/PDF. Please try a clearer photo or paste the menu text.'
+      )
+    } else {
+      // Batch multi-page uploads (2 files per Vision call, up to 2 concurrent) to prevent single-request timeouts
+      const chunks: Array<Array<{ mimeType: string; base64: string }>> = []
+      for (let i = 0; i < visionFiles.length; i += 2) {
+        chunks.push(visionFiles.slice(i, i + 2))
+      }
+      const batchResults: ParsedMenuResult[] = []
+      let batchError: string | undefined
+      for (let i = 0; i < chunks.length; i += 2) {
+        const pair = chunks.slice(i, i + 2)
+        const settled = await Promise.all(
+          pair.map((chunk, offset) =>
+            callVisionOrTextAI({
+              inlineFiles: chunk,
+              extractedText: i === 0 && offset === 0 ? combinedText || undefined : undefined,
+            })
+          )
+        )
+        for (const r of settled) {
+          if (r.result && r.result.items.length > 0) {
+            batchResults.push(r.result)
+          } else if (r.error && !batchError) {
+            batchError = r.error
+          }
+        }
+      }
+      if (batchResults.length > 0) {
+        const merged = mergeParsedMenuResults(batchResults, 'gemini-vision')
+        if (merged.items.length > 0) {
+          return {
+            ...merged,
+            warnings: [...warnings, ...merged.warnings],
+          }
+        }
+      }
+      warnings.push(
+        batchError ||
+          'Could not extract dishes from the uploaded images/PDFs. Please try clearer photos or paste the menu text.'
+      )
     }
-    warnings.push(
-      aiAttempt.error ||
-        'Could not extract dishes from the uploaded image/PDF. Please try a clearer photo or paste the menu text.'
-    )
   }
 
   // 2. For text-based PDF / DOCX / TXT / CSV / pasted text:

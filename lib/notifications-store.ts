@@ -921,6 +921,7 @@ export async function getStaffNotificationsFeed(options: {
 
   const pushUnique = (n: AppNotification) => {
     if (!canSeeNewOrder && n.type === 'new_order') return
+    if ((n.metadata as any)?.customerOnly) return
     if (orphanBillNotifIds.has(n.id)) return
     if (deadOrderKeys.size > 0 && notificationMatchesOrderKeys(n, deadOrderKeys)) return
     if (seenIds.has(n.id)) return
@@ -1051,10 +1052,6 @@ export async function getCustomerNotificationsFeed(options: {
     },
   })
 
-  if (customerOrders.length === 0) {
-    return { notifications: [], unreadCount: 0 }
-  }
-
   const orderNumbers = new Set(customerOrders.map((o) => o.orderNumber))
 
   let dbNotifs: AppNotification[] = []
@@ -1062,7 +1059,7 @@ export async function getCustomerNotificationsFeed(options: {
     const records = await prisma.notification.findMany({
       where: {
         deletedAt: null,
-        notificationType: 'order_prepared',
+        notificationType: { in: ['order_prepared', 'alert'] },
       },
       orderBy: { createdAt: 'desc' },
       take: 40,
@@ -1077,7 +1074,9 @@ export async function getCustomerNotificationsFeed(options: {
   const customerNotifs: AppNotification[] = []
 
   for (const n of combined) {
-    if (n.type !== 'order_prepared') continue
+    const isWaitlistAlert =
+      n.type === 'alert' && Boolean((n.metadata as any)?.waitlistEntryId)
+    if (n.type !== 'order_prepared' && !isWaitlistAlert) continue
     if (seen.has(n.id)) continue
     const matchesCustomer =
       n.customerId === options.customerId ||
