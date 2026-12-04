@@ -516,6 +516,51 @@ export async function resolveWaitlistRestaurant(restaurantId?: string | null) {
   })
 }
 
+export async function resolveWaitlistRestaurantForCaller(params: {
+  restaurantId?: string | null
+  entryId?: string | null
+  customerId?: string | null
+  guestSessionId?: string | null
+}) {
+  const { restaurantId, entryId, customerId, guestSessionId } = params
+  const primary = await resolveWaitlistRestaurant(restaurantId)
+  if (!primary) return null
+  if (!entryId && !customerId && !guestSessionId) return primary
+
+  const getActiveQueue = (metaVal: unknown): WaitlistEntry[] => {
+    const meta = (metaVal as Record<string, any>) || {}
+    const list: WaitlistEntry[] = Array.isArray(meta.waitlist) ? meta.waitlist : []
+    return list.filter(
+      (e) => e.status === 'waiting' || e.status === 'notified' || e.status === 'assigned'
+    )
+  }
+
+  const primaryQueue = getActiveQueue(primary.metadata)
+  if (findCallerWaitlistIndex(primaryQueue, { entryId, customerId, guestSessionId }) >= 0) {
+    return primary
+  }
+
+  if (primary.organizationId) {
+    const siblings = await prisma.restaurant.findMany({
+      where: {
+        organizationId: primary.organizationId,
+        id: { not: primary.id },
+        deletedAt: null,
+      },
+      select: { id: true, organizationId: true, metadata: true },
+      orderBy: { createdAt: 'asc' },
+    })
+    for (const sibling of siblings) {
+      const siblingQueue = getActiveQueue(sibling.metadata)
+      if (findCallerWaitlistIndex(siblingQueue, { entryId, customerId, guestSessionId }) >= 0) {
+        return sibling
+      }
+    }
+  }
+
+  return primary
+}
+
 async function computeRestaurantTurnoverSnapshot(
   restaurantId: string,
   organizationId?: string

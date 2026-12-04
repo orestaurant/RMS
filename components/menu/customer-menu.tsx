@@ -249,10 +249,29 @@ export function CustomerMenu() {
       section: string
       rawSection?: string
       status: string
+      assignedToMe?: boolean
+      assignedEntryId?: string
     }>
   >([])
   const [tablesLoading, setTablesLoading] = useState<boolean>(true)
   const [tableSelectionError, setTableSelectionError] = useState<string | null>(null)
+  const [sessionOrderTables, setSessionOrderTables] = useState<
+    Array<{ key: string; placedAt: number }>
+  >(() => {
+    if (typeof window === 'undefined') return []
+    try {
+      const raw = sessionStorage.getItem('rms_session_order_tables')
+      if (!raw) return []
+      const parsed = JSON.parse(raw)
+      if (!Array.isArray(parsed)) return []
+      const cutoff = Date.now() - 12 * 60 * 60 * 1000
+      return parsed.filter(
+        (x: any) => x?.key && typeof x?.placedAt === 'number' && x.placedAt > cutoff
+      )
+    } catch {
+      return []
+    }
+  })
 
   // 1b. Order Mode & Highway Drive-In Delivery State
   const [orderMode, setOrderMode] = useState<'dine_in' | 'drive_in'>('dine_in')
@@ -372,6 +391,12 @@ export function CustomerMenu() {
   const customerAuthIdRef = useRef<string | null>(null)
   const lastNotifiedAssignmentKeyRef = useRef<string | null>(null)
   const autoClaimedLegacyIdsRef = useRef<Set<string>>(new Set())
+  const lastAppliedUrlTableRef = useRef<string | null>(null)
+  const initializedTableFromStorageRef = useRef<boolean>(false)
+  const initialGuestWaitlistTriggeredRef = useRef<boolean>(false)
+  const [authCheckDone, setAuthCheckDone] = useState<boolean>(false)
+  const [waitlistCheckDone, setWaitlistCheckDone] = useState<boolean>(false)
+  const [partyCheckedTarget, setPartyCheckedTarget] = useState<string>('')
 
   // Append Mode State (Attach dishes to active running live order)
   const [isAppendMode, setIsAppendMode] = useState<boolean>(false)
@@ -544,6 +569,8 @@ export function CustomerMenu() {
       }
     } catch {
       // Ignore transient auth check failures on public menu
+    } finally {
+      setAuthCheckDone(true)
     }
   }, [])
 
@@ -645,15 +672,22 @@ export function CustomerMenu() {
     }
 
     const savedTable = typeof window !== 'undefined' ? localStorage.getItem('rms_customer_table') : null
+    const cleanUrlTable = urlTable ? urlTable.trim() : ''
 
-    if (urlTable && urlTable.trim()) {
-      const clean = urlTable.trim()
-      setTableNumber(clean)
-      setIsTableLocked(true)
-      localStorage.setItem('rms_customer_table', clean)
-    } else if (savedTable && savedTable.trim()) {
+    if (cleanUrlTable) {
+      if (lastAppliedUrlTableRef.current !== cleanUrlTable) {
+        lastAppliedUrlTableRef.current = cleanUrlTable
+        initializedTableFromStorageRef.current = true
+        setTableNumber(cleanUrlTable)
+        setIsTableLocked(true)
+        localStorage.setItem('rms_customer_table', cleanUrlTable)
+      }
+    } else if (!initializedTableFromStorageRef.current && savedTable && savedTable.trim()) {
+      initializedTableFromStorageRef.current = true
       setTableNumber(savedTable.trim())
       setIsTableLocked(true)
+    } else {
+      initializedTableFromStorageRef.current = true
     }
   }, [searchParams])
 
@@ -737,6 +771,32 @@ export function CustomerMenu() {
     }
   }, [urlRestaurantId])
 
+  const markSessionOrderTable = useCallback(
+    (tblNum?: string | null, tblId?: string | null) => {
+      const keysToAdd = new Set<string>()
+      const norm = normalizeTableLookupKey(tblNum)
+      if (norm) keysToAdd.add(norm)
+      if (tblId) keysToAdd.add(tblId)
+      if (keysToAdd.size === 0) return
+
+      const now = Date.now()
+      setSessionOrderTables((prev) => {
+        const filtered = prev.filter((item) => !keysToAdd.has(item.key))
+        const next = [
+          ...filtered,
+          ...Array.from(keysToAdd).map((key) => ({ key, placedAt: now })),
+        ]
+        if (typeof window !== 'undefined') {
+          try {
+            sessionStorage.setItem('rms_session_order_tables', JSON.stringify(next))
+          } catch { }
+        }
+        return next
+      })
+    },
+    []
+  )
+
   // Fetch real-time restaurant table statuses so customers only book available tables
   const loadLiveTables = useCallback(
     async (forceFresh = false) => {
@@ -744,6 +804,14 @@ export function CustomerMenu() {
         const params = new URLSearchParams({ public: '1' })
         if (urlRestaurantId) params.set('restaurantId', urlRestaurantId)
         if (forceFresh) params.set('fresh', '1')
+        const activeEntryId = waitlistEntryRef.current?.id
+        if (activeEntryId) params.set('entryId', activeEntryId)
+        if (!customerAuthIdRef.current && typeof window !== 'undefined') {
+          try {
+            const gid = sessionStorage.getItem('rms_waitlist_guest_id')
+            if (gid) params.set('guestSessionId', gid)
+          } catch { }
+        }
         const res = await fetch(`/api/tables?${params.toString()}`, { cache: 'no-store' })
         if (!res.ok) return
         const json = await res.json()
@@ -785,30 +853,127 @@ export function CustomerMenu() {
   )
 
   const isAssignedWaitlistTable = Boolean(
-    assignedWaitlistInfo &&
     matchedSelectedTable &&
-    String(matchedSelectedTable.status).toLowerCase() === 'reserved' &&
-    (assignedWaitlistInfo.tableId === matchedSelectedTable.id ||
-      normalizeTableLookupKey(assignedWaitlistInfo.tableNumber) ===
-      normalizeTableLookupKey(matchedSelectedTable.tableNumber))
+      (matchedSelectedTable.assignedToMe ||
+        ((String(matchedSelectedTable.status).toLowerCase() === 'reserved' ||
+          String(matchedSelectedTable.status).toLowerCase() === 'occupied') &&
+          ((assignedWaitlistInfo &&
+            (assignedWaitlistInfo.tableId === matchedSelectedTable.id ||
+              normalizeTableLookupKey(assignedWaitlistInfo.tableNumber) ===
+                normalizeTableLookupKey(matchedSelectedTable.tableNumber))) ||
+            (waitlistEntry &&
+              (waitlistEntry.status === 'assigned' || waitlistEntry.status === 'notified') &&
+              ((waitlistEntry.assignedTableId || waitlistEntry.offeredTableId) ===
+                matchedSelectedTable.id ||
+                normalizeTableLookupKey(
+                  waitlistEntry.assignedTableNumber || waitlistEntry.offeredTableNumber
+                ) === normalizeTableLookupKey(matchedSelectedTable.tableNumber))))))
+  )
+
+  const isSessionOrderedTable = Boolean(
+    matchedSelectedTable &&
+      String(matchedSelectedTable.status).toLowerCase() === 'occupied' &&
+      ((confirmedOrder?.tableNumber &&
+        normalizeTableLookupKey(confirmedOrder.tableNumber) ===
+          normalizeTableLookupKey(matchedSelectedTable.tableNumber)) ||
+        sessionOrderTables.some(
+          (entry) =>
+            entry.key === matchedSelectedTable.id ||
+            entry.key === normalizeTableLookupKey(matchedSelectedTable.tableNumber)
+        ))
+  )
+
+  const isTableOwnedByCaller = useCallback(
+    (t: (typeof liveTables)[number]) => {
+      const statusLower = String(t.status).toLowerCase()
+      if (t.assignedToMe) return true
+      if (
+        (statusLower === 'reserved' || statusLower === 'occupied') &&
+        ((assignedWaitlistInfo &&
+          (assignedWaitlistInfo.tableId === t.id ||
+            normalizeTableLookupKey(assignedWaitlistInfo.tableNumber) ===
+              normalizeTableLookupKey(t.tableNumber))) ||
+          (waitlistEntry &&
+            (waitlistEntry.status === 'assigned' || waitlistEntry.status === 'notified') &&
+            ((waitlistEntry.assignedTableId || waitlistEntry.offeredTableId) === t.id ||
+              normalizeTableLookupKey(
+                waitlistEntry.assignedTableNumber || waitlistEntry.offeredTableNumber
+              ) === normalizeTableLookupKey(t.tableNumber))))
+      ) {
+        return true
+      }
+      if (statusLower === 'occupied') {
+        const norm = normalizeTableLookupKey(t.tableNumber)
+        if (
+          (confirmedOrder?.tableNumber &&
+            normalizeTableLookupKey(confirmedOrder.tableNumber) === norm) ||
+          sessionOrderTables.some((entry) => entry.key === t.id || entry.key === norm)
+        ) {
+          return true
+        }
+        if (
+          partyGroup &&
+          (partyMemberId ||
+            (partyGroup.tableNumber &&
+              partyGroup.tableNumber.toLowerCase() === t.tableNumber.toLowerCase()))
+        ) {
+          return true
+        }
+      }
+      return false
+    },
+    [
+      assignedWaitlistInfo,
+      waitlistEntry,
+      confirmedOrder?.tableNumber,
+      sessionOrderTables,
+      partyGroup,
+      partyMemberId,
+    ]
   )
 
   const isSelectedTableUnavailable = Boolean(
     orderMode === 'dine_in' &&
-    !isAppendMode &&
-    tableNumber &&
-    matchedSelectedTable &&
-    !isTableAvailableStatus(matchedSelectedTable.status) &&
-    !(isPartyTableSession && String(matchedSelectedTable.status).toLowerCase() === 'occupied') &&
-    !isAssignedWaitlistTable
+      !isAppendMode &&
+      tableNumber &&
+      matchedSelectedTable &&
+      !isTableAvailableStatus(matchedSelectedTable.status) &&
+      !(isPartyTableSession && String(matchedSelectedTable.status).toLowerCase() === 'occupied') &&
+      !isAssignedWaitlistTable &&
+      !isSessionOrderedTable
   )
 
-  // Clear or warn immediately when pre-selected/cached table is occupied or unavailable
-  // (Skip clearing for active Party Group sessions or auto-assigned Waitlist tables)
+  // Clear or warn only when pre-selected/cached table is genuinely occupied/unavailable by someone else
+  // (Skip clearing for active Party Group sessions, auto-assigned Waitlist tables, own session orders, or before initial checks finish)
   useEffect(() => {
     if (orderMode !== 'dine_in' || isAppendMode || !tableNumber || !matchedSelectedTable) return
 
-    if (isPartyTableSession && String(matchedSelectedTable.status).toLowerCase() === 'occupied') {
+    if (isTableAvailableStatus(matchedSelectedTable.status)) {
+      const normKey = normalizeTableLookupKey(matchedSelectedTable.tableNumber)
+      const isConfirmedForThisTable = Boolean(
+        confirmedOrder?.tableNumber &&
+          normalizeTableLookupKey(confirmedOrder.tableNumber) === normKey
+      )
+      if (!isConfirmedForThisTable) {
+        const now = Date.now()
+        setSessionOrderTables((prev) => {
+          const hasStaleEntry = prev.some(
+            (item) =>
+              (item.key === matchedSelectedTable.id || item.key === normKey) &&
+              now - item.placedAt > 15_000
+          )
+          if (!hasStaleEntry) return prev
+          const next = prev.filter(
+            (item) => item.key !== matchedSelectedTable.id && item.key !== normKey
+          )
+          if (typeof window !== 'undefined') {
+            try {
+              sessionStorage.setItem('rms_session_order_tables', JSON.stringify(next))
+            } catch { }
+          }
+          return next
+        })
+      }
       if (selectedTableId !== matchedSelectedTable.id) {
         setSelectedTableId(matchedSelectedTable.id)
       }
@@ -824,22 +989,40 @@ export function CustomerMenu() {
       return
     }
 
-    if (!isTableAvailableStatus(matchedSelectedTable.status)) {
-      const msg = formatUnavailableTableMessage(
-        matchedSelectedTable.tableNumber,
-        matchedSelectedTable.status
-      )
-      setTableSelectionError(msg)
-      setWaitlistTableNumber((prev) => prev || matchedSelectedTable.tableNumber)
-      setTableNumber('')
-      setSelectedTableId(null)
-      setManualTableInput('')
-      setIsTableLocked(false)
-      if (typeof window !== 'undefined') {
-        localStorage.removeItem('rms_customer_table')
+    if (isPartyTableSession && String(matchedSelectedTable.status).toLowerCase() === 'occupied') {
+      if (selectedTableId !== matchedSelectedTable.id) {
+        setSelectedTableId(matchedSelectedTable.id)
       }
-    } else if (selectedTableId !== matchedSelectedTable.id) {
-      setSelectedTableId(matchedSelectedTable.id)
+      setTableSelectionError(null)
+      return
+    }
+
+    if (isSessionOrderedTable) {
+      if (selectedTableId !== matchedSelectedTable.id) {
+        setSelectedTableId(matchedSelectedTable.id)
+      }
+      setTableSelectionError(null)
+      return
+    }
+
+    const partyTargetKey = matchedSelectedTable.id || tableNumber.trim()
+    const isPartyResolvedForTable = !partyTargetKey || partyCheckedTarget === partyTargetKey
+    if (!authCheckDone || !waitlistCheckDone || !isPartyResolvedForTable) {
+      return
+    }
+
+    const msg = formatUnavailableTableMessage(
+      matchedSelectedTable.tableNumber,
+      matchedSelectedTable.status
+    )
+    setTableSelectionError(msg)
+    setWaitlistTableNumber((prev) => prev || matchedSelectedTable.tableNumber)
+    setTableNumber('')
+    setSelectedTableId(null)
+    setManualTableInput('')
+    setIsTableLocked(false)
+    if (typeof window !== 'undefined') {
+      localStorage.removeItem('rms_customer_table')
     }
   }, [
     orderMode,
@@ -849,6 +1032,11 @@ export function CustomerMenu() {
     selectedTableId,
     isPartyTableSession,
     isAssignedWaitlistTable,
+    isSessionOrderedTable,
+    confirmedOrder?.tableNumber,
+    authCheckDone,
+    waitlistCheckDone,
+    partyCheckedTarget,
   ])
 
   const handledPartyJoinRef = useRef<string | null>(null)
@@ -897,6 +1085,7 @@ export function CustomerMenu() {
     const { targetId, targetRestId } = getPartyTableTarget()
     if (orderMode !== 'dine_in' || !targetId) {
       setPartyGroup(null)
+      setPartyCheckedTarget('__none__')
       return
     }
     try {
@@ -1016,6 +1205,8 @@ export function CustomerMenu() {
       }
     } catch {
       // silent
+    } finally {
+      setPartyCheckedTarget(targetId)
     }
   }, [
     orderMode,
@@ -1363,7 +1554,24 @@ export function CustomerMenu() {
       const savedTabWl = sessionStorage.getItem('rms_waitlist_entry_tab')
       if (savedTabWl) {
         const parsed = JSON.parse(savedTabWl)
-        if (parsed?.id) setWaitlistEntry(parsed)
+        if (parsed?.id) {
+          setWaitlistEntry(parsed)
+          const rawAssigned = parsed.assignedTableNumber || parsed.offeredTableNumber
+          if (
+            rawAssigned &&
+            (parsed.status === 'assigned' || parsed.status === 'notified')
+          ) {
+            const assignedNum = String(rawAssigned).trim()
+            setAssignedWaitlistInfo({
+              entryId: parsed.id,
+              tableId: parsed.assignedTableId || parsed.offeredTableId || undefined,
+              tableNumber: assignedNum,
+              message:
+                parsed.notificationMessage ||
+                `Your table is now available! ${formatTableLabel(assignedNum)} assigned to you.`,
+            })
+          }
+        }
       }
       if (!customerAuthIdRef.current) {
         const savedName =
@@ -1405,6 +1613,7 @@ export function CustomerMenu() {
       setManualTableInput(assignedNum)
       setOrderMode('dine_in')
       setIsTableLocked(true)
+      lastAppliedUrlTableRef.current = searchParams?.get('table')?.trim() || searchParams?.get('tableNumber')?.trim() || null
       setTableSelectionError(null)
       setOrderError(null)
       setShowWaitlistForm(false)
@@ -1462,9 +1671,10 @@ export function CustomerMenu() {
         }
       }
     },
-    [loadLiveTables]
+    [loadLiveTables, searchParams]
   )
 
+  const firstDiningRestaurantId = diningTables[0]?.restaurantId || ''
   const fetchWaitlistStatus = useCallback(
     async (
       entryOverrideId?: string,
@@ -1479,7 +1689,7 @@ export function CustomerMenu() {
         waitlistRestaurantId ||
         urlRestaurantId ||
         activeRestaurant?.id ||
-        diningTables[0]?.restaurantId ||
+        firstDiningRestaurantId ||
         ''
       const activeEntryId =
         entryOverrideId ||
@@ -1531,6 +1741,8 @@ export function CustomerMenu() {
         }
       } catch {
         // silent
+      } finally {
+        setWaitlistCheckDone(true)
       }
     },
     [
@@ -1538,7 +1750,7 @@ export function CustomerMenu() {
       waitlistPartySize,
       urlRestaurantId,
       activeRestaurant?.id,
-      diningTables,
+      firstDiningRestaurantId,
       getGuestWaitlistSessionId,
       persistWaitlistEntry,
       applyAutoAssignedWaitlistEntry,
@@ -1576,6 +1788,21 @@ export function CustomerMenu() {
           const parsed = JSON.parse(scopedRaw)
           if (parsed?.id && parsed.customerId === customerAuth.id) {
             setWaitlistEntry(parsed)
+            const rawAssigned = parsed.assignedTableNumber || parsed.offeredTableNumber
+            if (
+              rawAssigned &&
+              (parsed.status === 'assigned' || parsed.status === 'notified')
+            ) {
+              const assignedNum = String(rawAssigned).trim()
+              setAssignedWaitlistInfo({
+                entryId: parsed.id,
+                tableId: parsed.assignedTableId || parsed.offeredTableId || undefined,
+                tableNumber: assignedNum,
+                message:
+                  parsed.notificationMessage ||
+                  `Your table is now available! ${formatTableLabel(assignedNum)} assigned to you.`,
+              })
+            }
           }
         }
       } catch { }
@@ -1583,6 +1810,15 @@ export function CustomerMenu() {
 
     fetchWaitlistStatus(undefined, true, customerAuth.id)
   }, [customerAuth?.id, customerAuth?.name, customerAuth?.mobile, fetchWaitlistStatus])
+
+  // Ensure guest users also run an initial waitlist lookup on mount so assigned tables aren't cleared
+  useEffect(() => {
+    if (!authCheckDone || initialGuestWaitlistTriggeredRef.current) return
+    initialGuestWaitlistTriggeredRef.current = true
+    if (!customerAuth?.id) {
+      fetchWaitlistStatus(undefined, true, null)
+    }
+  }, [authCheckDone, customerAuth?.id, fetchWaitlistStatus])
 
   useEffect(() => {
     if (showTableModal || showCartTablePicker || isCartOpen || waitlistEntry?.id) {
@@ -2109,20 +2345,7 @@ export function CustomerMenu() {
       const clean = tableNum.trim()
       if (diningTables.length > 0) {
         const matched = findMatchingTable(diningTables, clean, tableId)
-        const isAssignedToMe = Boolean(
-          assignedWaitlistInfo &&
-          matched &&
-          String(matched.status).toLowerCase() === 'reserved' &&
-          (assignedWaitlistInfo.tableId === matched.id ||
-            normalizeTableLookupKey(assignedWaitlistInfo.tableNumber) ===
-            normalizeTableLookupKey(matched.tableNumber))
-        )
-        if (
-          matched &&
-          !isTableAvailableStatus(matched.status) &&
-          !(isPartyTableSession && String(matched.status).toLowerCase() === 'occupied') &&
-          !isAssignedToMe
-        ) {
+        if (matched && !isTableAvailableStatus(matched.status) && !isTableOwnedByCaller(matched)) {
           setTableSelectionError(formatUnavailableTableMessage(matched.tableNumber, matched.status))
           return
         }
@@ -2132,6 +2355,8 @@ export function CustomerMenu() {
       setManualTableInput(clean)
       setOrderMode('dine_in')
       setIsTableLocked(true)
+      lastAppliedUrlTableRef.current =
+        searchParams?.get('table')?.trim() || searchParams?.get('tableNumber')?.trim() || null
       setTableSelectionError(null)
       setOrderError(null)
       if (typeof window !== 'undefined') {
@@ -2141,7 +2366,7 @@ export function CustomerMenu() {
       setShowTableModal(false)
       setShowCartTablePicker(false)
     },
-    [diningTables, isPartyTableSession, assignedWaitlistInfo]
+    [diningTables, isTableOwnedByCaller, searchParams]
   )
 
   // Handle manual table entry submission with strict occupancy validation
@@ -2158,7 +2383,7 @@ export function CustomerMenu() {
         )
         return
       }
-      if (!isTableAvailableStatus(matched.status)) {
+      if (!isTableAvailableStatus(matched.status) && !isTableOwnedByCaller(matched)) {
         setTableSelectionError(formatUnavailableTableMessage(matched.tableNumber, matched.status))
         return
       }
@@ -2714,6 +2939,12 @@ export function CustomerMenu() {
         }
 
         // Successfully attached! Reset cart and append mode
+        if (orderMode === 'dine_in') {
+          markSessionOrderTable(
+            finalTable || appendTargetOrder.tableNumber,
+            matchedSelectedTable?.id || selectedTableId
+          )
+        }
         setCart({})
         setIsCartOpen(false)
         setIsAppendMode(false)
@@ -2801,6 +3032,9 @@ export function CustomerMenu() {
       }
 
       // Order created successfully
+      if (orderMode === 'dine_in') {
+        markSessionOrderTable(finalTable, matchedSelectedTable?.id || selectedTableId)
+      }
       const confirmed: OrderConfirmationData = {
         ...json.data,
         items: cartItemList.map((ci) => ({
@@ -2852,7 +3086,7 @@ export function CustomerMenu() {
       setShowOrdersModal(true)
       // Background non-blocking table orders, table availability & auth state refresh
       fetchTableOrders()
-      loadLiveTables()
+      loadLiveTables(true)
       refreshCustomerAuth()
     } catch (err: any) {
       console.error('Order creation failed:', err)
@@ -3434,21 +3668,26 @@ export function CustomerMenu() {
                   )}
                 >
                   {diningTables.map((t) => {
-                    const isAvailable = isTableAvailableStatus(t.status)
+                    const isOwnedByMe = isTableOwnedByCaller(t)
+                    const isAvailable = isTableAvailableStatus(t.status) || isOwnedByMe
                     const isSelected =
                       Boolean(tableNumber) &&
                       (selectedTableId === t.id ||
                         t.tableNumber.toLowerCase() === tableNumber.toLowerCase())
                     const statusLabel =
-                      t.status === 'occupied'
-                        ? 'Occupied'
-                        : t.status === 'reserved'
-                          ? 'Reserved'
-                          : t.status === 'cleaning'
-                            ? 'Cleaning'
-                            : isAvailable
-                              ? 'Available'
-                              : 'Unavailable'
+                      isOwnedByMe && !isTableAvailableStatus(t.status)
+                        ? t.status === 'occupied'
+                          ? 'Your Table'
+                          : 'Assigned'
+                        : t.status === 'occupied'
+                          ? 'Occupied'
+                          : t.status === 'reserved'
+                            ? 'Reserved'
+                            : t.status === 'cleaning'
+                              ? 'Cleaning'
+                              : isAvailable
+                                ? 'Available'
+                                : 'Unavailable'
 
                     return (
                       <button
@@ -4284,7 +4523,13 @@ export function CustomerMenu() {
           <LiveBatchAddonBanner
             currentTableNumber={tableNumber || 'Table 1'}
             customerName="Menu Guest"
-            onOrderPlaced={fetchTableOrders}
+            onOrderPlaced={() => {
+              if (orderMode === 'dine_in' && tableNumber) {
+                markSessionOrderTable(tableNumber, matchedSelectedTable?.id || selectedTableId)
+              }
+              fetchTableOrders()
+              loadLiveTables(true)
+            }}
           />
         )}
         {/* Live Orders Status Quick Pill Banner */}
@@ -5149,21 +5394,26 @@ export function CustomerMenu() {
                         )}
                         <div className="grid grid-cols-3 gap-1.5 max-h-44 overflow-y-auto pr-0.5">
                           {diningTables.map((t) => {
-                            const isAvailable = isTableAvailableStatus(t.status)
+                            const isOwnedByMe = isTableOwnedByCaller(t)
+                            const isAvailable = isTableAvailableStatus(t.status) || isOwnedByMe
                             const isSelected =
                               Boolean(tableNumber) &&
                               (selectedTableId === t.id ||
                                 t.tableNumber.toLowerCase() === tableNumber.toLowerCase())
                             const statusLabel =
-                              t.status === 'occupied'
-                                ? 'Occupied'
-                                : t.status === 'reserved'
-                                  ? 'Reserved'
-                                  : t.status === 'cleaning'
-                                    ? 'Cleaning'
-                                    : isAvailable
-                                      ? 'Available'
-                                      : 'Unavailable'
+                              isOwnedByMe && !isTableAvailableStatus(t.status)
+                                ? t.status === 'occupied'
+                                  ? 'Your Table'
+                                  : 'Assigned'
+                                : t.status === 'occupied'
+                                  ? 'Occupied'
+                                  : t.status === 'reserved'
+                                    ? 'Reserved'
+                                    : t.status === 'cleaning'
+                                      ? 'Cleaning'
+                                      : isAvailable
+                                        ? 'Available'
+                                        : 'Unavailable'
 
                             return (
                               <button

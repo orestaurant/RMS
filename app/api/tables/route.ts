@@ -29,7 +29,48 @@ import {
   invalidateTurnoverSnapshotCache,
   markWaitlistEntryStatus,
   resolveWaitlistRestaurant,
+  resolveWaitlistRestaurantForCaller,
 } from '@/api/services/tables.service'
+
+type PublicAssignmentOwner = {
+  entryId?: string
+  customerId?: string
+  guestSessionId?: string
+}
+
+function attachPublicAssignmentFlags(
+  payload: any,
+  ownersByTableId: Record<string, PublicAssignmentOwner> | undefined,
+  caller: {
+    customerId?: string | null
+    entryId?: string | null
+    guestSessionId?: string | null
+  }
+) {
+  if (!payload || !Array.isArray(payload.data) || !ownersByTableId) return payload
+  const { customerId, entryId, guestSessionId } = caller
+  if (!customerId && !entryId && !guestSessionId) return payload
+
+  let anyMatched = false
+  const mapped = payload.data.map((row: any) => {
+    const owner = ownersByTableId[row.id]
+    if (!owner) return row
+    const isMatch = Boolean(
+      (customerId && owner.customerId && String(customerId) === String(owner.customerId)) ||
+        (entryId && owner.entryId && String(entryId) === String(owner.entryId)) ||
+        (guestSessionId && owner.guestSessionId && String(guestSessionId) === String(owner.guestSessionId))
+    )
+    if (!isMatch) return row
+    anyMatched = true
+    return {
+      ...row,
+      assignedToMe: true,
+      ...(owner.entryId ? { assignedEntryId: owner.entryId } : {}),
+    }
+  })
+
+  return anyMatched ? { ...payload, data: mapped } : payload
+}
 
 export const dynamic = 'force-dynamic'
 export const revalidate = 0
@@ -42,10 +83,13 @@ export async function GET(request: NextRequest) {
       const guestSessionId = request.nextUrl.searchParams.get('guestSessionId')
       const forceFresh = request.nextUrl.searchParams.get('fresh') === '1'
       const partySize = Math.max(1, Math.min(100, Math.floor(Number(request.nextUrl.searchParams.get('partySize')) || 2)))
-      const [customerSession, restaurant] = await Promise.all([
-        getCustomerSession(request),
-        resolveWaitlistRestaurant(reqRestId),
-      ])
+      const customerSession = await getCustomerSession(request).catch(() => null)
+      const restaurant = await resolveWaitlistRestaurantForCaller({
+        restaurantId: reqRestId,
+        entryId,
+        customerId: customerSession?.customerId || null,
+        guestSessionId,
+      })
       if (!restaurant) {
         return NextResponse.json(errorResponse('Restaurant not found', 'NOT_FOUND'), { status: 404 })
       }
@@ -81,6 +125,11 @@ export async function GET(request: NextRequest) {
     const requestedRestaurantId = request.nextUrl.searchParams.get('restaurantId')
     const isPublicAvailability = request.nextUrl.searchParams.get('public') === '1'
     const forceFresh = request.nextUrl.searchParams.get('fresh') === '1'
+    const publicEntryId = isPublicAvailability ? request.nextUrl.searchParams.get('entryId') : null
+    const publicGuestSessionId = isPublicAvailability ? request.nextUrl.searchParams.get('guestSessionId') : null
+    const customerSession = isPublicAvailability
+      ? await getCustomerSession(request).catch(() => null)
+      : null
     const authContext = extractAuthContext(request)
     const tenantContext = extractTenantContext(authContext)
 
@@ -144,9 +193,17 @@ export async function GET(request: NextRequest) {
     }
 
     const cacheKey = `${isPublicAvailability ? 'pub' : 'staff'}:${organizationId}:${requestedRestaurantId || branchId}`
-    const cachedTables = forceFresh ? null : getTablesViewCache(cacheKey, 4000)
-    if (cachedTables) {
-      return NextResponse.json(cachedTables, {
+    const cachedEntry = forceFresh ? null : getTablesViewCache<any>(cacheKey, 4000)
+    if (cachedEntry) {
+      const basePayload = isPublicAvailability && cachedEntry.payload ? cachedEntry.payload : cachedEntry
+      const finalPayload = isPublicAvailability
+        ? attachPublicAssignmentFlags(basePayload, cachedEntry.ownersByTableId, {
+            customerId: customerSession?.customerId || null,
+            entryId: publicEntryId,
+            guestSessionId: publicGuestSessionId,
+          })
+        : basePayload
+      return NextResponse.json(finalPayload, {
         headers: {
           'Cache-Control': 'no-store, no-cache, must-revalidate, proxy-revalidate',
           'X-Tables-Cache': 'HIT',
@@ -290,6 +347,7 @@ export async function GET(request: NextRequest) {
       if (num) requestedTableNumbers.add(num)
     }
 
+    const ownersByTableId: Record<string, PublicAssignmentOwner> = {}
     const formatted = tables.map((t) => {
       const activeOrder = t.orders[0]
       const activeRes = Array.isArray((t as any).reservations) ? (t as any).reservations[0] : undefined
@@ -302,6 +360,19 @@ export async function GET(request: NextRequest) {
       const isOccupied = displayStatus === 'occupied'
 
       if (isPublicAvailability) {
+        const ownerMeta =
+          displayStatus === 'reserved' && meta.waitlistAssigned
+            ? meta.waitlistAssigned
+            : displayStatus === 'occupied' && !activeOrder && meta.seatedWaitlist
+              ? meta.seatedWaitlist
+              : null
+        if (ownerMeta) {
+          ownersByTableId[t.id] = {
+            entryId: ownerMeta.entryId ? String(ownerMeta.entryId) : undefined,
+            customerId: ownerMeta.customerId ? String(ownerMeta.customerId) : undefined,
+            guestSessionId: ownerMeta.guestSessionId ? String(ownerMeta.guestSessionId) : undefined,
+          }
+        }
         return {
           id: t.id,
           restaurantId: t.restaurantId,
@@ -369,9 +440,21 @@ export async function GET(request: NextRequest) {
     })
 
     const responsePayload = successResponse(formatted)
-    setTablesViewCache(cacheKey, responsePayload)
+    if (isPublicAvailability) {
+      setTablesViewCache(cacheKey, { payload: responsePayload, ownersByTableId })
+    } else {
+      setTablesViewCache(cacheKey, responsePayload)
+    }
 
-    return NextResponse.json(responsePayload, {
+    const finalPayload = isPublicAvailability
+      ? attachPublicAssignmentFlags(responsePayload, ownersByTableId, {
+          customerId: customerSession?.customerId || null,
+          entryId: publicEntryId,
+          guestSessionId: publicGuestSessionId,
+        })
+      : responsePayload
+
+    return NextResponse.json(finalPayload, {
       headers: {
         'Cache-Control': 'no-store, no-cache, must-revalidate, proxy-revalidate',
         'X-Tables-Cache': 'MISS',
@@ -793,10 +876,12 @@ export async function DELETE(request: NextRequest) {
       if (!entryId) {
         return NextResponse.json(errorResponse('Waitlist entry ID is required', 'VALIDATION_ERROR'), { status: 400 })
       }
-      const [customerSession, restaurant] = await Promise.all([
-        getCustomerSession(request),
-        resolveWaitlistRestaurant(reqRestId),
-      ])
+      const customerSession = await getCustomerSession(request).catch(() => null)
+      const restaurant = await resolveWaitlistRestaurantForCaller({
+        restaurantId: reqRestId,
+        entryId,
+        customerId: customerSession?.customerId || null,
+      })
       if (!restaurant) {
         return NextResponse.json(errorResponse('Restaurant not found', 'NOT_FOUND'), { status: 404 })
       }
