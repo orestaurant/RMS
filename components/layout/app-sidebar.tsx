@@ -31,7 +31,11 @@ import {
   Mail,
   MapPin,
   User,
+  ScanLine,
+  Search,
+  UtensilsCrossed as DishIcon,
 } from 'lucide-react'
+import { MenuScanImportDialog } from '@/components/menu/menu-management'
 import { cn } from '@/lib/utils'
 import { Badge } from '@/components/ui/badge'
 import { Avatar, AvatarFallback } from '@/components/ui/avatar'
@@ -93,6 +97,29 @@ export function AppSidebar() {
   const [restLogoUploading, setRestLogoUploading] = useState(false)
   const [restSaving, setRestSaving] = useState(false)
   const [restError, setRestError] = useState<string | null>(null)
+  const [existingRestaurants, setExistingRestaurants] = useState<
+    Array<{
+      id: string
+      name: string
+      cuisineType?: string | null
+      logoUrl?: string | null
+      address?: string | null
+      phone?: string | null
+      ownerName?: string | null
+      status: string
+      dishCount?: number
+    }>
+  >([])
+  const [loadingExistingRests, setLoadingExistingRests] = useState(false)
+  const [restSearch, setRestSearch] = useState('')
+  const [showExistingRests, setShowExistingRests] = useState(true)
+  const [togglingRestId, setTogglingRestId] = useState<string | null>(null)
+  const [scanAfterRestOpen, setScanAfterRestOpen] = useState(false)
+  const [createdRestForScan, setCreatedRestForScan] = useState<{
+    id: string
+    name: string
+    cuisineType?: string | null
+  } | null>(null)
   const restLogoInputRef = useRef<HTMLInputElement>(null)
 
   const userRole = auth?.role || (loading ? '' : 'STAFF')
@@ -214,8 +241,91 @@ export function AppSidebar() {
     }
   }
 
-  const handleCreateRestaurant = async (e: React.FormEvent) => {
-    e.preventDefault()
+  const fetchExistingRestaurants = async () => {
+    if (!isSuperAdmin) return
+    try {
+      setLoadingExistingRests(true)
+      const res = await fetch('/api/restaurants?includeInactive=true', { cache: 'no-store' })
+      const json = await res.json()
+      if (res.ok && json.success && Array.isArray(json.data)) {
+        setExistingRestaurants(json.data)
+      }
+    } catch (err) {
+      console.error('Failed to fetch existing restaurants:', err)
+    } finally {
+      setLoadingExistingRests(false)
+    }
+  }
+
+  useEffect(() => {
+    if (addRestOpen && isSuperAdmin) {
+      fetchExistingRestaurants()
+    }
+  }, [addRestOpen, isSuperAdmin])
+
+  useEffect(() => {
+    if (!isSuperAdmin) return
+    const onRefreshRestaurants = () => {
+      if (addRestOpen) fetchExistingRestaurants()
+    }
+    window.addEventListener('rms:menu-imported', onRefreshRestaurants)
+    return () => window.removeEventListener('rms:menu-imported', onRefreshRestaurants)
+  }, [addRestOpen, isSuperAdmin])
+
+  const handleToggleExistingRestStatus = async (rest: { id: string; status: string }) => {
+    const nextStatus = rest.status === 'active' ? 'inactive' : 'active'
+    setTogglingRestId(rest.id)
+    setExistingRestaurants((prev) =>
+      prev.map((r) => (r.id === rest.id ? { ...r, status: nextStatus } : r))
+    )
+    try {
+      const res = await fetch('/api/restaurants', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: rest.id, status: nextStatus }),
+      })
+      const json = await res.json()
+      if (!res.ok || !json.success) {
+        throw new Error(json?.message || 'Failed to update status')
+      }
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('rms:restaurant-created', { detail: json.data }))
+      }
+    } catch {
+      setExistingRestaurants((prev) =>
+        prev.map((r) => (r.id === rest.id ? { ...r, status: rest.status } : r))
+      )
+    } finally {
+      setTogglingRestId(null)
+    }
+  }
+
+  const openScannerForExistingRestaurant = (rest: {
+    id: string
+    name: string
+    cuisineType?: string | null
+  }) => {
+    setCreatedRestForScan({
+      id: rest.id,
+      name: rest.name,
+      cuisineType: rest.cuisineType,
+    })
+    setAddRestOpen(false)
+    setScanAfterRestOpen(true)
+  }
+
+  const filteredExistingRestaurants = existingRestaurants.filter((r) => {
+    const q = restSearch.trim().toLowerCase()
+    if (!q) return true
+    return (
+      r.name.toLowerCase().includes(q) ||
+      (r.cuisineType || '').toLowerCase().includes(q) ||
+      (r.address || '').toLowerCase().includes(q) ||
+      (r.ownerName || '').toLowerCase().includes(q)
+    )
+  })
+
+  const submitCreateRestaurant = async (openMenuScannerAfter: boolean) => {
     if (!isSuperAdmin) return
 
     const trimmedName = restForm.name.trim()
@@ -260,10 +370,29 @@ export function AppSidebar() {
       if (!res.ok || !json.success) {
         throw new Error(json.message || 'Failed to create restaurant')
       }
+      if (json.alreadyExists && !openMenuScannerAfter) {
+        setRestError(`"${json.data?.name || trimmedName}" already exists in Existing Restaurants above.`)
+        await fetchExistingRestaurants()
+        return
+      }
       setRestForm(INITIAL_RESTAURANT_FORM)
       setAddRestOpen(false)
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent('rms:restaurant-created', { detail: json.data }))
+      }
+      if (json.data?.id) {
+        setExistingRestaurants((prev) => {
+          const exists = prev.some((r) => r.id === json.data.id)
+          return exists ? prev : [{ ...json.data, dishCount: 0 }, ...prev]
+        })
+      }
+      if (openMenuScannerAfter && json.data?.id) {
+        setCreatedRestForScan({
+          id: json.data.id,
+          name: json.data.name,
+          cuisineType: json.data.cuisineType,
+        })
+        setScanAfterRestOpen(true)
       }
       router.refresh()
     } catch (err: any) {
@@ -271,6 +400,11 @@ export function AppSidebar() {
     } finally {
       setRestSaving(false)
     }
+  }
+
+  const handleCreateRestaurant = async (e: React.FormEvent) => {
+    e.preventDefault()
+    await submitCreateRestaurant(false)
   }
 
   // Dynamic user data
@@ -716,6 +850,126 @@ export function AppSidebar() {
                 </div>
               )}
 
+              {/* Existing Restaurants Directory */}
+              <div className="rounded-xl border border-border/80 bg-background p-3.5 space-y-2.5 shadow-2xs">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <h3 className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
+                      Existing Restaurants ({existingRestaurants.length})
+                    </h3>
+                    {loadingExistingRests && <Loader2 className="size-3 animate-spin text-orange-500" />}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowExistingRests((v) => !v)}
+                    className="text-[11px] font-semibold text-orange-600 dark:text-orange-400 hover:underline cursor-pointer"
+                  >
+                    {showExistingRests ? 'Hide list' : 'Show list'}
+                  </button>
+                </div>
+
+                {showExistingRests && (
+                  <>
+                    {existingRestaurants.length > 2 && (
+                      <div className="relative">
+                        <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 size-3.5 text-muted-foreground" />
+                        <Input
+                          value={restSearch}
+                          onChange={(e) => setRestSearch(e.target.value)}
+                          placeholder="Search existing restaurants..."
+                          className="h-8 pl-8 text-xs bg-muted/20 rounded-lg"
+                        />
+                      </div>
+                    )}
+
+                    {loadingExistingRests && existingRestaurants.length === 0 ? (
+                      <div className="py-4 flex items-center justify-center gap-2 text-xs text-muted-foreground">
+                        <Loader2 className="size-3.5 animate-spin text-orange-500" />
+                        <span>Loading existing restaurants...</span>
+                      </div>
+                    ) : filteredExistingRestaurants.length === 0 ? (
+                      <p className="py-3 text-center text-xs text-muted-foreground">
+                        {restSearch.trim()
+                          ? `No restaurants match "${restSearch}".`
+                          : 'No existing restaurants found yet. Add your first restaurant below.'}
+                      </p>
+                    ) : (
+                      <div className="max-h-48 overflow-y-auto divide-y divide-border/60 rounded-lg border border-border/60 bg-muted/10">
+                        {filteredExistingRestaurants.map((rest) => {
+                          const isActive = rest.status === 'active'
+                          return (
+                            <div
+                              key={rest.id}
+                              className="flex items-center justify-between gap-2.5 px-3 py-2 hover:bg-muted/30 transition-colors"
+                            >
+                              <div className="flex items-center gap-2.5 min-w-0">
+                                {rest.logoUrl ? (
+                                  <img
+                                    src={rest.logoUrl}
+                                    alt={rest.name}
+                                    className="size-8 rounded-lg object-cover border border-border shrink-0"
+                                  />
+                                ) : (
+                                  <div className="size-8 rounded-lg bg-orange-500/15 text-orange-600 dark:text-orange-400 flex items-center justify-center text-xs font-bold shrink-0">
+                                    {rest.name.slice(0, 2).toUpperCase()}
+                                  </div>
+                                )}
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="text-xs font-semibold text-foreground truncate">
+                                      {rest.name}
+                                    </span>
+                                    <Badge
+                                      variant="outline"
+                                      className="text-[10px] h-4 px-1.5 font-normal text-muted-foreground shrink-0"
+                                    >
+                                      <DishIcon className="size-2.5 mr-0.5" />
+                                      {rest.dishCount ?? 0}
+                                    </Badge>
+                                  </div>
+                                  <p className="text-[11px] text-muted-foreground truncate">
+                                    {[rest.cuisineType, rest.address || rest.ownerName]
+                                      .filter(Boolean)
+                                      .join(' · ') || 'No cuisine/address set'}
+                                  </p>
+                                </div>
+                              </div>
+
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  disabled={togglingRestId === rest.id}
+                                  onClick={() => handleToggleExistingRestStatus(rest)}
+                                  title="Click to toggle active/inactive"
+                                  className={cn(
+                                    'px-2 py-1 rounded-md text-[10px] font-semibold capitalize border transition-colors cursor-pointer',
+                                    isActive
+                                      ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/30 hover:bg-emerald-500/20'
+                                      : 'bg-muted text-muted-foreground border-border hover:text-foreground'
+                                  )}
+                                >
+                                  {isActive ? 'active' : 'inactive'}
+                                </button>
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="sm"
+                                  onClick={() => openScannerForExistingRestaurant(rest)}
+                                  className="h-7 px-2 text-[11px] font-semibold border-orange-500/40 text-orange-600 dark:text-orange-400 hover:bg-orange-500/10 gap-1 cursor-pointer"
+                                >
+                                  <ScanLine className="size-3" />
+                                  Scan Menu
+                                </Button>
+                              </div>
+                            </div>
+                          )
+                        })}
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+
               {/* Brand Identity Card */}
               <div className="rounded-xl border border-border/70 bg-muted/20 p-4 space-y-3.5">
                 <div className="flex items-center justify-between">
@@ -962,6 +1216,17 @@ export function AppSidebar() {
                 Cancel
               </Button>
               <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={restSaving || restLogoUploading}
+                onClick={() => submitCreateRestaurant(true)}
+                className="w-full sm:w-auto h-9 px-4 rounded-lg font-semibold border-orange-500/40 text-orange-600 dark:text-orange-400 hover:bg-orange-500/10 gap-1.5 cursor-pointer"
+              >
+                <ScanLine className="size-3.5" />
+                Save & Scan Menu
+              </Button>
+              <Button
                 type="submit"
                 size="sm"
                 disabled={restSaving || restLogoUploading}
@@ -980,6 +1245,24 @@ export function AppSidebar() {
           </form>
         </DialogContent>
       </Dialog>
+    )}
+
+    {isSuperAdmin && createdRestForScan && (
+      <MenuScanImportDialog
+        open={scanAfterRestOpen}
+        onOpenChange={setScanAfterRestOpen}
+        restaurants={
+          existingRestaurants.some((r) => r.id === createdRestForScan.id)
+            ? existingRestaurants
+            : [createdRestForScan, ...existingRestaurants]
+        }
+        defaultRestaurantId={createdRestForScan.id}
+        isSuperAdmin={true}
+        onImported={() => {
+          fetchExistingRestaurants()
+          router.refresh()
+        }}
+      />
     )}
     </>
   )

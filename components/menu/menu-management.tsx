@@ -22,8 +22,15 @@ import {
   Upload,
   X,
   Store,
+  Camera,
+  ScanLine,
+  FileText,
+  Sparkles,
+  Check,
+  RefreshCw,
 } from 'lucide-react'
 import { TableQRGenerator } from '@/components/tables/table-qr-generator'
+import { useAuthContext } from '@/hooks/useAuthContext'
 import { Card, CardContent } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -122,7 +129,799 @@ const CURATED_FOOD_PHOTOS = [
   },
 ]
 
+export interface ScannedMenuVariant {
+  name: string
+  price: number
+}
+
+export interface ScannedMenuDraftItem {
+  _rowId: string
+  selected: boolean
+  name: string
+  category: string
+  price: string
+  description: string
+  isVeg: boolean
+  isSpicy: boolean
+  prepTime: string
+  variants?: ScannedMenuVariant[]
+}
+
+export interface MenuScanImportDialogProps {
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  restaurants: Array<{ id: string; name: string; cuisineType?: string | null }>
+  defaultRestaurantId?: string
+  isSuperAdmin?: boolean
+  onImported?: (result: {
+    restaurantId: string
+    restaurantName: string
+    createdCount: number
+    updatedCount: number
+    skippedCount: number
+    categoriesCreatedCount: number
+    message: string
+  }) => void
+}
+
+export function MenuScanImportDialog({
+  open,
+  onOpenChange,
+  restaurants,
+  defaultRestaurantId,
+  isSuperAdmin = false,
+  onImported,
+}: MenuScanImportDialogProps) {
+  const [step, setStep] = useState<'upload' | 'review'>('upload')
+  const [targetRestaurantId, setTargetRestaurantId] = useState('')
+  const [files, setFiles] = useState<Array<{ id: string; file: File; previewUrl?: string }>>([])
+  const [rawText, setRawText] = useState('')
+  const [showPasteBox, setShowPasteBox] = useState(false)
+  const [scanning, setScanning] = useState(false)
+  const [importing, setImporting] = useState(false)
+  const [errorMsg, setErrorMsg] = useState<string | null>(null)
+  const [warnings, setWarnings] = useState<string[]>([])
+  const [draftId, setDraftId] = useState<string | null>(null)
+  const [parserEngine, setParserEngine] = useState<string>('')
+  const [rows, setRows] = useState<ScannedMenuDraftItem[]>([])
+  const [duplicateMode, setDuplicateMode] = useState<'skip' | 'update'>('skip')
+
+  // Live Camera capture state
+  const [cameraActive, setCameraActive] = useState(false)
+  const [cameraError, setCameraError] = useState<string | null>(null)
+  const videoRef = useRef<HTMLVideoElement>(null)
+  const streamRef = useRef<MediaStream | null>(null)
+  const uploadInputRef = useRef<HTMLInputElement>(null)
+  const mobileCameraInputRef = useRef<HTMLInputElement>(null)
+
+  const stopCamera = useCallback(() => {
+    if (streamRef.current) {
+      for (const track of streamRef.current.getTracks()) {
+        track.stop()
+      }
+      streamRef.current = null
+    }
+    setCameraActive(false)
+  }, [])
+
+  // Sync default restaurant and clean up on close
+  useEffect(() => {
+    if (open) {
+      setTargetRestaurantId((prev) => {
+        if (defaultRestaurantId && defaultRestaurantId !== '__new__') return defaultRestaurantId
+        if (prev && restaurants.some((r) => r.id === prev)) return prev
+        return restaurants[0]?.id || ''
+      })
+    } else {
+      stopCamera()
+    }
+  }, [open, defaultRestaurantId, restaurants, stopCamera])
+
+  // Revoke object URLs on unmount
+  useEffect(() => {
+    return () => {
+      stopCamera()
+    }
+  }, [stopCamera])
+
+  const resetScanner = () => {
+    files.forEach((f) => {
+      if (f.previewUrl) URL.revokeObjectURL(f.previewUrl)
+    })
+    setFiles([])
+    setRawText('')
+    setShowPasteBox(false)
+    setRows([])
+    setDraftId(null)
+    setWarnings([])
+    setErrorMsg(null)
+    setCameraError(null)
+    setParserEngine('')
+    setStep('upload')
+    stopCamera()
+  }
+
+  const addSelectedFiles = (incoming: FileList | File[] | null) => {
+    if (!incoming) return
+    const list = Array.from(incoming)
+    setErrorMsg(null)
+    setFiles((prev) => {
+      const remainingSlots = Math.max(0, 10 - prev.length)
+      const next = list.slice(0, remainingSlots).map((file) => ({
+        id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        file,
+        previewUrl: file.type.startsWith('image/') ? URL.createObjectURL(file) : undefined,
+      }))
+      return [...prev, ...next]
+    })
+  }
+
+  const removeQueuedFile = (id: string) => {
+    setFiles((prev) => {
+      const target = prev.find((f) => f.id === id)
+      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl)
+      return prev.filter((f) => f.id !== id)
+    })
+  }
+
+  const startLiveCamera = async () => {
+    setCameraError(null)
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      mobileCameraInputRef.current?.click()
+      return
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+        audio: false,
+      })
+      streamRef.current = stream
+      setCameraActive(true)
+      setTimeout(() => {
+        if (videoRef.current) {
+          videoRef.current.srcObject = stream
+          videoRef.current.play().catch(() => {})
+        }
+      }, 60)
+    } catch {
+      setCameraError('Camera access blocked or unavailable. Use "Upload Photo / File" or mobile capture.')
+      mobileCameraInputRef.current?.click()
+    }
+  }
+
+  const captureCameraPage = () => {
+    const video = videoRef.current
+    if (!video || !video.videoWidth || !video.videoHeight) return
+    const canvas = document.createElement('canvas')
+    canvas.width = video.videoWidth
+    canvas.height = video.videoHeight
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height)
+    canvas.toBlob(
+      (blob) => {
+        if (!blob) return
+        const pageNum = files.length + 1
+        const captured = new File([blob], `menu_photo_page_${pageNum}.jpg`, { type: 'image/jpeg' })
+        addSelectedFiles([captured])
+      },
+      'image/jpeg',
+      0.92
+    )
+  }
+
+  const handleScanAndParse = async () => {
+    if (files.length === 0 && !rawText.trim()) {
+      setErrorMsg('Please click a menu photo, upload a PDF/Word/Image file, or paste menu text.')
+      return
+    }
+
+    setScanning(true)
+    setErrorMsg(null)
+    setWarnings([])
+    stopCamera()
+
+    try {
+      const formData = new FormData()
+      if (targetRestaurantId) formData.append('restaurantId', targetRestaurantId)
+      if (rawText.trim()) formData.append('rawText', rawText.trim())
+      for (const item of files) {
+        formData.append('files', item.file)
+      }
+
+      const res = await fetch('/api/menu/items', {
+        method: 'PUT',
+        body: formData,
+      })
+      const json = await res.json()
+
+      if (!res.ok || !json.success) {
+        if (json?.code === 'AI_VISION_KEY_REQUIRED') {
+          setShowPasteBox(true)
+        }
+        setErrorMsg(json?.message || 'Failed to parse menu.')
+        return
+      }
+
+      const parsedItems: any[] = Array.isArray(json.data?.items) ? json.data.items : []
+      if (parsedItems.length === 0) {
+        setWarnings(json.data?.warnings || [])
+        setShowPasteBox(true)
+        setErrorMsg(
+          json.data?.warnings?.[0] ||
+            'No dishes detected automatically. Try a clearer photo, a text PDF/Word doc, or paste menu lines.'
+        )
+        return
+      }
+
+      setDraftId(json.data?.draftId || null)
+      setParserEngine(json.data?.parserEngine || '')
+      setWarnings(Array.isArray(json.data?.warnings) ? json.data.warnings : [])
+      setRows(
+        parsedItems.map((item, idx) => ({
+          _rowId: `scan_${idx}_${Date.now()}`,
+          selected: true,
+          name: String(item.name || ''),
+          category: String(item.category || 'Main Course'),
+          price: String(item.price ?? ''),
+          description: String(item.description || ''),
+          isVeg: item.isVeg !== false,
+          isSpicy: Boolean(item.isSpicy),
+          prepTime: String(item.prepTime || 15),
+          variants: Array.isArray(item.variants) ? item.variants : undefined,
+        }))
+      )
+      setStep('review')
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Network error while scanning menu.')
+    } finally {
+      setScanning(false)
+    }
+  }
+
+  const selectedRows = useMemo(
+    () => rows.filter((r) => r.selected && r.name.trim() && Number(r.price) > 0),
+    [rows]
+  )
+
+  const detectedCategories = useMemo(
+    () => Array.from(new Set(rows.map((r) => r.category.trim()).filter(Boolean))),
+    [rows]
+  )
+
+  const handleBulkImport = async () => {
+    if (selectedRows.length === 0) {
+      setErrorMsg('Select at least one valid dish with a name and price.')
+      return
+    }
+
+    setImporting(true)
+    setErrorMsg(null)
+    try {
+      const res = await fetch('/api/menu/items', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          restaurantId: targetRestaurantId || restaurants[0]?.id,
+          draftId,
+          duplicateMode,
+          items: selectedRows.map((r) => ({
+            name: r.name.trim(),
+            category: r.category.trim() || 'Main Course',
+            price: Number(r.price),
+            description: r.description.trim(),
+            isVeg: r.isVeg,
+            isSpicy: r.isSpicy,
+            prepTime: Number(r.prepTime) || 15,
+            variants: r.variants,
+          })),
+        }),
+      })
+      const json = await res.json()
+      if (!res.ok || !json.success) {
+        setErrorMsg(json?.message || 'Failed to import dishes into catalog.')
+        return
+      }
+
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('rms:menu-imported', { detail: json.data }))
+      }
+      onImported?.({
+        restaurantId: json.data.restaurantId,
+        restaurantName: json.data.restaurantName,
+        createdCount: json.data.createdCount,
+        updatedCount: json.data.updatedCount,
+        skippedCount: json.data.skippedCount,
+        categoriesCreatedCount: json.data.categoriesCreatedCount,
+        message: json.message,
+      })
+      resetScanner()
+      onOpenChange(false)
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Failed to save imported menu.')
+    } finally {
+      setImporting(false)
+    }
+  }
+
+  const updateRow = (rowId: string, patch: Partial<ScannedMenuDraftItem>) => {
+    setRows((prev) => prev.map((r) => (r._rowId === rowId ? { ...r, ...patch } : r)))
+  }
+
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (!next) stopCamera()
+        onOpenChange(next)
+      }}
+    >
+      <DialogContent className="w-[calc(100%-1.5rem)] max-w-2xl sm:max-w-4xl max-h-[92dvh] flex flex-col gap-0 overflow-hidden p-0 rounded-2xl">
+        <DialogHeader className="px-5 py-4 border-b bg-gradient-to-r from-orange-500/[0.08] via-amber-500/[0.04] to-transparent shrink-0">
+          <div className="flex items-center justify-between gap-3 pr-6">
+            <div className="flex items-center gap-3">
+              <div className="flex size-10 items-center justify-center rounded-xl bg-gradient-to-tr from-orange-500 to-amber-500 text-white shadow-sm shrink-0">
+                <ScanLine className="size-5" />
+              </div>
+              <div>
+                <DialogTitle className="text-base sm:text-lg font-bold">
+                  {step === 'upload' ? 'Scan & Digitize Existing Menu' : 'Review & Import Parsed Menu'}
+                </DialogTitle>
+                <DialogDescription className="text-xs text-muted-foreground">
+                  {step === 'upload'
+                    ? 'Click menu photos or upload PDF, Word (.docx), CSV, or images to auto-populate your catalog.'
+                    : `${selectedRows.length} of ${rows.length} dishes selected across ${detectedCategories.length} categories.`}
+                </DialogDescription>
+              </div>
+            </div>
+            {step === 'review' && parserEngine && (
+              <Badge variant="outline" className="text-[10px] font-mono hidden sm:inline-flex">
+                {parserEngine}
+              </Badge>
+            )}
+          </div>
+        </DialogHeader>
+
+        <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
+          {/* Target Restaurant Selector */}
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-xl border border-border/70 bg-muted/20 px-3.5 py-2.5">
+            <div className="flex items-center gap-2 text-xs font-semibold">
+              <Store className="size-4 text-orange-500 shrink-0" />
+              <span>Target Restaurant:</span>
+            </div>
+            {isSuperAdmin && restaurants.length > 0 ? (
+              <select
+                value={targetRestaurantId}
+                onChange={(e) => setTargetRestaurantId(e.target.value)}
+                disabled={scanning || importing}
+                aria-label="Target restaurant for menu import"
+                className="h-8 rounded-lg border border-input bg-background px-2.5 text-xs font-medium min-w-[210px]"
+              >
+                {restaurants.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {r.name}
+                    {r.cuisineType ? ` (${r.cuisineType})` : ''}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <Badge variant="secondary" className="text-xs font-semibold w-fit">
+                {restaurants.find((r) => r.id === targetRestaurantId)?.name ||
+                  restaurants[0]?.name ||
+                  'Your Restaurant'}
+              </Badge>
+            )}
+          </div>
+
+          {errorMsg && (
+            <div className="flex items-start gap-2 rounded-xl border border-destructive/30 bg-destructive/10 px-3.5 py-2.5 text-xs font-medium text-destructive">
+              <AlertCircle className="size-4 shrink-0 mt-0.5" />
+              <span>{errorMsg}</span>
+            </div>
+          )}
+
+          {warnings.length > 0 && step === 'review' && (
+            <div className="flex items-start gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-700 dark:text-amber-300">
+              <AlertCircle className="size-4 shrink-0 mt-0.5" />
+              <span>{warnings.join(' ')}</span>
+            </div>
+          )}
+
+          {step === 'upload' ? (
+            <div className="space-y-4">
+              {/* Hidden file inputs */}
+              <input
+                ref={uploadInputRef}
+                type="file"
+                multiple
+                accept="image/*,.pdf,.docx,.txt,.csv,.tsv"
+                onChange={(e) => {
+                  addSelectedFiles(e.target.files)
+                  e.target.value = ''
+                }}
+                className="hidden"
+              />
+              <input
+                ref={mobileCameraInputRef}
+                type="file"
+                accept="image/*"
+                capture="environment"
+                onChange={(e) => {
+                  addSelectedFiles(e.target.files)
+                  e.target.value = ''
+                }}
+                className="hidden"
+              />
+
+              {/* Action Cards */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <button
+                  type="button"
+                  onClick={cameraActive ? captureCameraPage : startLiveCamera}
+                  className="flex items-center gap-3 rounded-xl border-2 border-dashed border-orange-500/40 bg-orange-500/[0.04] hover:bg-orange-500/[0.08] p-4 text-left transition-colors cursor-pointer"
+                >
+                  <div className="flex size-11 items-center justify-center rounded-xl bg-orange-500/15 text-orange-600 dark:text-orange-400 shrink-0">
+                    <Camera className="size-5" />
+                  </div>
+                  <div>
+                    <p className="text-sm font-semibold text-foreground">
+                      {cameraActive ? 'Snap Menu Page' : 'Click Menu Photo (Camera)'}
+                    </p>
+                    <p className="text-[11px] text-muted-foreground">
+                      Capture 1 or multiple printed menu pages directly
+                    </p>
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => uploadInputRef.current?.click()}
+                  className="flex items-center gap-3 rounded-xl border-2 border-dashed border-border hover:border-primary/50 bg-muted/20 hover:bg-muted/40 p-4 text-left transition-colors cursor-pointer"
+                >
+                  <div className="flex size-11 items-center justify-center rounded-xl bg-primary/10 text-primary shrink-0">
+                    <Upload className="size-5" />
+                  </div>
+                  <div>
+                    <p className="text-sm font-semibold text-foreground">Upload PDF / Word / Image</p>
+                    <p className="text-[11px] text-muted-foreground">
+                      Supports .jpg, .png, .pdf, .docx, .csv, .txt (up to 10 files)
+                    </p>
+                  </div>
+                </button>
+              </div>
+
+              {/* Live Camera Viewport */}
+              {cameraActive && (
+                <div className="rounded-xl border border-border overflow-hidden bg-black relative">
+                  <video ref={videoRef} playsInline muted className="w-full max-h-64 object-cover" />
+                  <div className="flex items-center justify-between gap-2 p-2.5 bg-background/95 border-t">
+                    <span className="text-xs text-muted-foreground">
+                      Point camera at menu page & click Capture ({files.length} captured)
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <Button type="button" variant="outline" size="sm" onClick={stopCamera} className="h-8 text-xs">
+                        Close Camera
+                      </Button>
+                      <Button type="button" size="sm" onClick={captureCameraPage} className="h-8 text-xs gap-1.5">
+                        <Camera className="size-3.5" /> Capture Page
+                      </Button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {cameraError && (
+                <p className="text-[11px] text-amber-600 dark:text-amber-400">{cameraError}</p>
+              )}
+
+              {/* Queued Files */}
+              {files.length > 0 && (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <Label className="text-xs font-semibold">Queued Menu Files ({files.length}/10)</Label>
+                    <button
+                      type="button"
+                      onClick={() => setFiles([])}
+                      className="text-[11px] text-muted-foreground hover:text-destructive cursor-pointer"
+                    >
+                      Clear all
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                    {files.map((entry) => (
+                      <div
+                        key={entry.id}
+                        className="relative group rounded-xl border border-border bg-muted/20 p-2 flex flex-col gap-1.5"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => removeQueuedFile(entry.id)}
+                          aria-label={`Remove ${entry.file.name}`}
+                          className="absolute -top-1.5 -right-1.5 size-5 rounded-full bg-destructive text-white flex items-center justify-center shadow-sm cursor-pointer"
+                        >
+                          <X className="size-3" />
+                        </button>
+                        {entry.previewUrl ? (
+                          <img
+                            src={entry.previewUrl}
+                            alt={entry.file.name}
+                            className="h-20 w-full object-cover rounded-lg border border-border/60"
+                          />
+                        ) : (
+                          <div className="h-20 w-full rounded-lg bg-background border border-border/60 flex flex-col items-center justify-center text-muted-foreground gap-1">
+                            <FileText className="size-6 text-orange-500" />
+                            <span className="text-[10px] uppercase font-mono">
+                              {entry.file.name.split('.').pop() || 'DOC'}
+                            </span>
+                          </div>
+                        )}
+                        <span className="text-[11px] font-medium truncate">{entry.file.name}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Paste Raw Text Toggle */}
+              <div className="space-y-2">
+                <button
+                  type="button"
+                  onClick={() => setShowPasteBox((v) => !v)}
+                  className="text-xs font-medium text-primary hover:underline cursor-pointer"
+                >
+                  {showPasteBox ? '− Hide text paste box' : '+ Or paste menu text / WhatsApp menu directly'}
+                </button>
+                {showPasteBox && (
+                  <Textarea
+                    value={rawText}
+                    onChange={(e) => setRawText(e.target.value)}
+                    rows={6}
+                    placeholder={`Starters:\nPaneer Tikka - 260\nChicken Tandoori 240 / 440\n\nMain Course:\nDal Makhani - 240\nButter Chicken - 360`}
+                    className="text-xs font-mono"
+                  />
+                )}
+              </div>
+            </div>
+          ) : (
+            /* STEP 2: EDITABLE PREVIEW TABLE */
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="h-8 text-xs gap-1"
+                    onClick={() => {
+                      const allSelected = rows.every((r) => r.selected)
+                      setRows((prev) => prev.map((r) => ({ ...r, selected: !allSelected })))
+                    }}
+                  >
+                    <Check className="size-3.5" />
+                    {rows.every((r) => r.selected) ? 'Deselect All' : 'Select All'}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="h-8 text-xs gap-1"
+                    onClick={() =>
+                      setRows((prev) => [
+                        {
+                          _rowId: `manual_${Date.now()}`,
+                          selected: true,
+                          name: '',
+                          category: detectedCategories[0] || 'Main Course',
+                          price: '150',
+                          description: '',
+                          isVeg: true,
+                          isSpicy: false,
+                          prepTime: '15',
+                        },
+                        ...prev,
+                      ])
+                    }
+                  >
+                    <Plus className="size-3.5" /> Add Row
+                  </Button>
+                </div>
+
+                <div className="flex items-center gap-2 text-xs">
+                  <span className="text-muted-foreground">If item exists:</span>
+                  <select
+                    value={duplicateMode}
+                    onChange={(e) => setDuplicateMode(e.target.value as 'skip' | 'update')}
+                    aria-label="Duplicate handling mode"
+                    className="h-8 rounded-lg border border-input bg-background px-2 text-xs"
+                  >
+                    <option value="skip">Skip Duplicates</option>
+                    <option value="update">Update Existing Prices</option>
+                  </select>
+                </div>
+              </div>
+
+              <datalist id="scanned-menu-categories">
+                {detectedCategories.map((cat) => (
+                  <option key={cat} value={cat} />
+                ))}
+              </datalist>
+
+              <div className="rounded-xl border border-border overflow-hidden">
+                <div className="max-h-[45dvh] overflow-y-auto divide-y divide-border/60">
+                  {rows.map((row) => (
+                    <div
+                      key={row._rowId}
+                      className={cn(
+                        'grid grid-cols-12 items-center gap-2 px-3 py-2 text-xs',
+                        !row.selected && 'opacity-50 bg-muted/20'
+                      )}
+                    >
+                      <div className="col-span-1 flex items-center justify-center">
+                        <input
+                          type="checkbox"
+                          checked={row.selected}
+                          onChange={(e) => updateRow(row._rowId, { selected: e.target.checked })}
+                          className="size-4 accent-orange-500 cursor-pointer"
+                        />
+                      </div>
+                      <div className="col-span-3">
+                        <Input
+                          value={row.category}
+                          list="scanned-menu-categories"
+                          onChange={(e) => updateRow(row._rowId, { category: e.target.value })}
+                          placeholder="Category"
+                          className="h-8 text-xs"
+                        />
+                      </div>
+                      <div className="col-span-4 space-y-0.5">
+                        <Input
+                          value={row.name}
+                          onChange={(e) => updateRow(row._rowId, { name: e.target.value })}
+                          placeholder="Dish Name"
+                          className="h-8 text-xs font-medium"
+                        />
+                        {row.variants && row.variants.length > 0 && (
+                          <p className="text-[10px] text-muted-foreground truncate px-1">
+                            Variants: {row.variants.map((v) => `${v.name} ₹${v.price}`).join(' · ')}
+                          </p>
+                        )}
+                      </div>
+                      <div className="col-span-2">
+                        <Input
+                          type="number"
+                          min="1"
+                          step="0.01"
+                          value={row.price}
+                          onChange={(e) => updateRow(row._rowId, { price: e.target.value })}
+                          placeholder="₹"
+                          className="h-8 text-xs font-mono"
+                        />
+                      </div>
+                      <div className="col-span-2 flex items-center justify-end gap-1">
+                        <button
+                          type="button"
+                          onClick={() => updateRow(row._rowId, { isVeg: !row.isVeg })}
+                          title={row.isVeg ? 'Veg (click to toggle)' : 'Non-Veg (click to toggle)'}
+                          className={cn(
+                            'size-7 rounded-md border flex items-center justify-center cursor-pointer',
+                            row.isVeg ? 'border-emerald-500/50 bg-emerald-500/10' : 'border-red-500/50 bg-red-500/10'
+                          )}
+                        >
+                          <span
+                            className={cn(
+                              'size-2.5 rounded-full',
+                              row.isVeg ? 'bg-emerald-500' : 'bg-red-500'
+                            )}
+                          />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => updateRow(row._rowId, { isSpicy: !row.isSpicy })}
+                          title="Toggle Spicy"
+                          className={cn(
+                            'size-7 rounded-md border flex items-center justify-center cursor-pointer',
+                            row.isSpicy
+                              ? 'border-orange-500/50 bg-orange-500/15 text-orange-600'
+                              : 'border-border text-muted-foreground'
+                          )}
+                        >
+                          <Flame className="size-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setRows((prev) => prev.filter((r) => r._rowId !== row._rowId))}
+                          title="Remove row"
+                          className="size-7 rounded-md border border-border flex items-center justify-center text-muted-foreground hover:text-destructive cursor-pointer"
+                        >
+                          <Trash2 className="size-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+
+        <DialogFooter className="mx-0 mb-0 px-5 py-3.5 border-t bg-muted/30 shrink-0 flex-col-reverse sm:flex-row sm:justify-between gap-2">
+          {step === 'upload' ? (
+            <>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => onOpenChange(false)}
+                disabled={scanning}
+              >
+                Cancel
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                onClick={handleScanAndParse}
+                disabled={scanning || (files.length === 0 && !rawText.trim())}
+                className="gap-1.5 bg-gradient-to-r from-orange-500 to-amber-500 hover:from-orange-600 hover:to-amber-600 text-white"
+              >
+                {scanning ? (
+                  <>
+                    <Loader2 className="size-3.5 animate-spin" />
+                    Scanning & Parsing Menu...
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="size-3.5" />
+                    Scan & Extract Items
+                  </>
+                )}
+              </Button>
+            </>
+          ) : (
+            <>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setStep('upload')}
+                disabled={importing}
+                className="gap-1.5"
+              >
+                <RefreshCw className="size-3.5" />
+                Back / Re-Scan
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                onClick={handleBulkImport}
+                disabled={importing || selectedRows.length === 0}
+                className="gap-1.5 bg-gradient-to-r from-orange-500 to-amber-500 hover:from-orange-600 hover:to-amber-600 text-white"
+              >
+                {importing ? (
+                  <>
+                    <Loader2 className="size-3.5 animate-spin" />
+                    Importing to Catalog...
+                  </>
+                ) : (
+                  <>
+                    <CheckCircle2 className="size-3.5" />
+                    Import {selectedRows.length} Items to Catalog
+                  </>
+                )}
+              </Button>
+            </>
+          )}
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
 export function MenuManagement() {
+  const { auth } = useAuthContext()
+  const isSuperAdmin =
+    String(auth?.role || '').toUpperCase() === 'SUPER_ADMIN' ||
+    String(auth?.role || '').toUpperCase() === 'SUPERADMIN'
+  const [scanMenuOpen, setScanMenuOpen] = useState(false)
   const [items, setItems] = useState<MenuItem[]>([])
   const [categories, setCategories] = useState<MenuCategory[]>([])
   const [restaurants, setRestaurants] = useState<Array<{ id: string; name: string; cuisineType?: string | null }>>([])
@@ -246,7 +1045,7 @@ export function MenuManagement() {
 
   const fetchRestaurants = useCallback(async () => {
     try {
-      const res = await fetch('/api/restaurants', { cache: 'no-store' })
+      const res = await fetch('/api/restaurants?scoped=true', { cache: 'no-store' })
       const json = await res.json()
       if (json.success && Array.isArray(json.data)) {
         setRestaurants(json.data)
@@ -281,7 +1080,7 @@ export function MenuManagement() {
       const [catRes, itemsRes, restRes] = await Promise.all([
         fetch('/api/menu/categories', { cache: 'no-store' }),
         fetch('/api/menu/items?includeRecipe=true', { cache: 'no-store' }),
-        fetch('/api/restaurants', { cache: 'no-store' }),
+        fetch('/api/restaurants?scoped=true', { cache: 'no-store' }),
       ])
       const [catJson, itemsJson, restJson] = await Promise.all([
         catRes.json(),
@@ -354,6 +1153,14 @@ export function MenuManagement() {
     loadMenuData(true)
     fetchInventoryOptions(true)
   }, [loadMenuData, fetchInventoryOptions])
+
+  useEffect(() => {
+    const onMenuImported = () => {
+      loadMenuData(false)
+    }
+    window.addEventListener('rms:menu-imported', onMenuImported)
+    return () => window.removeEventListener('rms:menu-imported', onMenuImported)
+  }, [loadMenuData])
 
   // Refresh inventory stock options in background whenever Add or Edit Item modal opens
   useEffect(() => {
@@ -1377,6 +2184,20 @@ export function MenuManagement() {
         onClose={() => setQrGeneratorOpen(false)}
         restaurantName="RestoSphere"
       />
+      {/* Menu Scan & Bulk Import Modal (Photo / PDF / Word Doc) */}
+      <MenuScanImportDialog
+        open={scanMenuOpen}
+        onOpenChange={setScanMenuOpen}
+        restaurants={restaurants}
+        defaultRestaurantId={
+          selectedRestaurantFilter !== 'all' ? selectedRestaurantFilter : restaurants[0]?.id
+        }
+        isSuperAdmin={isSuperAdmin}
+        onImported={(res) => {
+          setFeedback({ type: 'success', message: res.message })
+          loadMenuData(false)
+        }}
+      />
       {/* Toast Feedback Alert */}
       {feedback && (
         <div
@@ -1458,6 +2279,17 @@ export function MenuManagement() {
             Customer View
           </Button>
 
+          {/* Scan / Import Menu Button */}
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => setScanMenuOpen(true)}
+            className="gap-1.5 h-9 text-xs font-semibold border-orange-500/40 text-orange-600 dark:text-orange-400 hover:bg-orange-500/10 cursor-pointer shadow-sm"
+          >
+            <ScanLine className="size-4" />
+            Scan Menu
+          </Button>
+
           {/* Add Category Button */}
           <Button
             variant="outline"
@@ -1535,14 +2367,25 @@ export function MenuManagement() {
                 Clear Search Filter
               </Button>
             ) : (
-              <Button
-                size="sm"
-                onClick={openAddModal}
-                className="gap-1.5"
-              >
-                <Plus className="size-4" />
-                {categories.length === 0 ? 'Create First Category' : 'Add First Menu Item'}
-              </Button>
+              <div className="flex flex-wrap items-center justify-center gap-2.5">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setScanMenuOpen(true)}
+                  className="gap-1.5 border-orange-500/40 text-orange-600 dark:text-orange-400 hover:bg-orange-500/10 cursor-pointer"
+                >
+                  <ScanLine className="size-4" />
+                  Scan Menu (Photo / PDF / Doc)
+                </Button>
+                <Button
+                  size="sm"
+                  onClick={openAddModal}
+                  className="gap-1.5 cursor-pointer"
+                >
+                  <Plus className="size-4" />
+                  {categories.length === 0 ? 'Create First Category' : 'Add First Menu Item'}
+                </Button>
+              </div>
             )}
           </div>
         ) : (

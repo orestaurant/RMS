@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import prisma from '@/lib/prisma'
+import { authenticateAdmin } from '@/lib/admin-auth'
 
 export const dynamic = 'force-dynamic'
 export const revalidate = 0
@@ -21,8 +22,77 @@ function toSlug(name: string): string {
 export async function GET(request: NextRequest) {
   try {
     const id = request.nextUrl.searchParams.get('id')
+    const scoped = request.nextUrl.searchParams.get('scoped') === 'true'
+    const includeInactive = request.nextUrl.searchParams.get('includeInactive') === 'true'
+    let adminOrgFilter: string | null = null
+    let isSuperAdminViewer = false
+
+    if (scoped || includeInactive) {
+      const { auth } = await authenticateAdmin(request)
+      if (auth) {
+        isSuperAdminViewer = auth.isSuperAdmin
+        if (!auth.isSuperAdmin && auth.organizationId) {
+          adminOrgFilter = auth.organizationId
+        }
+      }
+    }
     if (id) {
-      if (restaurantsListCache && restaurantsListCache.expiresAt > Date.now()) {
+      // Super Admin directory view: return both active & inactive restaurants with contact/owner details
+    if (includeInactive && isSuperAdminViewer) {
+      const allRestaurants = await prisma.restaurant.findMany({
+        where: { deletedAt: null },
+        select: {
+          id: true,
+          name: true,
+          slug: true,
+          cuisineType: true,
+          address: true,
+          phone: true,
+          email: true,
+          logoUrl: true,
+          status: true,
+          organizationId: true,
+          metadata: true,
+          createdAt: true,
+          _count: {
+            select: {
+              menuItems: {
+                where: {
+                  deletedAt: null,
+                  category: { name: { not: 'Inventory' } },
+                },
+              },
+            },
+          },
+        },
+        orderBy: { createdAt: 'desc' },
+      })
+
+      return NextResponse.json({
+        success: true,
+        data: allRestaurants.map((r) => {
+          const meta = (r.metadata && typeof r.metadata === 'object' ? r.metadata : {}) as Record<string, any>
+          return {
+            id: r.id,
+            name: r.name,
+            slug: r.slug,
+            cuisineType: r.cuisineType,
+            address: r.address,
+            phone: r.phone,
+            email: r.email,
+            logoUrl: r.logoUrl,
+            status: r.status,
+            organizationId: r.organizationId,
+            ownerName: typeof meta.ownerName === 'string' ? meta.ownerName : null,
+            ownerEmail: typeof meta.ownerEmail === 'string' ? meta.ownerEmail : null,
+            dishCount: r._count.menuItems,
+            createdAt: r.createdAt,
+          }
+        }),
+      })
+    }
+
+    if (restaurantsListCache && restaurantsListCache.expiresAt > Date.now()) {
         const cachedRest = restaurantsListCache.data.find((r) => r.id === id) || null
         return NextResponse.json(
           {
@@ -74,11 +144,69 @@ export async function GET(request: NextRequest) {
       })
     }
 
+    // Super Admin directory view: return both active & inactive restaurants with contact/owner details
+    if (includeInactive && isSuperAdminViewer) {
+      const allRestaurants = await prisma.restaurant.findMany({
+        where: { deletedAt: null },
+        select: {
+          id: true,
+          name: true,
+          slug: true,
+          cuisineType: true,
+          address: true,
+          phone: true,
+          email: true,
+          logoUrl: true,
+          status: true,
+          organizationId: true,
+          metadata: true,
+          createdAt: true,
+          _count: {
+            select: {
+              menuItems: {
+                where: {
+                  deletedAt: null,
+                  category: { name: { not: 'Inventory' } },
+                },
+              },
+            },
+          },
+        },
+        orderBy: { createdAt: 'desc' },
+      })
+
+      return NextResponse.json({
+        success: true,
+        data: allRestaurants.map((r) => {
+          const meta = (r.metadata && typeof r.metadata === 'object' ? r.metadata : {}) as Record<string, any>
+          return {
+            id: r.id,
+            name: r.name,
+            slug: r.slug,
+            cuisineType: r.cuisineType,
+            address: r.address,
+            phone: r.phone,
+            email: r.email,
+            logoUrl: r.logoUrl,
+            status: r.status,
+            organizationId: r.organizationId,
+            ownerName: typeof meta.ownerName === 'string' ? meta.ownerName : null,
+            ownerEmail: typeof meta.ownerEmail === 'string' ? meta.ownerEmail : null,
+            dishCount: r._count.menuItems,
+            createdAt: r.createdAt,
+          }
+        }),
+      })
+    }
+
     if (restaurantsListCache && restaurantsListCache.expiresAt > Date.now()) {
+      const cachedData = adminOrgFilter
+        ? restaurantsListCache.data.filter((r) => r.organizationId === adminOrgFilter)
+        : restaurantsListCache.data
       return NextResponse.json(
         {
           success: true,
-          data: restaurantsListCache.data,
+          data: cachedData,
         },
         {
           headers: { 'X-Restaurants-Cache': 'HIT' },
@@ -131,9 +259,13 @@ export async function GET(request: NextRequest) {
       expiresAt: Date.now() + RESTAURANTS_CACHE_TTL_MS,
     }
 
+    const responseData = adminOrgFilter
+      ? formatted.filter((r) => r.organizationId === adminOrgFilter)
+      : formatted
+
     return NextResponse.json({
       success: true,
-      data: formatted,
+      data: responseData,
     })
   } catch (error) {
     console.error('Error fetching restaurants:', error)
@@ -166,6 +298,7 @@ export async function POST(request: NextRequest) {
     if (existing) {
       return NextResponse.json({
         success: true,
+        alreadyExists: true,
         data: existing,
         message: 'Restaurant already exists',
       })
@@ -260,6 +393,53 @@ export async function POST(request: NextRequest) {
     console.error('Error creating restaurant:', error)
     return NextResponse.json(
       { success: false, message: error?.message || 'Failed to create restaurant' },
+      { status: 500 }
+    )
+  }
+}
+
+export async function PATCH(request: NextRequest) {
+  try {
+    const { auth, errorResponse } = await authenticateAdmin(request)
+    if (!auth || !auth.isSuperAdmin) {
+      return NextResponse.json(
+        { success: false, message: errorResponse?.message || 'Forbidden: Super Admin access required' },
+        { status: auth ? 403 : errorResponse?.status || 401 }
+      )
+    }
+
+    const body = await request.json().catch(() => null)
+    const id = typeof body?.id === 'string' ? body.id.trim() : ''
+    if (!id) {
+      return NextResponse.json({ success: false, message: 'Restaurant id is required' }, { status: 400 })
+    }
+
+    const status = body?.status === 'inactive' ? 'inactive' : body?.status === 'active' ? 'active' : null
+    if (!status) {
+      return NextResponse.json({ success: false, message: 'Valid status (active/inactive) is required' }, { status: 400 })
+    }
+
+    const updated = await prisma.restaurant.update({
+      where: { id },
+      data: { status },
+      select: {
+        id: true,
+        name: true,
+        status: true,
+      },
+    })
+
+    restaurantsListCache = null
+
+    return NextResponse.json({
+      success: true,
+      data: updated,
+      message: `Restaurant status updated to ${status}`,
+    })
+  } catch (error: any) {
+    console.error('Error updating restaurant:', error)
+    return NextResponse.json(
+      { success: false, message: error?.message || 'Failed to update restaurant' },
       { status: 500 }
     )
   }

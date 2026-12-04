@@ -1,11 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server'
 import prisma from '@/lib/prisma'
+import { authenticateAdmin } from '@/lib/admin-auth'
 import {
   getCachedMenuItems,
   setCachedMenuItems,
   addCachedMenuItem,
   invalidateAllMenuCaches,
-  CachedMenuItem,
+  parseMenuSources,
+  type CachedMenuItem,
+  type ParsedMenuItem,
+  type UploadedMenuSource,
 } from '@/lib/menu-cache'
 import { getCachedBranchMeta, setCachedBranchMeta } from '@/lib/dashboard-cache'
 import {
@@ -557,6 +561,464 @@ export async function POST(request: NextRequest) {
     console.error('Error creating menu item:', error)
     return NextResponse.json(
       { success: false, message: error?.message || 'Failed to create menu item' },
+      { status: 500 }
+    )
+  }
+}
+
+async function resolveTargetRestaurantForAdmin(params: {
+  restaurantId?: string | null
+  restaurantName?: string | null
+  isSuperAdmin: boolean
+  organizationId?: string | null
+}): Promise<{
+  restaurant: { id: string; organizationId: string; name: string } | null
+  error?: { message: string; status: number }
+}> {
+  const cleanId = params.restaurantId?.trim() || ''
+  const cleanName = params.restaurantName?.trim() || ''
+
+  if (cleanId && cleanId !== '__new__') {
+    const found = await prisma.restaurant.findFirst({
+      where: { id: cleanId, deletedAt: null },
+      select: { id: true, organizationId: true, name: true },
+    })
+    if (!found) {
+      return { restaurant: null, error: { message: 'Selected restaurant not found', status: 404 } }
+    }
+    if (!params.isSuperAdmin && params.organizationId && found.organizationId !== params.organizationId) {
+      return {
+        restaurant: null,
+        error: { message: 'Forbidden: You can only manage menus for your own restaurant organization', status: 403 },
+      }
+    }
+    return { restaurant: found }
+  }
+
+  if (cleanName && params.isSuperAdmin) {
+    const byName = await prisma.restaurant.findFirst({
+      where: { name: { equals: cleanName, mode: 'insensitive' }, deletedAt: null },
+      select: { id: true, organizationId: true, name: true },
+    })
+    if (byName) return { restaurant: byName }
+  }
+
+  // Fallback: Admin's own organization restaurant (or first active restaurant for Super Admin)
+  const fallback = await prisma.restaurant.findFirst({
+    where: {
+      deletedAt: null,
+      ...(!params.isSuperAdmin && params.organizationId ? { organizationId: params.organizationId } : {}),
+    },
+    orderBy: { createdAt: 'asc' },
+    select: { id: true, organizationId: true, name: true },
+  })
+
+  return { restaurant: fallback }
+}
+
+/**
+ * PUT /api/menu/items
+ * Menu Scan & Parse endpoint (Images, Camera captures, PDF, Word .docx, CSV, TXT, or raw text).
+ * Persists a draft in `AiGeneratedMenu` for review before committing to catalog.
+ */
+export async function PUT(request: NextRequest) {
+  try {
+    const { auth, errorResponse } = await authenticateAdmin(request)
+    if (!auth) {
+      return NextResponse.json(
+        { success: false, message: errorResponse?.message || 'Unauthorized' },
+        { status: errorResponse?.status || 401 }
+      )
+    }
+
+    const contentType = request.headers.get('content-type') || ''
+    const sources: UploadedMenuSource[] = []
+    let rawText = ''
+    let requestedRestaurantId: string | null = null
+    let requestedRestaurantName: string | null = null
+
+    if (contentType.includes('multipart/form-data')) {
+      const formData = await request.formData()
+      requestedRestaurantId = (formData.get('restaurantId') as string | null) || null
+      requestedRestaurantName = (formData.get('restaurantName') as string | null) || null
+      rawText = String(formData.get('rawText') || '')
+
+      const fileEntries = [
+        ...formData.getAll('files'),
+        ...formData.getAll('file'),
+      ]
+
+      if (fileEntries.length > 10) {
+        return NextResponse.json(
+          { success: false, message: 'Maximum 10 files can be scanned in a single batch.' },
+          { status: 400 }
+        )
+      }
+
+      const MAX_BYTES = 15 * 1024 * 1024 // 15MB per file
+      for (const entry of fileEntries) {
+        if (!entry || typeof entry === 'string') continue
+        if (entry.size > MAX_BYTES) {
+          return NextResponse.json(
+            { success: false, message: `File "${entry.name}" exceeds 15MB size limit.` },
+            { status: 400 }
+          )
+        }
+        const buf = Buffer.from(await entry.arrayBuffer())
+        sources.push({
+          name: entry.name || 'menu-upload',
+          mimeType: entry.type || '',
+          buffer: buf,
+        })
+      }
+    } else {
+      const body = await request.json().catch(() => null)
+      if (!body) {
+        return NextResponse.json(
+          { success: false, message: 'Expected multipart/form-data or application/json' },
+          { status: 400 }
+        )
+      }
+      requestedRestaurantId = body.restaurantId || null
+      requestedRestaurantName = body.restaurantName || null
+      rawText = String(body.rawText || '')
+
+      if (Array.isArray(body.images)) {
+        for (let idx = 0; idx < Math.min(body.images.length, 10); idx++) {
+          const item = body.images[idx]
+          const dataUrl = typeof item === 'string' ? item : item?.dataUrl
+          if (!dataUrl || typeof dataUrl !== 'string') continue
+          const match = dataUrl.match(/^data:([^;]+);base64,(.+)$/)
+          if (!match) continue
+          sources.push({
+            name: (typeof item === 'object' && item?.name) || `camera_page_${idx + 1}.jpg`,
+            mimeType: match[1],
+            buffer: Buffer.from(match[2], 'base64'),
+          })
+        }
+      }
+    }
+
+    if (sources.length === 0 && !rawText.trim()) {
+      return NextResponse.json(
+        { success: false, message: 'Please upload a menu photo/PDF/Word doc or paste menu text.' },
+        { status: 400 }
+      )
+    }
+
+    const resolved = await resolveTargetRestaurantForAdmin({
+      restaurantId: requestedRestaurantId,
+      restaurantName: requestedRestaurantName,
+      isSuperAdmin: auth.isSuperAdmin,
+      organizationId: auth.organizationId,
+    })
+
+    if (resolved.error) {
+      return NextResponse.json(
+        { success: false, message: resolved.error.message },
+        { status: resolved.error.status }
+      )
+    }
+
+    const parsed = await parseMenuSources({ files: sources, rawText })
+
+    if (parsed.items.length === 0 && parsed.needsAiKey) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: 'AI_VISION_KEY_REQUIRED',
+          message: parsed.warnings[0] || 'Vision AI key required for image/scanned PDF OCR.',
+          data: parsed,
+        },
+        { status: 422 }
+      )
+    }
+
+    let draftId: string | null = null
+    if (resolved.restaurant && parsed.items.length > 0) {
+      const draft = await prisma.aiGeneratedMenu.create({
+        data: {
+          restaurantId: resolved.restaurant.id,
+          organizationId: resolved.restaurant.organizationId,
+          createdById: auth.userId,
+          menuName: `Scanned Menu (${new Date().toLocaleDateString('en-IN')})`,
+          totalCategories: parsed.categories.length,
+          totalItems: parsed.items.length,
+          menuData: {
+            categories: parsed.categories,
+            items: parsed.items,
+            parserEngine: parsed.parserEngine,
+          } as any,
+          isApplied: false,
+        },
+        select: { id: true },
+      })
+      draftId = draft.id
+    }
+
+    return NextResponse.json({
+      success: true,
+      message:
+        parsed.items.length > 0
+          ? `Extracted ${parsed.items.length} items across ${parsed.categories.length} categories.`
+          : 'No menu items could be extracted automatically.',
+      data: {
+        draftId,
+        restaurantId: resolved.restaurant?.id || null,
+        restaurantName: resolved.restaurant?.name || null,
+        ...parsed,
+      },
+    })
+  } catch (error: any) {
+    console.error('Error scanning menu:', error)
+    return NextResponse.json(
+      { success: false, message: error?.message || 'Failed to scan and parse menu' },
+      { status: 500 }
+    )
+  }
+}
+
+/**
+ * PATCH /api/menu/items
+ * Transactional Bulk Import of reviewed scanned menu items into MenuCategory, MenuItem & MenuItemVariant.
+ */
+export async function PATCH(request: NextRequest) {
+  try {
+    const { auth, errorResponse } = await authenticateAdmin(request)
+    if (!auth) {
+      return NextResponse.json(
+        { success: false, message: errorResponse?.message || 'Unauthorized' },
+        { status: errorResponse?.status || 401 }
+      )
+    }
+
+    const body = await request.json().catch(() => null)
+    if (!body || !Array.isArray(body.items) || body.items.length === 0) {
+      return NextResponse.json(
+        { success: false, message: 'At least one menu item is required to import.' },
+        { status: 400 }
+      )
+    }
+
+    if (body.items.length > 500) {
+      return NextResponse.json(
+        { success: false, message: 'Maximum 500 items can be imported per batch.' },
+        { status: 400 }
+      )
+    }
+
+    const resolved = await resolveTargetRestaurantForAdmin({
+      restaurantId: body.restaurantId,
+      restaurantName: body.restaurantName,
+      isSuperAdmin: auth.isSuperAdmin,
+      organizationId: auth.organizationId,
+    })
+
+    if (resolved.error) {
+      return NextResponse.json(
+        { success: false, message: resolved.error.message },
+        { status: resolved.error.status }
+      )
+    }
+
+    const targetRestaurant = resolved.restaurant
+    if (!targetRestaurant) {
+      return NextResponse.json(
+        { success: false, message: 'No active restaurant found for import.' },
+        { status: 400 }
+      )
+    }
+
+    const duplicateMode: 'skip' | 'update' = body.duplicateMode === 'update' ? 'update' : 'skip'
+    const draftId = typeof body.draftId === 'string' && body.draftId.trim() ? body.draftId.trim() : null
+
+    // Sanitize incoming rows before opening transaction
+    const cleanRows: ParsedMenuItem[] = []
+    for (const raw of body.items) {
+      const name = String(raw?.name || '').trim()
+      const price = Number(raw?.price)
+      if (!name || !Number.isFinite(price) || price <= 0) continue
+
+      const variants = Array.isArray(raw?.variants)
+        ? raw.variants
+            .map((v: any) => ({
+              name: String(v?.name || '').trim(),
+              price: Number(v?.price),
+            }))
+            .filter((v: { name: string; price: number }) => v.name && Number.isFinite(v.price) && v.price >= 0)
+        : []
+
+      cleanRows.push({
+        name: name.slice(0, 250),
+        category: String(raw?.category || 'Main Course').trim().slice(0, 95) || 'Main Course',
+        price,
+        description: String(raw?.description || '').trim(),
+        isVeg: raw?.isVeg !== undefined ? Boolean(raw.isVeg) : true,
+        isSpicy: Boolean(raw?.isSpicy),
+        prepTime:
+          Number.isFinite(Number(raw?.prepTime)) && Number(raw.prepTime) > 0
+            ? Math.round(Number(raw.prepTime))
+            : 15,
+        variants: variants.length > 0 ? variants : undefined,
+      })
+    }
+
+    if (cleanRows.length === 0) {
+      return NextResponse.json(
+        { success: false, message: 'No valid menu items with name and positive price found.' },
+        { status: 400 }
+      )
+    }
+
+    const result = await prisma.$transaction(
+      async (tx) => {
+        const [existingCats, existingItems] = await Promise.all([
+          tx.menuCategory.findMany({
+            where: { restaurantId: targetRestaurant.id, deletedAt: null },
+            select: { id: true, name: true, displayOrder: true },
+          }),
+          tx.menuItem.findMany({
+            where: { restaurantId: targetRestaurant.id, deletedAt: null },
+            select: { id: true, name: true, categoryId: true, displayOrder: true },
+          }),
+        ])
+
+        const catMap = new Map<string, string>()
+        let maxCatOrder = 0
+        for (const c of existingCats) {
+          catMap.set(c.name.trim().toLowerCase(), c.id)
+          if (c.displayOrder > maxCatOrder) maxCatOrder = c.displayOrder
+        }
+
+        // 1. Create missing categories in one pass
+        let categoriesCreatedCount = 0
+        const uniqueCategoryNames = Array.from(new Set(cleanRows.map((r) => r.category)))
+        for (const catName of uniqueCategoryNames) {
+          const key = catName.toLowerCase()
+          if (!catMap.has(key)) {
+            maxCatOrder++
+            const createdCat = await tx.menuCategory.create({
+              data: {
+                name: catName,
+                restaurantId: targetRestaurant.id,
+                organizationId: targetRestaurant.organizationId,
+                displayOrder: maxCatOrder,
+                isActive: true,
+                status: 'active',
+              },
+              select: { id: true },
+            })
+            catMap.set(key, createdCat.id)
+            categoriesCreatedCount++
+          }
+        }
+
+        // 2. Index existing items for duplicate protection
+        const existingItemMap = new Map<string, string>()
+        let maxItemOrder = 0
+        for (const item of existingItems) {
+          existingItemMap.set(item.name.trim().toLowerCase(), item.id)
+          if (item.displayOrder > maxItemOrder) maxItemOrder = item.displayOrder
+        }
+
+        let createdCount = 0
+        let updatedCount = 0
+        let skippedCount = 0
+
+        for (const row of cleanRows) {
+          const catId = catMap.get(row.category.toLowerCase())!
+          const itemKey = row.name.toLowerCase()
+          const existingId = existingItemMap.get(itemKey)
+          const autoRecipe = getRecipeForDish(row.name, null)
+
+          if (existingId) {
+            if (duplicateMode === 'update') {
+              await tx.menuItem.update({
+                where: { id: existingId },
+                data: {
+                  categoryId: catId,
+                  basePrice: row.price,
+                  description: row.description || null,
+                  isVegetarian: row.isVeg,
+                  isSpicy: row.isSpicy,
+                  preparationTimeMinutes: row.prepTime,
+                },
+              })
+              updatedCount++
+            } else {
+              skippedCount++
+            }
+            continue
+          }
+
+          maxItemOrder++
+          const createdItem = await tx.menuItem.create({
+            data: {
+              name: row.name,
+              categoryId: catId,
+              restaurantId: targetRestaurant.id,
+              organizationId: targetRestaurant.organizationId,
+              basePrice: row.price,
+              description: row.description || null,
+              isVegetarian: row.isVeg,
+              isSpicy: row.isSpicy,
+              preparationTimeMinutes: row.prepTime,
+              isAvailable: true,
+              displayOrder: maxItemOrder,
+              metadata: (autoRecipe.length > 0 ? { recipe: autoRecipe, importedViaMenuScan: true } : { importedViaMenuScan: true }) as any,
+            },
+            select: { id: true },
+          })
+
+          if (row.variants && row.variants.length > 0) {
+            await tx.menuItemVariant.createMany({
+              data: row.variants.map((v, vIdx) => ({
+                menuItemId: createdItem.id,
+                organizationId: targetRestaurant.organizationId,
+                name: v.name.slice(0, 95),
+                priceModifier: Math.max(0, v.price - row.price),
+                isDefault: vIdx === 0,
+                displayOrder: vIdx,
+              })),
+            })
+          }
+
+          existingItemMap.set(itemKey, createdItem.id)
+          createdCount++
+        }
+
+        if (draftId) {
+          await tx.aiGeneratedMenu.updateMany({
+            where: { id: draftId, restaurantId: targetRestaurant.id },
+            data: { isApplied: true, appliedAt: new Date() },
+          })
+        }
+
+        return {
+          createdCount,
+          updatedCount,
+          skippedCount,
+          categoriesCreatedCount,
+        }
+      },
+      { timeout: 30_000 }
+    )
+
+    invalidateAllMenuCaches()
+
+    return NextResponse.json({
+      success: true,
+      message: `Imported ${result.createdCount} dishes (${result.categoriesCreatedCount} new categories${result.skippedCount ? `, ${result.skippedCount} duplicates skipped` : ''}${result.updatedCount ? `, ${result.updatedCount} updated` : ''}).`,
+      data: {
+        ...result,
+        restaurantId: targetRestaurant.id,
+        restaurantName: targetRestaurant.name,
+      },
+    })
+  } catch (error: any) {
+    console.error('Error bulk-importing menu:', error)
+    return NextResponse.json(
+      { success: false, message: error?.message || 'Failed to import scanned menu' },
       { status: 500 }
     )
   }
