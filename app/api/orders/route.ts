@@ -15,6 +15,7 @@ import {
 import { Prisma } from '@prisma/client'
 import {
   invalidateDashboardStatsCache,
+  invalidateSidebarCountsCache,
   getCachedBranchMeta,
   setCachedBranchMeta,
 } from '@/lib/dashboard-cache'
@@ -437,7 +438,17 @@ export async function POST(request: NextRequest) {
       )
     }
 
-    // 3. Resolve Branch, Restaurant, and Organization context (with fast memory cache)
+    // 3. Resolve Branch, Restaurant, and Organization context (preferring explicit branchId or target table's branch)
+    if (!branchId && providedTableId) {
+      const targetTable = await prisma.restaurantTable.findUnique({
+        where: { id: providedTableId },
+        select: { branchId: true },
+      }).catch(() => null)
+      if (targetTable?.branchId) {
+        branchId = targetTable.branchId
+      }
+    }
+
     let branch: any = getCachedBranchMeta(branchId)
     if (!branch || !branch.organizationId || !branch.restaurantId) {
       if (branchId) {
@@ -1130,8 +1141,9 @@ export async function POST(request: NextRequest) {
       await Promise.allSettled(postOrderUpdates)
     }
 
-    // Invalidate dashboard stats cache, POS tables cache, KDS cache, and live orders cache immediately
+    // Invalidate dashboard stats cache, sidebar counts cache, POS tables cache, KDS cache, and live orders cache immediately
     invalidateDashboardStatsCache(branchId)
+    invalidateSidebarCountsCache()
     invalidatePOSTablesCache()
     invalidateKDSCache()
     invalidateLiveOrdersCache()

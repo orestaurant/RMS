@@ -41,23 +41,27 @@ export async function GET(request: NextRequest): Promise<NextResponse<ApiRespons
     const queryCustomerId = url.searchParams.get('customerId') || url.searchParams.get('userId')
     const queryRole = (url.searchParams.get('role') || '').toUpperCase().trim()
 
-    // Fast role detection without querying Customer table on Staff requests
+    // Fast role detection — verify staff/admin JWT BEFORE customer cookie
+    // so a leftover customer_session cookie never hides staff sidebar badge counts.
     let customerId: string | null = queryRole === 'CUSTOMER' && queryCustomerId ? queryCustomerId : null
     let isCustomer = queryRole === 'CUSTOMER'
+    let staffUserId: string | null = null
 
-    if (!customerId && !isCustomer) {
-      const customerSession = await getCustomerSession(request)
-      if (customerSession?.customerId) {
-        customerId = customerSession.customerId
-        isCustomer = true
-      } else if (customerSession?.role === 'CUSTOMER') {
-        isCustomer = true
-      } else {
-        const adminCookie = getAdminTokenFromRequest(request)
-        if (adminCookie) {
-          const payload = await verifyJWT(adminCookie)
-          const roleUpper = String(payload?.role || '').toUpperCase().trim()
-          if (payload?.userId && !STAFF_ROLES.has(roleUpper)) {
+    if (isCustomer) {
+      if (!customerId) {
+        const customerSession = await getCustomerSession(request)
+        customerId = customerSession?.customerId || null
+      }
+    } else {
+      const adminCookie = getAdminTokenFromRequest(request)
+      if (adminCookie) {
+        const payload = await verifyJWT(adminCookie)
+        const roleUpper = String(payload?.role || '').toUpperCase().trim()
+        if (payload?.userId) {
+          if (STAFF_ROLES.has(roleUpper)) {
+            isCustomer = false
+            staffUserId = payload.userId
+          } else {
             isCustomer = roleUpper === 'CUSTOMER'
             const cust = await prisma.customer.findFirst({
               where: {
@@ -77,9 +81,19 @@ export async function GET(request: NextRequest): Promise<NextResponse<ApiRespons
           }
         }
       }
+
+      if (!staffUserId && !customerId && !isCustomer) {
+        const customerSession = await getCustomerSession(request)
+        if (customerSession?.customerId) {
+          customerId = customerSession.customerId
+          isCustomer = true
+        } else if (customerSession?.role === 'CUSTOMER') {
+          isCustomer = true
+        }
+      }
     }
 
-    if (!customerId && queryCustomerId) {
+    if (!staffUserId && !customerId && queryCustomerId) {
       customerId = queryCustomerId
       isCustomer = true
     }
@@ -112,7 +126,49 @@ export async function GET(request: NextRequest): Promise<NextResponse<ApiRespons
       )
     }
 
-    const cacheKey = branchIdParam || 'default'
+    // 2. Resolve branch & organization (with in-memory branch meta cache)
+    let branchId = branchIdParam
+    let organizationId: string | null = null
+    if (branchId) {
+      const cachedBranch = getCachedBranchMeta(branchId)
+      if (cachedBranch?.organizationId) {
+        organizationId = cachedBranch.organizationId
+      } else {
+        const branchRow = await prisma.branch.findUnique({
+          where: { id: branchId },
+          select: { id: true, organizationId: true, restaurantId: true },
+        }).catch(() => null)
+        if (branchRow) {
+          organizationId = branchRow.organizationId
+          setCachedBranchMeta(branchRow)
+        }
+      }
+    } else {
+      const cachedBranch = getCachedBranchMeta(null)
+      if (cachedBranch) {
+        branchId = cachedBranch.id
+        organizationId = cachedBranch.organizationId || null
+      } else {
+        const defaultBranch = await prisma.branch.findFirst({
+          select: { id: true, organizationId: true, restaurantId: true },
+        })
+        if (defaultBranch) {
+          branchId = defaultBranch.id
+          organizationId = defaultBranch.organizationId
+          setCachedBranchMeta(defaultBranch)
+        }
+      }
+    }
+
+    if (!organizationId && staffUserId) {
+      const userRow = await prisma.user.findUnique({
+        where: { id: staffUserId },
+        select: { organizationId: true },
+      }).catch(() => null)
+      organizationId = userRow?.organizationId || null
+    }
+
+    const cacheKey = organizationId || branchIdParam || 'default'
 
     // 1. Ultra-fast in-memory cache hit (< 1ms)
     const cached = getCachedSidebarCounts(cacheKey)
@@ -128,25 +184,11 @@ export async function GET(request: NextRequest): Promise<NextResponse<ApiRespons
       )
     }
 
-    // 2. Resolve branch (with in-memory branch meta cache)
-    let branchId = branchIdParam
-    if (!branchId) {
-      const cachedBranch = getCachedBranchMeta(null)
-      if (cachedBranch) {
-        branchId = cachedBranch.id
-      } else {
-        const defaultBranch = await prisma.branch.findFirst({
-          select: { id: true, organizationId: true, restaurantId: true },
-        })
-        if (defaultBranch) {
-          branchId = defaultBranch.id
-          setCachedBranchMeta(defaultBranch)
-        }
-      }
-    }
-
     const today = new Date()
-    const todayStart = startOfDay(today)
+    const localTodayStart = startOfDay(today)
+    const utcTodayStart = new Date(today)
+    utcTodayStart.setUTCHours(0, 0, 0, 0)
+    const todayStart = localTodayStart < utcTodayStart ? localTodayStart : utcTodayStart
     const todayEnd = endOfDay(today)
 
     // 3. Ultra-fast concurrent batch execution via Promise.all
@@ -167,10 +209,10 @@ export async function GET(request: NextRequest): Promise<NextResponse<ApiRespons
           },
         }).catch(() => 0),
 
-        // 2. Live Orders count
+        // 2. Live Orders count (organization-wide so cross-branch orders match Live Orders view)
         prisma.order.count({
           where: {
-            ...(branchId ? { branchId } : {}),
+            ...(organizationId ? { organizationId } : branchId ? { branchId } : {}),
             deletedAt: null,
             status: {
               notIn: ['cancelled', 'CANCELLED', 'refunded'],
@@ -179,7 +221,7 @@ export async function GET(request: NextRequest): Promise<NextResponse<ApiRespons
               { createdAt: { gte: todayStart } },
               {
                 status: {
-                  in: ['pending', 'confirmed', 'preparing', 'ready', 'PENDING', 'PREPARING'],
+                  in: ['pending', 'accepted', 'confirmed', 'preparing', 'ready', 'PENDING', 'ACCEPTED', 'PREPARING', 'READY'],
                 },
               },
             ],

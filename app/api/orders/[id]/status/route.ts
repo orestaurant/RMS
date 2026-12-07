@@ -15,6 +15,7 @@ import {
   normalizeKdsStatus,
 } from '@/lib/kds-utils'
 import { invalidatePOSTablesCache } from '@/lib/pos-cache'
+import { invalidateSidebarCountsCache } from '@/lib/dashboard-cache'
 import { deductStockForPreparedOrder } from '@/lib/inventory-deduction'
 import { startLiveBatch } from '@/lib/live-batch-manager'
 import { syncCustomerOrderStats } from '@/lib/customer-stats'
@@ -333,9 +334,10 @@ export async function PATCH(
       }
     }
 
-    // Invalidate KDS, Live Orders, and Tables caches for instant reactive UI updates
+    // Invalidate KDS, Live Orders, Sidebar Counts, and Tables caches for instant reactive UI updates
     invalidateKDSCache()
     invalidateLiveOrdersCache()
+    invalidateSidebarCountsCache()
     invalidatePOSTablesCache()
 
     return NextResponse.json(

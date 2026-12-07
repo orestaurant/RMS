@@ -1126,10 +1126,14 @@ export function LiveOrdersView() {
         setLoading(true)
       }
       const branchParam = activeBranchId ? `&branchId=${encodeURIComponent(activeBranchId)}` : ''
-      const customerParam = isCustomer
+      const roleParam = isCustomer
         ? `&role=CUSTOMER${auth?.id ? `&customerId=${encodeURIComponent(auth.id)}` : ''}`
+        : auth?.role
+        ? `&role=${encodeURIComponent(auth.role)}`
         : ''
-      const res = await fetch(`/api/orders/live?status=all${branchParam}${customerParam}`)
+      const res = await fetch(`/api/orders/live?status=all${branchParam}${roleParam}`, {
+        cache: 'no-store',
+      })
       const json = await res.json()
 
       if (json.success && json.data) {
@@ -1250,7 +1254,7 @@ export function LiveOrdersView() {
     } finally {
       setLoading(false)
     }
-  }, [activeBranchId, isCustomer, auth?.id, cacheKey])
+  }, [activeBranchId, isCustomer, auth?.id, auth?.role, cacheKey])
 
   useEffect(() => {
     if (authLoading) return

@@ -40,6 +40,7 @@ const STAFF_ROLES = new Set([
 ])
 
 const userToCustomerCache = new Map<string, string | null>()
+const userToOrgCache = new Map<string, string | null>()
 
 function filterOrdersByStatus(orders: any[], statusFilter: string) {
   if (statusFilter === 'car_orders' || statusFilter === 'car') {
@@ -65,23 +66,25 @@ export async function GET(request: NextRequest) {
     const queryCustomerId = request.nextUrl.searchParams.get('customerId') || request.nextUrl.searchParams.get('userId')
     const queryRole = (request.nextUrl.searchParams.get('role') || '').toUpperCase().trim()
 
-    // 0. Fast role & customer isolation without blocking DB lookups on staff requests
+    // 0. Fast role & customer isolation — verify staff/admin JWT BEFORE customer cookie
+    // so a leftover customer_session cookie in the same browser never hides staff live orders.
     let customerId: string | null = null
     let isCustomer = queryRole === 'CUSTOMER'
+    let staffUserId: string | null = null
 
-    if (queryRole === 'CUSTOMER' && queryCustomerId) {
-      customerId = queryCustomerId
-    } else if (!queryRole || queryRole === 'CUSTOMER') {
+    if (queryRole === 'CUSTOMER') {
       const customerSession = await getCustomerSession(request)
-      if (customerSession?.customerId) {
-        customerId = customerSession.customerId
-        isCustomer = true
-      } else if (customerSession?.role === 'CUSTOMER') {
-        isCustomer = true
+      customerId = queryCustomerId || customerSession?.customerId || null
+      if (!customerId) {
+        const adminCookie = getAdminTokenFromRequest(request)
+        if (adminCookie) {
+          const payload = await verifyJWT(adminCookie)
+          if (payload?.userId && String(payload.role || '').toUpperCase().trim() === 'CUSTOMER') {
+            customerId = payload.userId
+          }
+        }
       }
-    }
-
-    if (!customerId && !isCustomer) {
+    } else {
       const adminCookie = getAdminTokenFromRequest(request)
       if (adminCookie) {
         const payload = await verifyJWT(adminCookie)
@@ -90,6 +93,7 @@ export async function GET(request: NextRequest) {
           if (STAFF_ROLES.has(roleUpper)) {
             // Staff/Admin verified from JWT — zero DB lookup needed
             isCustomer = false
+            staffUserId = payload.userId
           } else {
             isCustomer = roleUpper === 'CUSTOMER'
             if (userToCustomerCache.has(payload.userId)) {
@@ -112,9 +116,19 @@ export async function GET(request: NextRequest) {
           }
         }
       }
+
+      if (!staffUserId && !customerId && !isCustomer) {
+        const customerSession = await getCustomerSession(request)
+        if (customerSession?.customerId) {
+          customerId = customerSession.customerId
+          isCustomer = true
+        } else if (customerSession?.role === 'CUSTOMER') {
+          isCustomer = true
+        }
+      }
     }
 
-    if (!customerId && queryCustomerId) {
+    if (!staffUserId && !customerId && queryCustomerId) {
       customerId = queryCustomerId
       isCustomer = true
     }
@@ -135,11 +149,50 @@ export async function GET(request: NextRequest) {
     const isUuid = (val: string | null): boolean =>
       !!val && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(val)
 
-    // 1. Resolve shared branch/customer cache key (all status filters share the same branch snapshot!)
+    // 1. Resolve organization scope & shared cache key for staff requests
+    // (Prevents orders on another branch of the same organization from disappearing)
     const explicitBranchFilter = branchIdParam && isUuid(branchIdParam) && branchIdParam !== 'all' ? branchIdParam : null
+    let staffOrganizationId: string | null = null
+
+    if (!isCustomer) {
+      if (explicitBranchFilter) {
+        let branchMeta = getCachedBranchMeta(explicitBranchFilter)
+        if (!branchMeta?.organizationId) {
+          const branchRow = await prisma.branch.findUnique({
+            where: { id: explicitBranchFilter },
+            select: { id: true, organizationId: true, restaurantId: true, name: true },
+          }).catch(() => null)
+          if (branchRow) {
+            branchMeta = branchRow
+            setCachedBranchMeta(branchRow)
+          }
+        }
+        staffOrganizationId = branchMeta?.organizationId || null
+      }
+
+      if (!staffOrganizationId && staffUserId) {
+        if (userToOrgCache.has(staffUserId)) {
+          staffOrganizationId = userToOrgCache.get(staffUserId) ?? null
+        } else {
+          const userRow = await prisma.user.findUnique({
+            where: { id: staffUserId },
+            select: {
+              organizationId: true,
+              staffProfile: { select: { restaurant: { select: { organizationId: true } } } },
+            },
+          }).catch(() => null)
+          staffOrganizationId =
+            userRow?.organizationId ||
+            userRow?.staffProfile?.restaurant?.organizationId ||
+            null
+          userToOrgCache.set(staffUserId, staffOrganizationId)
+        }
+      }
+    }
+
     const cacheKey = isCustomer
       ? `cust_${customerId}`
-      : `staff_${explicitBranchFilter || 'all'}`
+      : `staff_${staffOrganizationId || explicitBranchFilter || 'all'}`
     const cachedSnapshot = getLiveOrdersCache(cacheKey, isCustomer ? 2000 : 5000)
 
     // 2. High-speed in-memory cache check (< 1ms response, 0 DB calls)
@@ -162,7 +215,10 @@ export async function GET(request: NextRequest) {
     }
 
     const now = Date.now()
-    const todayStart = startOfDay(new Date())
+    const localTodayStart = startOfDay(new Date())
+    const utcTodayStart = new Date()
+    utcTodayStart.setUTCHours(0, 0, 0, 0)
+    const todayStart = localTodayStart < utcTodayStart ? localTodayStart : utcTodayStart
 
     // Active in-progress order statuses matching OrderStatusEnum in Prisma
     const inProgressStatuses: OrderStatusEnum[] = [
@@ -246,11 +302,11 @@ export async function GET(request: NextRequest) {
                   ...(activeTableIds.length > 0 ? [{ tableId: { in: activeTableIds } }] : []),
                   ...(activeTableNumbers.length > 0
                     ? [
-                        { table: { tableNumber: { in: activeTableNumbers } } },
-                        ...activeTableNumbers.map((tn) => ({
-                          metadata: { path: ['tableNumber'], equals: tn },
-                        })),
-                      ]
+                      { table: { tableNumber: { in: activeTableNumbers } } },
+                      ...activeTableNumbers.map((tn) => ({
+                        metadata: { path: ['tableNumber'], equals: tn },
+                      })),
+                    ]
                     : []),
                 ],
               },
@@ -260,8 +316,10 @@ export async function GET(request: NextRequest) {
 
         whereClause.OR = orConditions
       } else {
-        // Staff / Admin: branch filter and active today filter
-        if (explicitBranchFilter) {
+        // Staff / Admin: organization-wide live orders (falls back to branch if org unavailable)
+        if (staffOrganizationId) {
+          whereClause.organizationId = staffOrganizationId
+        } else if (explicitBranchFilter) {
           whereClause.branchId = explicitBranchFilter
         }
         whereClause.AND = [
@@ -332,7 +390,7 @@ export async function GET(request: NextRequest) {
                 where: { id: { in: unlinkedIds }, customerId: null },
                 data: { customerId },
               })
-              .catch(() => {})
+              .catch(() => { })
           }
         }
 
@@ -356,7 +414,7 @@ export async function GET(request: NextRequest) {
             fullId: order.id,
             customerId: order.customerId || (isCustomer ? customerId : null),
             tableId: order.table?.id,
-            tableNumber: order.table?.tableNumber || 'Takeaway',
+            tableNumber: order.table?.tableNumber || (order.metadata as any)?.tableNumber || 'Takeaway',
             waiter: order.createdBy?.name || order.createdBy?.firstName || 'Staff',
             status: normalizedStatus,
             priority,
@@ -381,20 +439,20 @@ export async function GET(request: NextRequest) {
               order.customerLat !== null && order.customerLat !== undefined
                 ? Number(order.customerLat)
                 : (order.metadata as any)?.customerLat !== undefined
-                ? Number((order.metadata as any).customerLat)
-                : null,
+                  ? Number((order.metadata as any).customerLat)
+                  : null,
             customerLng:
               order.customerLng !== null && order.customerLng !== undefined
                 ? Number(order.customerLng)
                 : (order.metadata as any)?.customerLng !== undefined
-                ? Number((order.metadata as any).customerLng)
-                : null,
+                  ? Number((order.metadata as any).customerLng)
+                  : null,
             locationAccuracy:
               order.locationAccuracy !== null && order.locationAccuracy !== undefined
                 ? Number(order.locationAccuracy)
                 : (order.metadata as any)?.locationAccuracy !== undefined
-                ? Number((order.metadata as any).locationAccuracy)
-                : null,
+                  ? Number((order.metadata as any).locationAccuracy)
+                  : null,
             locationCapturedAt: order.locationCapturedAt ?? (order.metadata as any)?.locationCapturedAt ?? null,
           }
         })

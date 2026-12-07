@@ -843,7 +843,10 @@ export function TablesView() {
     }
     try {
       const branchQuery = branchId ? `&branchId=${encodeURIComponent(branchId)}` : ''
-      const res = await fetch(`/api/orders/live?status=pending${branchQuery}`)
+      const roleQuery = auth?.role ? `&role=${encodeURIComponent(auth.role)}` : ''
+      const res = await fetch(`/api/orders/live?status=pending${branchQuery}${roleQuery}`, {
+        cache: 'no-store',
+      })
       if (res.ok) {
         const json = await res.json()
         const ordersList = Array.isArray(json.data)
@@ -863,7 +866,7 @@ export function TablesView() {
     } catch {
       // silent background sync
     }
-  }, [branchId, isChef])
+  }, [branchId, isChef, auth?.role])
 
   useEffect(() => {
     if (authLoading) return
