@@ -576,6 +576,7 @@ export function TablesView() {
   const restaurantName = auth?.restaurantName || 'RestoSphere'
   const restaurantId = auth?.restaurantId || ''
   const isWaiter = (auth?.role || '').toLowerCase() === 'waiter'
+  const isChef = (auth?.role || '').toLowerCase() === 'chef'
   const role = auth?.role || 'WAITER'
   const userRoleUpper = String(auth?.role || '').toUpperCase()
   const canAssignWaiter = [
@@ -836,6 +837,10 @@ export function TablesView() {
 
   // Fetch only pending incoming customer orders (shares branch server cache)
   const fetchPendingOrders = useCallback(async () => {
+    if (isChef) {
+      setPendingOrders([])
+      return
+    }
     try {
       const branchQuery = branchId ? `&branchId=${encodeURIComponent(branchId)}` : ''
       const res = await fetch(`/api/orders/live?status=pending${branchQuery}`)
@@ -858,7 +863,7 @@ export function TablesView() {
     } catch {
       // silent background sync
     }
-  }, [branchId])
+  }, [branchId, isChef])
 
   useEffect(() => {
     if (authLoading) return
@@ -890,22 +895,33 @@ export function TablesView() {
     }
   }, [authLoading, fetchTables, fetchPendingOrders])
 
-  // Accept incoming customer order request
+  // Accept incoming customer order request (Waiter / Admin)
   const handleAcceptOrder = async (orderId: string, fullId?: string) => {
+    if (isChef) return
     try {
       const targetId = fullId || orderId
-      const res = await fetch(`/api/orders/${targetId}/status`, {
+      setPendingOrders((prev) =>
+        prev.filter((o) => o.id !== orderId && o.fullId !== targetId)
+      )
+      const res = await fetch(`/api/orders/${encodeURIComponent(targetId)}/status`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ status: 'accepted' }),
+        body: JSON.stringify({
+          status: 'accepted',
+          fullId: fullId || targetId,
+          orderNumber: orderId,
+        }),
       })
       if (res.ok) {
         triggerNotificationFeedback('order')
         fetchPendingOrders()
         fetchTables()
+      } else {
+        fetchPendingOrders()
       }
     } catch (err) {
       console.error('Error accepting order:', err)
+      fetchPendingOrders()
     }
   }
 
@@ -1126,8 +1142,8 @@ export function TablesView() {
         onOrderPlaced={() => fetchTables()}
       />
 
-      {/* ── View New Order Requests Without Scanning (Live Waiter Queue) ── */}
-      {pendingOrders.length > 0 && (
+      {/* ── View New Order Requests Without Scanning (Live Waiter Queue — hidden from Chef) ── */}
+      {!isChef && pendingOrders.length > 0 && (
         <div className="rounded-2xl border-2 border-amber-500/50 bg-amber-500/10 p-4 sm:p-5 shadow-sm space-y-3.5 animate-in fade-in">
           <div className="flex items-center justify-between flex-wrap gap-2">
             <div className="flex items-center gap-2.5">

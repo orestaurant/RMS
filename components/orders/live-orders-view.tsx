@@ -153,6 +153,7 @@ const priorityConfig = {
 const OrderRow = memo(function OrderRow({
   order,
   isCustomer = false,
+  isChef = false,
   isHighlighted = false,
   externalOpenSignal = 0,
   onOpenDetails,
@@ -164,6 +165,7 @@ const OrderRow = memo(function OrderRow({
 }: {
   order: LiveOrder
   isCustomer?: boolean
+  isChef?: boolean
   isHighlighted?: boolean
   externalOpenSignal?: number
   onOpenDetails: (order: LiveOrder) => void
@@ -277,7 +279,7 @@ const OrderRow = memo(function OrderRow({
 
         {/* Actions - STRICT FIXED COLUMN WIDTH */}
         <div className="w-28 shrink-0 flex items-center justify-end gap-1.5" onClick={(e) => e.stopPropagation()}>
-          {!isCustomer && order.status === 'pending' && (
+          {!isCustomer && !isChef && order.status === 'pending' && (
             <Button
               size="sm"
               className="h-7 px-2.5 text-xs font-extrabold bg-emerald-600 hover:bg-emerald-700 text-white gap-1 shadow-sm shrink-0 cursor-pointer"
@@ -462,7 +464,7 @@ const OrderRow = memo(function OrderRow({
                     Delete
                   </Button>
                 )}
-                {!isCustomer && order.status === 'pending' && (
+                {!isCustomer && !isChef && order.status === 'pending' && (
                   <Button
                     size="sm"
                     className="h-7 text-xs font-extrabold gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white shadow-sm"
@@ -1012,6 +1014,7 @@ function OrderActionModals({
 export function LiveOrdersView() {
   const { auth, loading: authLoading } = useAuthContext()
   const isCustomer = String(auth?.role || '').toUpperCase() === 'CUSTOMER'
+  const isChef = String(auth?.role || '').toUpperCase() === 'CHEF'
   const activeBranchId = auth?.branchId
   const cacheKey = isCustomer ? `cust_${auth?.id || 'guest'}` : `staff_${activeBranchId || 'default'}`
   const initialSnapshot = getInitialLiveOrders(cacheKey)
@@ -1576,8 +1579,8 @@ export function LiveOrdersView() {
         <WaiterLiveBatchesFeed onOrdersRefresh={() => fetchLiveOrders(false)} />
       )}
 
-      {/* ── New / Pending Requests Section (Waiter Order Acceptance) ── */}
-      {!isCustomer && pendingOrders.length > 0 && (
+      {/* ── New / Pending Requests Section (Waiter Order Acceptance — hidden from Chef) ── */}
+      {!isCustomer && !isChef && pendingOrders.length > 0 && (
         <div className="rounded-2xl border-2 border-warning/40 bg-warning/5 p-4 md:p-5 shadow-sm space-y-3.5">
           <div className="flex items-center justify-between flex-wrap gap-2">
             <div className="flex items-center gap-2.5">
@@ -1900,6 +1903,7 @@ export function LiveOrdersView() {
                   key={order.id}
                   order={order}
                   isCustomer={isCustomer}
+                  isChef={isChef}
                   isHighlighted={highlightedOrderId === order.id}
                   externalOpenSignal={openSignalMap[order.id] || 0}
                   onOpenDetails={setDetailsOrder}

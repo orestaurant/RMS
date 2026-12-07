@@ -86,6 +86,7 @@ interface OrderLiveTimingStripProps {
   preparedAt?: string | null
   liveBatch?: OrderLiveBatchInfo | null
   appendHref?: string
+  onAppendClick?: () => void
   defaultWindowSeconds?: number
 }
 
@@ -98,6 +99,7 @@ export const OrderLiveTimingStrip = React.memo(function OrderLiveTimingStrip({
   preparedAt,
   liveBatch,
   appendHref,
+  onAppendClick,
   defaultWindowSeconds = 20,
 }: OrderLiveTimingStripProps) {
   const statusLower = String(status || '').toLowerCase().trim()
@@ -240,7 +242,16 @@ export const OrderLiveTimingStrip = React.memo(function OrderLiveTimingStrip({
                 </span>
               </div>
 
-              {appendHref ? (
+              {onAppendClick ? (
+                <button
+                  type="button"
+                  onClick={onAppendClick}
+                  className="inline-flex items-center gap-1 rounded-lg bg-amber-500 hover:bg-amber-600 text-black font-extrabold px-2 py-0.5 text-[10px] shadow-2xs transition-colors cursor-pointer"
+                >
+                  <Plus className="size-3" />
+                  <span>Add ({remainingWindowSec}s)</span>
+                </button>
+              ) : appendHref ? (
                 <Link
                   href={appendHref}
                   className="inline-flex items-center gap-1 rounded-lg bg-amber-500 hover:bg-amber-600 text-black font-extrabold px-2 py-0.5 text-[10px] shadow-2xs transition-colors"

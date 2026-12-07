@@ -18,6 +18,7 @@ import {
   getCachedBranchMeta,
   setCachedBranchMeta,
 } from '@/lib/dashboard-cache'
+import { buildLiveBatchOrderIndex, getLiveBatchWindowSeconds } from '@/lib/live-batch-manager'
 import { invalidatePOSTablesCache } from '@/lib/pos-cache'
 import { getCustomerSession } from '@/lib/customer-auth'
 import { verifyJWT, getAdminTokenFromRequest } from '@/lib/auth'
@@ -182,6 +183,15 @@ export async function GET(request: NextRequest) {
               menuItem: true,
             },
           },
+          kitchenTickets: {
+            orderBy: { createdAt: 'desc' },
+            take: 1,
+            select: {
+              startedAt: true,
+              completedAt: true,
+              estimatedCompletionTime: true,
+            },
+          },
         },
         orderBy: { createdAt: 'desc' },
         take: Math.min(limit, 50),
@@ -190,39 +200,79 @@ export async function GET(request: NextRequest) {
       console.warn('Orders findMany DB error, using fallback:', dbErr)
     }
 
-    let formatted = orders.map((o) => ({
-      id: o.id,
-      orderNumber: o.orderNumber,
-      tableId: o.tableId || null,
-      tableNumber: o.table?.tableNumber || (o.metadata as any)?.tableNumber || 'Unknown',
-      partyGroupId: (o.metadata as any)?.partyGroupId ?? null,
-      partyMemberId: (o.metadata as any)?.partyMemberId ?? null,
-      partyMemberName: (o.metadata as any)?.partyMemberName ?? null,
-      orderType: o.orderType,
-      status: o.status,
-      paymentStatus: o.paymentStatus,
-      totalAmount: Number(o.totalAmount || o.total || 0),
-      createdAt: o.createdAt,
-      notes: o.notes || (o.metadata as any)?.notes || null,
-      isLocationLocked: Boolean(o.isLocationLocked ?? (o.metadata as any)?.isLocationLocked),
-      vehicleName: (o.metadata as any)?.vehicleName ?? null,
-      vehicleNumber: o.vehicleNumber ?? (o.metadata as any)?.vehicleNumber ?? null,
-      landmarkNote: o.landmarkNote ?? (o.metadata as any)?.landmarkNote ?? null,
-      customerLat: o.customerLat !== null && o.customerLat !== undefined ? Number(o.customerLat) : ((o.metadata as any)?.customerLat !== undefined ? Number((o.metadata as any).customerLat) : null),
-      customerLng: o.customerLng !== null && o.customerLng !== undefined ? Number(o.customerLng) : ((o.metadata as any)?.customerLng !== undefined ? Number((o.metadata as any).customerLng) : null),
-      locationAccuracy: o.locationAccuracy !== null && o.locationAccuracy !== undefined ? Number(o.locationAccuracy) : ((o.metadata as any)?.locationAccuracy !== undefined ? Number((o.metadata as any).locationAccuracy) : null),
-      locationCapturedAt: o.locationCapturedAt ?? (o.metadata as any)?.locationCapturedAt ?? null,
-      items: o.items.map((i: any) => ({
+    const primaryRestaurantId = orders.find((o) => o.restaurantId)?.restaurantId || null
+    const { serverTime, byOrderKey: liveBatchByOrderKey } = buildLiveBatchOrderIndex()
+    const windowSeconds = await getLiveBatchWindowSeconds(primaryRestaurantId)
+
+    let formatted = orders.map((o) => {
+      const orderMeta = (o.metadata as Record<string, any>) || {}
+      const latestTicket = o.kitchenTickets?.[0] || null
+      const formattedItems = o.items.map((i: any) => ({
         id: i.id,
         menuItemId: i.menuItemId,
         name: i.itemName,
         price: Number(i.basePrice || 0),
         quantity: i.quantity,
         total: Number(i.itemTotal || (i.basePrice * i.quantity) || 0),
+        prepTime: i.preparationTimeMinutes || i.menuItem?.preparationTimeMinutes || 15,
         notes: i.specialInstructions || null,
         specialInstructions: i.specialInstructions || null,
-      })),
-    }))
+      }))
+
+      const estimatedPrepMinutes = formattedItems.reduce(
+        (maxMin: number, it: any) => Math.max(maxMin, Number(it.prepTime) || 15),
+        15
+      )
+      const liveBatch =
+        liveBatchByOrderKey.get(o.id) ||
+        liveBatchByOrderKey.get(o.orderNumber) ||
+        null
+
+      const rawStatus = String(o.status || '').toLowerCase().trim()
+      const isCookingStatus = ['preparing', 'cooking'].includes(rawStatus)
+      const rawStartedAt =
+        latestTicket?.startedAt ||
+        (orderMeta.cookingStartedAt ? new Date(orderMeta.cookingStartedAt) : null) ||
+        (liveBatch?.startedAt ? new Date(liveBatch.startedAt) : null) ||
+        (isCookingStatus ? o.updatedAt : null)
+
+      const cookingStartedAtIso = rawStartedAt ? new Date(rawStartedAt).toISOString() : null
+      const estimatedCompletionTimeIso = latestTicket?.estimatedCompletionTime
+        ? new Date(latestTicket.estimatedCompletionTime).toISOString()
+        : rawStartedAt
+        ? new Date(new Date(rawStartedAt).getTime() + estimatedPrepMinutes * 60_000).toISOString()
+        : null
+
+      return {
+        id: o.id,
+        orderNumber: o.orderNumber,
+        tableId: o.tableId || null,
+        tableNumber: o.table?.tableNumber || orderMeta.tableNumber || 'Unknown',
+        partyGroupId: orderMeta.partyGroupId ?? null,
+        partyMemberId: orderMeta.partyMemberId ?? null,
+        partyMemberName: orderMeta.partyMemberName ?? null,
+        orderType: o.orderType,
+        status: o.status,
+        paymentStatus: o.paymentStatus,
+        totalAmount: Number(o.totalAmount || o.total || 0),
+        createdAt: o.createdAt,
+        preparedAt: o.preparedAt || latestTicket?.completedAt || null,
+        estimatedPrepMinutes,
+        cookingStartedAt: cookingStartedAtIso,
+        estimatedCompletionTime: estimatedCompletionTimeIso,
+        liveBatch,
+        notes: o.notes || orderMeta.notes || null,
+        isLocationLocked: Boolean(o.isLocationLocked ?? orderMeta.isLocationLocked),
+        vehicleName: orderMeta.vehicleName ?? null,
+        vehicleNumber: o.vehicleNumber ?? orderMeta.vehicleNumber ?? null,
+        landmarkNote: o.landmarkNote ?? orderMeta.landmarkNote ?? null,
+        customerLat: o.customerLat !== null && o.customerLat !== undefined ? Number(o.customerLat) : (orderMeta.customerLat !== undefined ? Number(orderMeta.customerLat) : null),
+        customerLng: o.customerLng !== null && o.customerLng !== undefined ? Number(o.customerLng) : (orderMeta.customerLng !== undefined ? Number(orderMeta.customerLng) : null),
+        locationAccuracy: o.locationAccuracy !== null && o.locationAccuracy !== undefined ? Number(o.locationAccuracy) : (orderMeta.locationAccuracy !== undefined ? Number(orderMeta.locationAccuracy) : null),
+        locationCapturedAt: o.locationCapturedAt ?? orderMeta.locationCapturedAt ?? null,
+        items: formattedItems,
+      }
+    })
 
     // If DB returned no orders for table, merge from in-memory fallback
     if (tableVariants.length > 0) {
@@ -233,6 +283,30 @@ export async function GET(request: NextRequest) {
 
       for (const fb of liveFallbacks) {
         if (!formatted.some((f) => f.id === fb.id || f.id === fb.fullId || f.orderNumber === fb.id)) {
+          const fbItems = (fb.items || []).map((it: any) => ({
+            id: it.id,
+            menuItemId: it.id,
+            name: it.name,
+            price: it.price || 150,
+            quantity: it.quantity,
+            total: (it.price || 150) * it.quantity,
+            prepTime: Number(it.prepTime) || 15,
+            notes: it.notes || it.specialInstructions || null,
+            specialInstructions: it.specialInstructions || it.notes || null,
+          }))
+          const fbPrepMins = fbItems.reduce(
+            (maxMin: number, it: any) => Math.max(maxMin, Number(it.prepTime) || 15),
+            15
+          )
+          const fbLiveBatch =
+            liveBatchByOrderKey.get(fb.fullId || fb.id) ||
+            liveBatchByOrderKey.get(fb.id) ||
+            null
+          const fbRawStart =
+            fb.cookingStartedAt ||
+            (fbLiveBatch?.startedAt ? new Date(fbLiveBatch.startedAt).toISOString() : null) ||
+            (fb.status === 'cooking' || fb.status === 'preparing' ? fb.updatedAt || fb.createdAt : null)
+
           formatted.unshift({
             id: fb.fullId || fb.id,
             orderNumber: fb.id,
@@ -246,6 +320,13 @@ export async function GET(request: NextRequest) {
             paymentStatus: 'pending',
             totalAmount: (fb.items || []).reduce((s: number, it: any) => s + (it.price || 150) * it.quantity, 0),
             createdAt: fb.createdAt || new Date().toISOString(),
+            preparedAt: fb.preparedAt || null,
+            estimatedPrepMinutes: fbPrepMins,
+            cookingStartedAt: fbRawStart ? new Date(fbRawStart).toISOString() : null,
+            estimatedCompletionTime: fbRawStart
+              ? new Date(new Date(fbRawStart).getTime() + fbPrepMins * 60_000).toISOString()
+              : null,
+            liveBatch: fbLiveBatch,
             notes: fb.specialNotes || fb.notes || null,
             isLocationLocked: Boolean(fb.isLocationLocked),
             vehicleName: fb.vehicleName || null,
@@ -255,16 +336,7 @@ export async function GET(request: NextRequest) {
             customerLng: fb.customerLng ?? null,
             locationAccuracy: fb.locationAccuracy ?? null,
             locationCapturedAt: fb.locationCapturedAt ?? null,
-            items: (fb.items || []).map((it: any) => ({
-              id: it.id,
-              menuItemId: it.id,
-              name: it.name,
-              price: it.price || 150,
-              quantity: it.quantity,
-              total: (it.price || 150) * it.quantity,
-              notes: it.notes || it.specialInstructions || null,
-              specialInstructions: it.specialInstructions || it.notes || null,
-            })),
+            items: fbItems,
           })
         }
       }
@@ -272,6 +344,8 @@ export async function GET(request: NextRequest) {
 
     return NextResponse.json({
       success: true,
+      serverTime,
+      windowSeconds,
       data: formatted,
     })
   } catch (error: any) {

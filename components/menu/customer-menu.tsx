@@ -84,6 +84,10 @@ import {
 } from '@/lib/utils'
 import { triggerNotificationFeedback } from '@/lib/sound-vibrate'
 import { LiveBatchAddonBanner } from '@/components/orders/LiveBatchAddonBanner'
+import {
+  OrderLiveTimingStrip,
+  useLiveTimerTick,
+} from '@/components/orders/order-live-timing-strip'
 
 export interface CustomerMenuItem {
   id: string
@@ -451,18 +455,14 @@ export function CustomerMenu() {
   const [isAppendMode, setIsAppendMode] = useState<boolean>(false)
   const [appendTargetOrder, setAppendTargetOrder] = useState<any | null>(null)
 
-  // Real-time tick for live dish preparation countdown timers (only active while Orders modal is open)
-  const [liveNow, setLiveNow] = useState<number>(() => Date.now())
-  useEffect(() => {
-    if (!showOrdersModal) return
-    setLiveNow(Date.now())
-    const t = setInterval(() => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
-        setLiveNow(Date.now())
-      }
-    }, 5000)
-    return () => clearInterval(t)
-  }, [showOrdersModal])
+  // Real-time tick for live dish preparation countdown timers (matches Live Order Tracker)
+  const [serverTimeDelta, setServerTimeDelta] = useState<number>(0)
+  const [liveWindowSeconds, setLiveWindowSeconds] = useState<number>(20)
+  const liveNow = useLiveTimerTick(
+    showOrdersModal ? tableOrders : [],
+    serverTimeDelta,
+    liveWindowSeconds
+  )
 
   // 4. Filters & Pagination State (initialized directly from URL search params)
   const [selectedCategory, setSelectedCategory] = useState<string>(urlCategory)
@@ -2484,10 +2484,18 @@ export function CustomerMenu() {
   const fetchTableOrders = useCallback(async () => {
     if (!activeTableKey) return
     try {
-      const res = await fetch(`/api/orders?table=${encodeURIComponent(activeTableKey)}`)
+      const res = await fetch(`/api/orders?table=${encodeURIComponent(activeTableKey)}`, {
+        cache: 'no-store',
+      })
       if (res.ok) {
         const json = await res.json()
         if (json.success && Array.isArray(json.data)) {
+          if (typeof json.serverTime === 'number') {
+            setServerTimeDelta(json.serverTime - Date.now())
+          }
+          if (typeof json.windowSeconds === 'number' && json.windowSeconds >= 5) {
+            setLiveWindowSeconds(json.windowSeconds)
+          }
           setTableOrders(json.data)
         }
       }
@@ -2537,15 +2545,16 @@ export function CustomerMenu() {
     }
   }, [showTableModal, isCartOpen, showCartTablePicker, loadLiveTables])
 
-  // Visibility-aware polling (pauses automatically when tab is hidden)
+  // Visibility-aware polling (faster 3s sync while Live Table Orders modal is open)
   useEffect(() => {
     fetchTableOrders()
+    const pollIntervalMs = showOrdersModal ? 3000 : 6000
     const timer = setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
         fetchTableOrders()
         loadLiveTables()
       }
-    }, 6000)
+    }, pollIntervalMs)
 
     const handleVisibility = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
@@ -2563,7 +2572,7 @@ export function CustomerMenu() {
         document.removeEventListener('visibilitychange', handleVisibility)
       }
     }
-  }, [fetchTableOrders, loadLiveTables])
+  }, [fetchTableOrders, loadLiveTables, showOrdersModal])
 
   // Detect appendOrderId from URL query
   useEffect(() => {
@@ -4309,6 +4318,30 @@ export function CustomerMenu() {
                         </div>
                       </div>
 
+                      {/* Real-time Prep Countdown & Live Add-on Window (Synced with Live Order Tracker) */}
+                      {!['cancelled', 'refunded'].includes(s) && (
+                        <OrderLiveTimingStrip
+                          status={ord.status}
+                          nowMs={liveNow}
+                          estimatedPrepMinutes={ord.estimatedPrepMinutes}
+                          cookingStartedAt={ord.cookingStartedAt}
+                          estimatedCompletionTime={ord.estimatedCompletionTime}
+                          preparedAt={ord.preparedAt}
+                          liveBatch={ord.liveBatch}
+                          defaultWindowSeconds={liveWindowSeconds}
+                          onAppendClick={
+                            !isServed
+                              ? () => {
+                                  setIsAppendMode(true)
+                                  setAppendTargetOrder(ord)
+                                  setShowOrdersModal(false)
+                                  setIsCartOpen(false)
+                                }
+                              : undefined
+                          }
+                        />
+                      )}
+
                       {/* Car / Spot Delivery Badge in ticket */}
                       {(ord.vehicleNumber || ord.landmarkNote || isValidCoord(ord.customerLat, ord.customerLng)) && (
                         <div className="flex items-center justify-between p-2.5 rounded-xl bg-primary/10 border border-primary/25 text-xs">
@@ -4347,13 +4380,18 @@ export function CustomerMenu() {
                         </div>
                         {itemsList.map((it: any, i: number) => {
                           const dishPrepMinutes = Number(it.prepTime || it.preparationTimeMinutes || 15)
-                          const orderStartTime = ord.createdAt ? new Date(ord.createdAt).getTime() : Date.now()
-                          const elapsedMins = Math.max(0, Math.floor((liveNow - orderStartTime) / 60000))
+                          const cookStartTime = ord.cookingStartedAt
+                            ? new Date(ord.cookingStartedAt).getTime()
+                            : ord.createdAt
+                              ? new Date(ord.createdAt).getTime()
+                              : liveNow
+                          const elapsedMins = Math.max(0, Math.floor((liveNow - cookStartTime) / 60000))
                           const remainingMins = Math.max(1, dishPrepMinutes - elapsedMins)
 
                           const ordStatus = String(ord.status || '').toLowerCase().trim()
                           const isDishPending = ordStatus === 'pending'
-                          const isDishCooking = ordStatus === 'accepted' || ordStatus === 'confirmed' || ordStatus === 'preparing' || ordStatus === 'cooking'
+                          const isDishAccepted = ordStatus === 'accepted' || ordStatus === 'confirmed'
+                          const isDishCooking = ordStatus === 'preparing' || ordStatus === 'cooking'
                           const isDishReady = ordStatus === 'ready'
                           const isDishServed = ordStatus === 'served' || ordStatus === 'completed'
 
@@ -4380,6 +4418,12 @@ export function CustomerMenu() {
                                     <Badge variant="outline" className="text-[9px] font-bold bg-amber-500/15 text-amber-500 border-amber-500/30 gap-1 px-1.5 py-0 h-4">
                                       <Clock className="size-2 animate-spin text-amber-500" />
                                       <span>Pending Approval</span>
+                                    </Badge>
+                                  )}
+                                  {isDishAccepted && (
+                                    <Badge variant="outline" className="text-[9px] font-bold bg-blue-500/15 text-blue-600 dark:text-blue-400 border-blue-500/30 gap-1 px-1.5 py-0 h-4">
+                                      <CheckCircle2 className="size-2 text-blue-500" />
+                                      <span>Accepted · In Queue</span>
                                     </Badge>
                                   )}
                                   {isDishCooking && (

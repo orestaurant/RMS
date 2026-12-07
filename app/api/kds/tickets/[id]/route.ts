@@ -54,6 +54,18 @@ export async function PATCH(
       }
     }
 
+    if (requesterRole === 'chef') {
+      if (normalizedKdsStatus === 'accepted') {
+        return NextResponse.json(
+          errorResponse(
+            'Access Denied: Chefs cannot accept incoming orders. Orders must be accepted by a Waiter.',
+            'FORBIDDEN'
+          ),
+          { status: 403 }
+        )
+      }
+    }
+
     // Status mapping from KDS to DB OrderStatusEnum
     // KDS: pending | accepted | cooking | ready | served
     // DB:  pending | confirmed | preparing | ready | served
@@ -220,6 +232,8 @@ export async function PATCH(
 
     const fallbackUpdate: any = {}
     if (normalizedKdsStatus) fallbackUpdate.status = normalizedKdsStatus
+    if (normalizedKdsStatus === 'cooking') fallbackUpdate.cookingStartedAt = new Date().toISOString()
+    if (normalizedKdsStatus === 'ready') fallbackUpdate.preparedAt = new Date().toISOString()
     if (priority) fallbackUpdate.priority = priority
     if (notes) fallbackUpdate.specialNotes = notes
 

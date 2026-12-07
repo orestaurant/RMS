@@ -115,6 +115,18 @@ export async function PATCH(
       }
     }
 
+    if (requesterRole === 'chef') {
+      if (['accepted', 'confirmed'].includes(normalizedTarget)) {
+        return NextResponse.json(
+          errorResponse(
+            'Access Denied: Chefs cannot accept incoming orders. Orders must be accepted by a Waiter.',
+            'FORBIDDEN'
+          ),
+          { status: 403 }
+        )
+      }
+    }
+
     // Lookup order in PostgreSQL
     const isUuid = (str: string) =>
       /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(str)
@@ -154,6 +166,10 @@ export async function PATCH(
       } else {
         updateFallbackOrder(id, {
           status: kdsStatus,
+          ...(normalizedTarget === 'cooking' || normalizedTarget === 'preparing'
+            ? { cookingStartedAt: new Date().toISOString() }
+            : {}),
+          ...(normalizedTarget === 'ready' ? { preparedAt: new Date().toISOString() } : {}),
           ...(priority ? { priority } : {}),
           ...(notes ? { specialNotes: notes } : {}),
         })
@@ -307,6 +323,10 @@ export async function PATCH(
       } else {
         updateFallbackOrder(key, {
           status: kdsStatus,
+          ...(normalizedTarget === 'cooking' || normalizedTarget === 'preparing'
+            ? { cookingStartedAt: new Date().toISOString() }
+            : {}),
+          ...(normalizedTarget === 'ready' ? { preparedAt: new Date().toISOString() } : {}),
           ...(priority ? { priority } : {}),
           ...(notes ? { specialNotes: notes } : {}),
         })

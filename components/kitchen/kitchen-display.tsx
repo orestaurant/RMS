@@ -320,6 +320,7 @@ const KitchenOrderCard = React.memo(function KitchenOrderCard({
   userRole?: string
 }) {
   const isWaiter = userRole?.toLowerCase() === 'waiter'
+  const isChef = userRole?.toLowerCase() === 'chef'
   const currentStatus = ticket.status as 'pending' | 'accepted' | 'cooking' | 'ready'
   const nextStatus = nextTransitions[currentStatus] || null
 
@@ -438,19 +439,38 @@ const KitchenOrderCard = React.memo(function KitchenOrderCard({
             />
             <DropdownMenuContent align="end" className="w-40">
               <DropdownMenuLabel className="text-xs">Quick Advance</DropdownMenuLabel>
-              {currentStatus !== 'cooking' && (
-                <DropdownMenuItem onClick={() => onAdvance(ticket.id, 'cooking')} className="text-xs text-chart-4 font-semibold">
-                  Start Cooking
-                </DropdownMenuItem>
+              {isWaiter ? (
+                <>
+                  {currentStatus === 'pending' && (
+                    <DropdownMenuItem onClick={() => onAdvance(ticket.id, 'accepted')} className="text-xs text-emerald-600 font-semibold">
+                      Accept Order
+                    </DropdownMenuItem>
+                  )}
+                  {currentStatus === 'ready' && (
+                    <DropdownMenuItem onClick={() => onAdvance(ticket.id, 'served')} className="text-xs text-sky-600 font-semibold">
+                      Mark Served
+                    </DropdownMenuItem>
+                  )}
+                </>
+              ) : (
+                <>
+                  {currentStatus !== 'cooking' && (
+                    <DropdownMenuItem onClick={() => onAdvance(ticket.id, 'cooking')} className="text-xs text-chart-4 font-semibold">
+                      Start Cooking
+                    </DropdownMenuItem>
+                  )}
+                  {currentStatus !== 'ready' && (
+                    <DropdownMenuItem onClick={() => onAdvance(ticket.id, 'ready')} className="text-xs text-success font-semibold">
+                      Mark Ready
+                    </DropdownMenuItem>
+                  )}
+                  {!isChef && (
+                    <DropdownMenuItem onClick={() => onAdvance(ticket.id, 'served')} className="text-xs">
+                      Mark Served
+                    </DropdownMenuItem>
+                  )}
+                </>
               )}
-              {currentStatus !== 'ready' && (
-                <DropdownMenuItem onClick={() => onAdvance(ticket.id, 'ready')} className="text-xs text-success font-semibold">
-                  Mark Ready
-                </DropdownMenuItem>
-              )}
-              <DropdownMenuItem onClick={() => onAdvance(ticket.id, 'served')} className="text-xs">
-                Mark Served
-              </DropdownMenuItem>
               <DropdownMenuSeparator />
               <DropdownMenuLabel className="text-xs">Set Priority</DropdownMenuLabel>
               <DropdownMenuItem onClick={() => onReprioritize(ticket.id, 'normal')} className="text-xs">
@@ -661,6 +681,15 @@ const KitchenOrderCard = React.memo(function KitchenOrderCard({
               <span>Accept Order</span>
               <ArrowRight className="size-3.5 shrink-0 ml-1" />
             </Button>
+          ) : isChef ? (
+            <Button
+              size="sm"
+              className="w-full h-10 px-4 text-xs font-extrabold tracking-wide bg-gradient-to-r from-violet-600 to-purple-600 hover:from-violet-700 hover:to-purple-700 text-white shadow-sm hover:shadow active:scale-[0.98] cursor-pointer rounded-xl flex items-center justify-center gap-2 transition-all"
+              onClick={() => onAdvance(ticket.id, 'cooking')}
+            >
+              <Flame className="size-4 shrink-0 text-amber-300 animate-pulse" />
+              <span className="truncate">Start Preparing</span>
+            </Button>
           ) : (
             <div className="grid grid-cols-2 gap-2.5 w-full">
               <Button
@@ -702,6 +731,7 @@ export function KitchenDisplay() {
   const { auth } = useAuthContext()
   const userRole = String(auth?.role || '').toLowerCase().trim()
   const isWaiter = userRole === 'waiter'
+  const isChef = userRole === 'chef'
 
   const [tickets, setTickets] = useState<KitchenTicket[]>([])
   const [batchItems, setBatchItems] = useState<BatchItem[]>([])
@@ -803,12 +833,14 @@ export function KitchenDisplay() {
           setStations(mergedStations)
         }
 
-        // Sound alert if new incoming orders arrived
-        const pendingCount = reconciledTickets.filter((t) => t.status === 'pending').length
-        if (!isInitial && pendingCount > prevIncomingCountRef.current && soundEnabled) {
+        // Sound alert if new orders arrive (Chef chimes on waiter-accepted orders; others chime on incoming pending)
+        const alertCount = isChef
+          ? reconciledTickets.filter((t) => t.status === 'accepted').length
+          : reconciledTickets.filter((t) => t.status === 'pending').length
+        if (!isInitial && alertCount > prevIncomingCountRef.current && soundEnabled) {
           playKitchenChime()
         }
-        prevIncomingCountRef.current = pendingCount
+        prevIncomingCountRef.current = alertCount
         setLastSync(new Date())
       }
     } catch (err) {
@@ -816,7 +848,7 @@ export function KitchenDisplay() {
     } finally {
       if (isInitial) setLoading(false)
     }
-  }, [activeStation, soundEnabled])
+  }, [activeStation, soundEnabled, isChef])
 
   // Active cuisine batch timers state (synced with Admin-configured window)
   const [cuisineBatches, setCuisineBatches] = useState<Record<string, CuisineBatch>>({})
@@ -1051,9 +1083,13 @@ export function KitchenDisplay() {
     const targetTicket = tickets.find((t) => t.id === id || t.fullId === id)
     if (!targetTicket) return
 
-    // RBAC: Waiters can only accept orders or mark them served
+    // RBAC: Waiters can only accept orders or mark them served; Chefs cannot accept incoming orders
     if (isWaiter && (nextStatus === 'cooking' || nextStatus === 'ready')) {
       console.warn('Waiters cannot trigger cooking or ready status.')
+      return
+    }
+    if (isChef && nextStatus === 'accepted') {
+      console.warn('Chefs cannot accept incoming orders. Waiters accept orders first.')
       return
     }
 
@@ -1293,9 +1329,11 @@ export function KitchenDisplay() {
     }
   }
 
-  // Filtered tickets based on search
+  // Filtered tickets based on search & role (Chef only sees orders accepted by Waiter)
   const filteredTickets = useMemo(() => {
     return tickets.filter((t) => {
+      if (isChef && t.status === 'pending') return false
+
       const matchSearch =
         search === '' ||
         t.id.toLowerCase().includes(search.toLowerCase()) ||
@@ -1306,7 +1344,7 @@ export function KitchenDisplay() {
 
       return matchSearch
     })
-  }, [tickets, search])
+  }, [tickets, search, isChef])
 
   // Split tickets for Vertical view
   const beingPreparedTickets = useMemo(
@@ -1320,10 +1358,10 @@ export function KitchenDisplay() {
   )
 
   const filteredUpcomingTickets = useMemo(() => {
-    if (upcomingFilter === 'pending') return upcomingTickets.filter((t) => t.status === 'pending')
+    if (!isChef && upcomingFilter === 'pending') return upcomingTickets.filter((t) => t.status === 'pending')
     if (upcomingFilter === 'accepted') return upcomingTickets.filter((t) => t.status === 'accepted')
     return upcomingTickets
-  }, [upcomingTickets, upcomingFilter])
+  }, [upcomingTickets, upcomingFilter, isChef])
 
   const readyTickets = useMemo(
     () => filteredTickets.filter((t) => t.status === 'ready'),
@@ -1386,7 +1424,9 @@ export function KitchenDisplay() {
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-border bg-card/60 backdrop-blur-md px-6 py-3 shrink-0">
         {/* Status Count Pills */}
         <div className="flex items-center gap-2 overflow-x-auto no-scrollbar">
-          {columns.map((col) => {
+          {columns
+            .filter((col) => !(isChef && col.id === 'pending'))
+            .map((col) => {
             const count = tickets.filter((o) => o.status === col.id).length
             return (
               <button
@@ -1846,7 +1886,9 @@ export function KitchenDisplay() {
                       </Badge>
                     </div>
                     <p className="text-xs text-muted-foreground mt-0.5">
-                      Incoming and accepted tickets waiting for line cook preparation.
+                      {isChef
+                        ? 'Waiter-accepted tickets ready for kitchen preparation.'
+                        : 'Incoming and accepted tickets waiting for line cook preparation.'}
                     </p>
                   </div>
                 </div>
@@ -1866,18 +1908,20 @@ export function KitchenDisplay() {
                     >
                       All ({upcomingTickets.length})
                     </button>
-                    <button
-                      onClick={() => setUpcomingFilter('pending')}
-                      className={cn(
-                        'flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold transition-all cursor-pointer',
-                        upcomingFilter === 'pending'
-                          ? 'bg-amber-500/15 text-amber-500 shadow-xs font-bold'
-                          : 'text-muted-foreground hover:text-foreground'
-                      )}
-                    >
-                      <span className="size-1.5 rounded-full bg-amber-500" />
-                      Incoming ({upcomingTickets.filter((t) => t.status === 'pending').length})
-                    </button>
+                    {!isChef && (
+                      <button
+                        onClick={() => setUpcomingFilter('pending')}
+                        className={cn(
+                          'flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold transition-all cursor-pointer',
+                          upcomingFilter === 'pending'
+                            ? 'bg-amber-500/15 text-amber-500 shadow-xs font-bold'
+                            : 'text-muted-foreground hover:text-foreground'
+                        )}
+                      >
+                        <span className="size-1.5 rounded-full bg-amber-500" />
+                        Incoming ({upcomingTickets.filter((t) => t.status === 'pending').length})
+                      </button>
+                    )}
                     <button
                       onClick={() => setUpcomingFilter('accepted')}
                       className={cn(
@@ -1920,7 +1964,9 @@ export function KitchenDisplay() {
                   </div>
                   <h4 className="text-sm font-bold text-foreground">Upcoming Queue is Empty</h4>
                   <p className="text-xs text-muted-foreground mt-1 max-w-md">
-                    All upcoming orders have been moved to preparation or completed. New customer QR orders or POS tickets will appear here automatically.
+                    {isChef
+                      ? 'All waiter-accepted orders have been moved to preparation. Orders accepted by the waiter will appear here automatically.'
+                      : 'All upcoming orders have been moved to preparation or completed. New customer QR orders or POS tickets will appear here automatically.'}
                   </p>
                 </div>
               ) : (
