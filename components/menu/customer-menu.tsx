@@ -45,6 +45,7 @@ import {
   Users,
   IndianRupee,
   Copy,
+  Store,
 } from 'lucide-react'
 import {
   Dialog,
@@ -232,6 +233,9 @@ export function CustomerMenu() {
   const urlCategory = searchParams?.get('category') || 'all'
   const urlDietary = normalizeDietaryParam(searchParams?.get('dietary') ?? null)
   const urlRestaurantId = searchParams?.get('restaurantId') || ''
+  const urlView = searchParams?.get('view') || ''
+  const urlPartyParam = searchParams?.get('party') || ''
+  const urlAppendOrderId = searchParams?.get('appendOrderId') || ''
 
   // 1. Table Number State & Persistence
   const [tableNumber, setTableNumber] = useState<string>('')
@@ -310,6 +314,46 @@ export function CustomerMenu() {
   const [showAllDishesWithoutRest, setShowAllDishesWithoutRest] = useState<boolean>(false)
   const [loading, setLoading] = useState<boolean>(true)
   const [fetchError, setFetchError] = useState<string | null>(null)
+
+  // 2b. Explore Discovery State (Restaurants + Popular Dishes + Read-Only Dish Details Modal)
+  const [exploreRestaurants, setExploreRestaurants] = useState<
+    Array<{
+      id: string
+      name: string
+      slug?: string
+      cuisineType?: string | null
+      address?: string | null
+      description?: string | null
+      logoUrl?: string | null
+      bannerUrl?: string | null
+      dishCount?: number
+    }>
+  >([])
+  const [exploreDishes, setExploreDishes] = useState<
+    Array<
+      CustomerMenuItem & {
+        restaurantName?: string
+        restaurantSlug?: string
+        allergens?: string
+        orderCount?: number
+      }
+    >
+  >([])
+  const [exploreLoading, setExploreLoading] = useState<boolean>(false)
+  const [exploreError, setExploreError] = useState<string | null>(null)
+  const [explorePage, setExplorePage] = useState<number>(1)
+  const [exploreHasMore, setExploreHasMore] = useState<boolean>(false)
+  const [exploreTotalRestaurants, setExploreTotalRestaurants] = useState<number>(0)
+  const [detailDish, setDetailDish] = useState<
+    | (CustomerMenuItem & {
+        restaurantName?: string
+        restaurantSlug?: string
+        allergens?: string
+        orderCount?: number
+      })
+    | null
+  >(null)
+  const [singleRestAutoMenu, setSingleRestAutoMenu] = useState<boolean>(false)
 
   // 3. Table Orders & Live Queue State
   const [tableOrders, setTableOrders] = useState<any[]>([])
@@ -486,9 +530,39 @@ export function CustomerMenu() {
     clearUrlFilters(true)
   }, [clearUrlFilters])
 
+  const handleOpenRestaurantMenu = useCallback(
+    (targetRestaurantId: string, focusDishId?: string) => {
+      const nextParams = new URLSearchParams(searchParams?.toString() || '')
+      nextParams.delete('view')
+      nextParams.delete('search')
+      nextParams.delete('q')
+      nextParams.set('restaurantId', targetRestaurantId)
+      if (focusDishId) {
+        nextParams.set('dishId', focusDishId)
+      } else {
+        nextParams.delete('dishId')
+        setSelectedDishId('')
+      }
+      setSearchQuery('')
+      setShowAllDishesWithoutRest(false)
+      setDetailDish(null)
+      router.push(`${pathname}?${nextParams.toString()}`)
+    },
+    [pathname, router, searchParams]
+  )
+
   const handleClearRestaurantFilter = useCallback(() => {
     const nextParams = new URLSearchParams(searchParams?.toString() || '')
     nextParams.delete('restaurantId')
+    nextParams.delete('dishId')
+    nextParams.delete('search')
+    nextParams.delete('q')
+    nextParams.set('view', 'explore')
+    setSelectedDishId('')
+    setSearchQuery('')
+    setShowAllDishesWithoutRest(false)
+    setSingleRestAutoMenu(false)
+    setDetailDish(null)
     const nextQuery = nextParams.toString()
     router.replace(nextQuery ? `${pathname}?${nextQuery}` : pathname, { scroll: false })
   }, [pathname, router, searchParams])
@@ -695,6 +769,118 @@ export function CustomerMenu() {
       initializedTableFromStorageRef.current = true
     }
   }, [searchParams])
+
+  const isExploreView = useMemo(() => {
+    if (urlView === 'explore') return true
+    if (urlRestaurantId || showAllDishesWithoutRest || urlPartyParam || urlAppendOrderId) {
+      return false
+    }
+    if (singleRestAutoMenu) return false
+    if (urlDishId) return false
+    return true
+  }, [
+    urlView,
+    urlRestaurantId,
+    showAllDishesWithoutRest,
+    urlPartyParam,
+    urlAppendOrderId,
+    singleRestAutoMenu,
+    urlDishId,
+  ])
+
+  const loadExploreAbortRef = useRef<AbortController | null>(null)
+
+  const loadExploreData = useCallback(
+    async (pageToLoad = 1, append = false) => {
+      loadExploreAbortRef.current?.abort()
+      const controller = new AbortController()
+      loadExploreAbortRef.current = controller
+
+      try {
+        setExploreLoading(true)
+        setExploreError(null)
+
+        const params = new URLSearchParams()
+        params.set('mode', 'explore')
+        params.set('page', String(pageToLoad))
+        params.set('limit', '24')
+        params.set('popularLimit', '12')
+        if (searchQuery.trim()) {
+          params.set('q', searchQuery.trim())
+        }
+        if (dietaryFilter === 'veg' || dietaryFilter === 'non-veg') {
+          params.set('dietary', dietaryFilter)
+        }
+        if (selectedCategory && selectedCategory !== 'all') {
+          params.set('category', selectedCategory)
+        }
+        if (urlDishId && urlView === 'explore') {
+          params.set('dishId', urlDishId)
+        }
+
+        const res = await fetch(`/api/customer/search?${params.toString()}`, {
+          cache: 'no-store',
+          signal: controller.signal,
+        })
+        const json = await res.json().catch(() => null)
+        if (controller.signal.aborted) return
+
+        if (!res.ok || !json?.success || !json?.data) {
+          throw new Error(json?.error || json?.message || 'Failed to load restaurants')
+        }
+
+        const nextRestaurants = Array.isArray(json.data.restaurants) ? json.data.restaurants : []
+        const nextDishes = Array.isArray(json.data.popularDishes)
+          ? json.data.popularDishes
+          : Array.isArray(json.data.dishes)
+            ? json.data.dishes
+            : []
+        const meta = json.data.meta || {}
+        const totalRests = typeof meta.totalRestaurants === 'number' ? meta.totalRestaurants : nextRestaurants.length
+
+        // If single-restaurant workspace visited /menu directly (not via Find), open its menu seamlessly
+        if (
+          urlView !== 'explore' &&
+          !urlRestaurantId &&
+          !searchQuery.trim() &&
+          pageToLoad === 1 &&
+          totalRests === 1 &&
+          nextRestaurants[0]?.id
+        ) {
+          setAvailableRestaurants(nextRestaurants)
+          setSingleRestAutoMenu(true)
+          return
+        }
+
+        setExploreRestaurants((prev) => (append ? [...prev, ...nextRestaurants] : nextRestaurants))
+        if (!append) {
+          setAvailableRestaurants(nextRestaurants)
+        }
+        setExploreDishes(nextDishes)
+        setExplorePage(pageToLoad)
+        setExploreTotalRestaurants(totalRests)
+        setExploreHasMore(Boolean(meta.hasMoreRestaurants))
+        setLoading(false)
+
+        if (urlDishId && urlView === 'explore') {
+          const matchedDetail =
+            json.data.selectedDish || nextDishes.find((d: any) => d.id === urlDishId) || null
+          if (matchedDetail) {
+            setDetailDish(matchedDetail)
+          }
+        }
+      } catch (err: any) {
+        if (err?.name === 'AbortError') return
+        console.error('Error loading explore discovery:', err)
+        setExploreError(err?.message || 'Failed to load restaurants and popular dishes')
+      } finally {
+        if (loadExploreAbortRef.current === controller) {
+          setExploreLoading(false)
+        }
+      }
+    },
+    [searchQuery, dietaryFilter, selectedCategory, urlDishId, urlView, urlRestaurantId]
+  )
 
   const loadMenuAbortRef = useRef<AbortController | null>(null)
 
@@ -2310,10 +2496,39 @@ export function CustomerMenu() {
     }
   }, [activeTableKey])
 
+  // Clear cart items from a different restaurant when switching restaurant menus
   useEffect(() => {
+    if (!urlRestaurantId) return
+    setCart((prev) => {
+      const entries = Object.entries(prev)
+      if (entries.length === 0) return prev
+      let changed = false
+      const next: { [cartKey: string]: CartItem } = {}
+      for (const [key, item] of entries) {
+        if (!item.menuItem.restaurantId || item.menuItem.restaurantId === urlRestaurantId) {
+          next[key] = item
+        } else {
+          changed = true
+        }
+      }
+      return changed ? next : prev
+    })
+  }, [urlRestaurantId])
+
+  useEffect(() => {
+    if (isExploreView) {
+      const delay = searchQuery.trim() ? 220 : 0
+      const timer = setTimeout(() => {
+        loadExploreData(1, false)
+      }, delay)
+      return () => {
+        clearTimeout(timer)
+        loadExploreAbortRef.current?.abort()
+      }
+    }
     loadMenu()
     loadLiveTables()
-  }, [loadMenu, loadLiveTables])
+  }, [isExploreView, searchQuery, loadExploreData, loadMenu, loadLiveTables])
 
   // Refresh live table availability when opening table selector, cart drawer, or inline table picker
   useEffect(() => {
@@ -3229,15 +3444,17 @@ export function CustomerMenu() {
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
                   <h1 className="text-base font-black tracking-tight leading-none text-foreground truncate">
-                    {activeRestaurant?.name || 'RestoSphere'}
+                    {isExploreView ? 'Explore Restaurants' : activeRestaurant?.name || 'RestoSphere'}
                   </h1>
                 </div>
                 <p className="text-[11px] text-muted-foreground font-medium mt-0.5 truncate">
-                  {activeRestaurant?.cuisineType
-                    ? `${activeRestaurant.cuisineType} · ${orderMode === 'drive_in' ? 'Drive-In' : 'Dine-In Menu'}`
-                    : orderMode === 'drive_in'
-                      ? 'Highway Food Cart / Car Ordering'
-                      : 'Table Self-Ordering Menu'}
+                  {isExploreView
+                    ? 'Discover restaurants & popular dishes before ordering'
+                    : activeRestaurant?.cuisineType
+                      ? `${activeRestaurant.cuisineType} · ${orderMode === 'drive_in' ? 'Drive-In' : 'Dine-In Menu'}`
+                      : orderMode === 'drive_in'
+                        ? 'Highway Food Cart / Car Ordering'
+                        : 'Table Self-Ordering Menu'}
                 </p>
               </div>
             </Link>
@@ -3246,6 +3463,7 @@ export function CustomerMenu() {
           {/* Right Header Actions: Mode Toggle (Dine-In & Drive-In) + Live Orders + Cart */}
           <div className="flex items-center gap-1.5 sm:gap-2">
             {/* 1. Dine-In Option (Editable Table Number) */}
+            {!isExploreView && (
             <Button
               type="button"
               variant={orderMode === 'dine_in' ? 'default' : 'outline'}
@@ -3282,8 +3500,10 @@ export function CustomerMenu() {
                 <span className="text-[10px] opacity-75 font-normal hidden sm:inline">(Set Table)</span>
               )}
             </Button>
+            )}
 
             {/* 2. Drive-In Option (Compact Car Icon Button) */}
+            {!isExploreView && (
             <Button
               type="button"
               variant={orderMode === 'drive_in' ? 'default' : 'outline'}
@@ -3310,9 +3530,10 @@ export function CustomerMenu() {
             >
               <Car className="size-4" />
             </Button>
+            )}
 
             {/* Party Group / Host Limit Button (Dine-In) */}
-            {orderMode === 'dine_in' && (
+            {!isExploreView && orderMode === 'dine_in' && (
               <Button
                 variant="outline"
                 size="sm"
@@ -3388,7 +3609,7 @@ export function CustomerMenu() {
             </Button>
 
             {/* Bring Bill / Pay Button (Visible once customer has placed at least one order) */}
-            {tableOrders.length > 0 && (
+            {!isExploreView && tableOrders.length > 0 && (
               <Button
                 variant="outline"
                 size="sm"
@@ -3401,7 +3622,8 @@ export function CustomerMenu() {
               </Button>
             )}
 
-            {/* Cart Icon Button with Counter */}
+            {/* Cart Icon Button with Counter (hidden in Explore mode so user explores first) */}
+            {!isExploreView && (
             <Button
               variant="default"
               size="sm"
@@ -3416,6 +3638,7 @@ export function CustomerMenu() {
                 </span>
               )}
             </Button>
+            )}
 
             {/* Mobile / Customer Light-Dark Theme Toggle */}
             <ThemeToggle showLabel={false} className="h-9 w-9 p-0 rounded-xl" />
@@ -4539,8 +4762,481 @@ export function CustomerMenu() {
         </div>
       )}
 
+      {/* 4c. READ-ONLY DISH DETAILS MODAL (Tap any dish to inspect before ordering) */}
+      {detailDish && (
+        <div
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/75 backdrop-blur-md p-4 overflow-y-auto animate-in fade-in"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              setDetailDish(null)
+            }
+          }}
+        >
+          <div className="relative w-full max-w-lg bg-card border border-border shadow-2xl rounded-3xl overflow-hidden text-left flex flex-col max-h-[90vh]">
+            {/* Dish Cover Image */}
+            <div className="relative h-52 sm:h-60 w-full bg-gradient-to-br from-orange-500/15 via-muted/40 to-background overflow-hidden shrink-0">
+              {detailDish.image ? (
+                <img
+                  src={detailDish.image}
+                  alt={detailDish.name}
+                  className="size-full object-cover"
+                />
+              ) : (
+                <div className="size-full flex flex-col items-center justify-center gap-2 text-muted-foreground">
+                  <UtensilsCrossed className="size-12 text-[#E23744]/40" />
+                  <span className="text-xs font-bold uppercase tracking-wider">
+                    {detailDish.category || 'Chef Special'}
+                  </span>
+                </div>
+              )}
+              <div className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-black/70 to-transparent" />
+
+              <button
+                type="button"
+                onClick={() => setDetailDish(null)}
+                aria-label="Close dish details"
+                className="absolute top-3 right-3 size-9 rounded-full bg-black/60 hover:bg-black/80 text-white flex items-center justify-center backdrop-blur-sm transition-colors cursor-pointer"
+              >
+                <X className="size-4" />
+              </button>
+
+              <div className="absolute bottom-3 left-4 right-4 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span
+                    className={cn(
+                      'inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-bold backdrop-blur-md',
+                      detailDish.isVeg
+                        ? 'bg-emerald-600/90 text-white'
+                        : 'bg-rose-600/90 text-white'
+                    )}
+                  >
+                    {detailDish.isVeg ? 'Veg' : 'Non-Veg'}
+                  </span>
+                  {detailDish.isSpicy && (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/90 px-2.5 py-0.5 text-[11px] font-bold text-white">
+                      <Flame className="size-3" />
+                      Spicy
+                    </span>
+                  )}
+                  {detailDish.isVegan && (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-teal-600/90 px-2.5 py-0.5 text-[11px] font-bold text-white">
+                      <Leaf className="size-3" />
+                      Vegan
+                    </span>
+                  )}
+                </div>
+
+                <span className="inline-flex items-center gap-1 rounded-full bg-black/65 backdrop-blur-sm px-2.5 py-0.5 text-[11px] font-bold text-white">
+                  <Clock className="size-3 text-amber-300" />
+                  {detailDish.prepTime || 15} mins
+                </span>
+              </div>
+            </div>
+
+            {/* Dish Info Body */}
+            <div className="p-5 sm:p-6 space-y-4 overflow-y-auto">
+              <div className="flex items-start justify-between gap-4">
+                <div className="min-w-0 space-y-1">
+                  <span className="inline-block text-[11px] font-bold uppercase tracking-wider text-[#E23744]">
+                    {detailDish.category || 'Popular Dish'}
+                  </span>
+                  <h2 className="text-xl font-black text-foreground leading-tight capitalize">
+                    {detailDish.name}
+                  </h2>
+                </div>
+                <span className="shrink-0 font-mono text-xl font-black text-[#E23744]">
+                  ₹{Number(detailDish.price || 0).toFixed(2)}
+                </span>
+              </div>
+
+              <p className="text-sm text-muted-foreground leading-relaxed">
+                {getCleanDescription(detailDish.description) ||
+                  'Freshly prepared to order by our kitchen team using authentic spices and quality ingredients.'}
+              </p>
+
+              {detailDish.allergens && (
+                <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-800 dark:text-amber-300">
+                  <strong className="font-bold">Allergen Info:</strong> {detailDish.allergens}
+                </div>
+              )}
+
+              {detailDish.restaurantName && (
+                <div className="flex items-center justify-between gap-3 rounded-2xl border border-border/70 bg-muted/40 p-3.5">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="size-9 rounded-xl bg-[#E23744]/10 text-[#E23744] flex items-center justify-center shrink-0">
+                      <Store className="size-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-[11px] font-medium text-muted-foreground">Served by</p>
+                      <p className="text-sm font-extrabold text-foreground truncate">
+                        {detailDish.restaurantName}
+                      </p>
+                    </div>
+                  </div>
+                  {detailDish.restaurantId && urlRestaurantId !== detailDish.restaurantId && (
+                    <span className="text-[11px] font-bold text-[#E23744] shrink-0">
+                      Explore Menu
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {/* Modal Actions */}
+              <div className="flex flex-wrap items-center justify-end gap-2.5 pt-2 border-t border-border/60">
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => setDetailDish(null)}
+                  className="h-10 px-4 rounded-xl text-xs font-bold cursor-pointer"
+                >
+                  Close
+                </Button>
+
+                {detailDish.restaurantId && (isExploreView || urlRestaurantId !== detailDish.restaurantId) ? (
+                  <Button
+                    type="button"
+                    onClick={() => handleOpenRestaurantMenu(detailDish.restaurantId!)}
+                    className="h-10 px-5 rounded-xl text-xs font-extrabold gap-1.5 bg-[#E23744] hover:bg-[#CB202D] text-white shadow-md cursor-pointer"
+                  >
+                    <span>View {detailDish.restaurantName || 'Restaurant'} Menu</span>
+                    <ArrowRight className="size-3.5" />
+                  </Button>
+                ) : detailDish.isAvailable !== false ? (
+                  <Button
+                    type="button"
+                    onClick={() => {
+                      addToCart(detailDish)
+                      setDetailDish(null)
+                    }}
+                    className="h-10 px-5 rounded-xl text-xs font-extrabold gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white shadow-md cursor-pointer"
+                  >
+                    <Plus className="size-4" />
+                    <span>Add to Cart · ₹{Number(detailDish.price || 0).toFixed(2)}</span>
+                  </Button>
+                ) : null}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* 5. MAIN CONTENT AREA */}
       <main className="flex-1 max-w-5xl w-full mx-auto p-4 space-y-5 pb-28">
+        {isExploreView ? (
+          /* ── EXPLORE DISCOVERY VIEW (Restaurants + Popular Dishes — Zero Auto Cart) ── */
+          <div className="space-y-6">
+            {/* Search & Dietary Filter Row for Exploring */}
+            <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
+              <div className="relative flex-1">
+                <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 size-4 text-muted-foreground" />
+                <Input
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Search restaurants or popular dishes..."
+                  className="pl-10 h-11 rounded-2xl bg-card border border-border/70 text-xs sm:text-sm shadow-2xs"
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchQuery('')}
+                    className="absolute right-3.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground p-1 cursor-pointer"
+                    aria-label="Clear explore search"
+                  >
+                    <X className="size-3.5" />
+                  </button>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setDietaryFilter((prev) => (prev === 'veg' ? 'all' : 'veg'))}
+                  aria-pressed={dietaryFilter === 'veg'}
+                  className={cn(
+                    'flex items-center gap-2 h-11 px-3.5 rounded-2xl border text-xs font-bold transition-all shadow-2xs cursor-pointer',
+                    dietaryFilter === 'veg'
+                      ? 'bg-emerald-500/10 border-emerald-500/60 text-emerald-700 dark:text-emerald-400 font-extrabold'
+                      : 'bg-card border-border/70 text-muted-foreground hover:text-foreground'
+                  )}
+                >
+                  <span className="size-2.5 rounded-full bg-emerald-600 shrink-0" />
+                  <span>Pure Veg</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDietaryFilter((prev) => (prev === 'non-veg' ? 'all' : 'non-veg'))}
+                  aria-pressed={dietaryFilter === 'non-veg'}
+                  className={cn(
+                    'flex items-center gap-2 h-11 px-3.5 rounded-2xl border text-xs font-bold transition-all shadow-2xs cursor-pointer',
+                    dietaryFilter === 'non-veg'
+                      ? 'bg-rose-500/10 border-rose-500/60 text-rose-700 dark:text-rose-400 font-extrabold'
+                      : 'bg-card border-border/70 text-muted-foreground hover:text-foreground'
+                  )}
+                >
+                  <span className="size-2.5 rounded-full bg-rose-600 shrink-0" />
+                  <span>Non-Veg</span>
+                </button>
+              </div>
+            </div>
+
+            {exploreError && (
+              <div className="py-10 px-6 text-center bg-card rounded-3xl border border-destructive/20 space-y-3">
+                <AlertCircle className="size-8 text-destructive mx-auto" />
+                <h3 className="font-bold text-sm">Unable to load restaurants</h3>
+                <p className="text-xs text-muted-foreground">{exploreError}</p>
+                <Button size="sm" onClick={() => loadExploreData(1, false)} className="gap-1.5 rounded-xl cursor-pointer">
+                  <RefreshCw className="size-3.5" /> Retry
+                </Button>
+              </div>
+            )}
+
+            {/* Section 1: Restaurants */}
+            <section className="space-y-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-lg font-extrabold tracking-tight text-foreground flex items-center gap-2">
+                    <span>Restaurants</span>
+                    {!exploreLoading && (
+                      <Badge className="bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/20 text-[10px] font-bold">
+                        {exploreTotalRestaurants || exploreRestaurants.length} Open
+                      </Badge>
+                    )}
+                  </h2>
+                  <p className="text-xs text-muted-foreground">
+                    Tap a restaurant card to explore its dedicated menu
+                  </p>
+                </div>
+              </div>
+
+              {exploreLoading && exploreRestaurants.length === 0 ? (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  {Array.from({ length: 2 }).map((_, idx) => (
+                    <div key={idx} className="h-48 rounded-2xl border border-border/60 bg-card animate-pulse" />
+                  ))}
+                </div>
+              ) : exploreRestaurants.length === 0 ? (
+                <div className="rounded-2xl border border-border/70 bg-card p-6 text-center text-xs text-muted-foreground">
+                  No restaurants matched your search.
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                  {exploreRestaurants.map((rest) => {
+                    const coverImage = rest.bannerUrl || rest.logoUrl
+                    return (
+                      <button
+                        key={rest.id}
+                        type="button"
+                        onClick={() => handleOpenRestaurantMenu(rest.id)}
+                        className="group text-left flex flex-col overflow-hidden rounded-2xl border border-border/80 bg-card shadow-xs hover:shadow-xl hover:border-[#E23744]/50 hover:-translate-y-0.5 transition-all duration-200 cursor-pointer"
+                      >
+                        <div className="relative h-36 w-full overflow-hidden bg-gradient-to-br from-[#2B090E] via-[#59121B] to-[#1A0D10]">
+                          {coverImage ? (
+                            <img
+                              src={coverImage}
+                              alt={rest.name}
+                              loading="lazy"
+                              className="size-full object-cover group-hover:scale-105 transition-transform duration-300"
+                            />
+                          ) : (
+                            <div className="size-full flex items-center justify-center">
+                              <Store className="size-10 text-white/30" />
+                            </div>
+                          )}
+                          <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/25 to-transparent" />
+
+                          <div className="absolute top-3 left-3">
+                            <span className="inline-flex items-center gap-1.5 rounded-full bg-black/55 backdrop-blur-md px-2.5 py-0.5 text-[10px] font-bold text-white border border-white/15">
+                              <span className="size-1.5 rounded-full bg-emerald-400" />
+                              Open Now
+                            </span>
+                          </div>
+
+                          <div className="absolute bottom-3 left-3 right-3 flex items-center gap-2.5">
+                            {rest.logoUrl ? (
+                              <img
+                                src={rest.logoUrl}
+                                alt={rest.name}
+                                className="size-10 rounded-xl object-cover border-2 border-white/80 bg-white shrink-0 shadow-md"
+                              />
+                            ) : (
+                              <div className="size-10 rounded-xl bg-[#E23744] text-white flex items-center justify-center border-2 border-white/70 shrink-0 shadow-md">
+                                <Store className="size-5" />
+                              </div>
+                            )}
+                            <div className="min-w-0">
+                              <p className="text-sm sm:text-base font-extrabold text-white truncate">
+                                {rest.name}
+                              </p>
+                              <p className="text-[11px] text-white/85 truncate">
+                                {rest.cuisineType || 'Multi-Cuisine Dining'}
+                              </p>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="p-3.5 flex-1 flex flex-col justify-between gap-3 w-full">
+                          <div className="space-y-1">
+                            {rest.address && (
+                              <p className="text-xs text-muted-foreground flex items-center gap-1.5 truncate">
+                                <MapPin className="size-3.5 text-[#E23744] shrink-0" />
+                                <span className="truncate">{rest.address}</span>
+                              </p>
+                            )}
+                            {rest.description && (
+                              <p className="text-xs text-muted-foreground line-clamp-1">
+                                {rest.description}
+                              </p>
+                            )}
+                          </div>
+
+                          <div className="pt-2.5 border-t border-border/60 flex items-center justify-between gap-2 w-full">
+                            <span className="text-[11px] font-semibold text-muted-foreground">
+                              {typeof rest.dishCount === 'number'
+                                ? `${rest.dishCount} dishes available`
+                                : 'View live menu'}
+                            </span>
+                            <span className="inline-flex items-center gap-1 h-8 px-3 rounded-xl text-xs font-bold bg-[#E23744]/10 text-[#E23744] group-hover:bg-[#E23744] group-hover:text-white transition-colors">
+                              <span>Open Menu</span>
+                              <ArrowRight className="size-3.5" />
+                            </span>
+                          </div>
+                        </div>
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
+
+              {exploreHasMore && (
+                <div className="flex justify-center pt-1">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={exploreLoading}
+                    onClick={() => loadExploreData(explorePage + 1, true)}
+                    className="h-9 px-5 rounded-xl text-xs font-bold cursor-pointer"
+                  >
+                    {exploreLoading ? 'Loading...' : 'Load More Restaurants'}
+                  </Button>
+                </div>
+              )}
+            </section>
+
+            {/* Section 2: Popular Dishes (Photo + Price + Restaurant Badge — Tap for Details) */}
+            <section className="space-y-3.5">
+              <div>
+                <h2 className="text-lg font-extrabold tracking-tight text-foreground flex items-center gap-2">
+                  <Sparkles className="size-4 text-[#E23744]" />
+                  <span>Popular Dishes</span>
+                </h2>
+                <p className="text-xs text-muted-foreground">
+                  Famous dishes across restaurants — tap any dish to view full details
+                </p>
+              </div>
+
+              {exploreLoading && exploreDishes.length === 0 ? (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                  {Array.from({ length: 6 }).map((_, idx) => (
+                    <div key={idx} className="h-56 rounded-2xl border border-border/60 bg-card animate-pulse" />
+                  ))}
+                </div>
+              ) : exploreDishes.length === 0 ? (
+                <div className="rounded-2xl border border-border/70 bg-card p-6 text-center text-xs text-muted-foreground">
+                  No matching popular dishes found. Try clearing your filter or selecting a restaurant above.
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                  {exploreDishes.map((dish) => (
+                    <button
+                      key={dish.id}
+                      type="button"
+                      onClick={() => setDetailDish(dish)}
+                      className="group text-left flex flex-col overflow-hidden rounded-2xl border border-border/80 bg-card shadow-xs hover:shadow-xl hover:border-[#E23744]/40 hover:-translate-y-0.5 transition-all duration-200 cursor-pointer"
+                    >
+                      {/* Dish Photo */}
+                      <div className="relative h-36 w-full overflow-hidden bg-gradient-to-br from-orange-500/10 via-muted/40 to-background">
+                        {dish.image ? (
+                          <img
+                            src={dish.image}
+                            alt={dish.name}
+                            loading="lazy"
+                            className="size-full object-cover group-hover:scale-105 transition-transform duration-300"
+                          />
+                        ) : (
+                          <div className="size-full flex flex-col items-center justify-center gap-1.5 text-muted-foreground">
+                            <UtensilsCrossed className="size-8 text-[#E23744]/40" />
+                            <span className="text-[10px] font-bold uppercase tracking-wider">
+                              {dish.category || 'Popular'}
+                            </span>
+                          </div>
+                        )}
+                        <div className="pointer-events-none absolute inset-x-0 bottom-0 h-14 bg-gradient-to-t from-black/60 to-transparent" />
+
+                        <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5">
+                          <span
+                            className={cn(
+                              'size-4 rounded-sm border-2 bg-white/95 flex items-center justify-center shadow-xs',
+                              dish.isVeg ? 'border-emerald-600' : 'border-rose-600'
+                            )}
+                            title={dish.isVeg ? 'Vegetarian' : 'Non-Vegetarian'}
+                          >
+                            <span
+                              className={cn(
+                                'size-2 rounded-full',
+                                dish.isVeg ? 'bg-emerald-600' : 'bg-rose-600'
+                              )}
+                            />
+                          </span>
+                          {dish.isSpicy && (
+                            <span className="rounded-full bg-amber-500/90 px-2 py-0.5 text-[10px] font-bold text-white shadow-xs">
+                              Spicy
+                            </span>
+                          )}
+                        </div>
+
+                        {dish.restaurantName && (
+                          <div className="absolute bottom-2.5 left-2.5 right-2.5 flex items-center justify-between gap-2">
+                            <span className="inline-flex items-center gap-1 rounded-full bg-black/65 backdrop-blur-sm px-2.5 py-0.5 text-[10px] font-bold text-white truncate">
+                              <Store className="size-2.5 text-rose-300 shrink-0" />
+                              <span className="truncate">{dish.restaurantName}</span>
+                            </span>
+                            <span className="rounded-full bg-black/65 backdrop-blur-sm px-2 py-0.5 text-[10px] font-bold text-white shrink-0">
+                              {dish.prepTime || 15}m
+                            </span>
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Dish Name & Price */}
+                      <div className="p-3.5 flex-1 flex flex-col justify-between gap-2.5 w-full">
+                        <div>
+                          <h3 className="text-sm font-extrabold text-foreground group-hover:text-[#E23744] transition-colors line-clamp-1 capitalize">
+                            {dish.name}
+                          </h3>
+                          <p className="text-xs text-muted-foreground line-clamp-1 mt-0.5">
+                            {dish.description || dish.category || 'Chef special recipe'}
+                          </p>
+                        </div>
+
+                        <div className="pt-2 border-t border-border/60 flex items-center justify-between gap-2 w-full">
+                          <span className="font-mono text-base font-black text-foreground">
+                            ₹{Number(dish.price || 0).toLocaleString('en-IN')}
+                          </span>
+                          <span className="inline-flex items-center gap-1 rounded-xl border border-[#E23744]/30 bg-[#E23744]/10 px-2.5 py-1 text-[11px] font-bold text-[#E23744] group-hover:bg-[#E23744] group-hover:text-white transition-colors">
+                            <span>View Details</span>
+                            <ArrowRight className="size-3" />
+                          </span>
+                        </div>
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </section>
+          </div>
+        ) : (
+          <>
         {/* Live 20-Second Chef Preparation & Batch Add-on Banner (hidden during focused dish search) */}
         {!isSearchFocused && (
           <LiveBatchAddonBanner
@@ -4583,67 +5279,6 @@ export function CustomerMenu() {
             </Button>
           </div>
         )}
-
-        {/* Restaurant Selection Gate (when multiple restaurants exist and none is selected yet) */}
-        {!urlRestaurantId &&
-          !showAllDishesWithoutRest &&
-          availableRestaurants.length > 1 &&
-          !urlDishId &&
-          !urlSearch &&
-          !urlPartyCode &&
-          !searchParams?.get('appendOrderId') && (
-            <section className="rounded-2xl border border-[#E23744]/25 bg-card p-4 sm:p-5 shadow-xs space-y-3.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h2 className="text-base sm:text-lg font-extrabold tracking-tight text-foreground">
-                    Select a Restaurant
-                  </h2>
-                  <p className="text-xs text-muted-foreground">
-                    Choose a restaurant to view its menu, pick your table, and place your dine-in order
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setShowAllDishesWithoutRest(true)}
-                  className="text-xs font-bold text-muted-foreground hover:text-foreground underline cursor-pointer"
-                >
-                  Browse all dishes
-                </button>
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-                {availableRestaurants.map((rest) => (
-                  <button
-                    key={rest.id}
-                    type="button"
-                    onClick={() => {
-                      const nextParams = new URLSearchParams(searchParams?.toString() || '')
-                      nextParams.set('restaurantId', rest.id)
-                      setShowAllDishesWithoutRest(false)
-                      router.replace(`${pathname}?${nextParams.toString()}`, { scroll: false })
-                    }}
-                    className="group text-left p-4 rounded-2xl border border-border/80 bg-background hover:border-[#E23744]/50 hover:shadow-md transition-all cursor-pointer flex items-start justify-between gap-3"
-                  >
-                    <div className="min-w-0 space-y-1">
-                      <p className="text-sm font-extrabold text-foreground group-hover:text-[#E23744] transition-colors truncate">
-                        {rest.name}
-                      </p>
-                      <p className="text-[11px] text-muted-foreground truncate">
-                        {[rest.cuisineType, rest.address].filter(Boolean).join(' · ') || 'Dine-In Digital Menu'}
-                      </p>
-                      {typeof rest.dishCount === 'number' && (
-                        <span className="inline-block text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-700 dark:text-emerald-400">
-                          {rest.dishCount} dishes available
-                        </span>
-                      )}
-                    </div>
-                    <div className="size-8 rounded-xl bg-[#E23744]/10 text-[#E23744] flex items-center justify-center shrink-0 group-hover:bg-[#E23744] group-hover:text-white transition-colors">
-                      <ArrowRight className="size-4" />
-                    </div>
-                  </button>
-                ))}
-              </div>
-            </section>
-          )}
 
         {/* Active Restaurant Banner (when viewing a specific restaurant's menu) */}
         {activeRestaurant && (
@@ -4944,10 +5579,21 @@ export function CustomerMenu() {
                                 ) : null}
                               </div>
 
-                              {/* Dish Name */}
-                              <h3 className="font-extrabold text-base text-foreground group-hover:text-primary transition-colors leading-snug capitalize tracking-tight">
-                                {item.name}
-                              </h3>
+                              {/* Dish Name (tap to inspect details) */}
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setDetailDish({
+                                    ...item,
+                                    restaurantName: activeRestaurant?.name,
+                                  })
+                                }
+                                className="text-left cursor-pointer group/title"
+                              >
+                                <h3 className="font-extrabold text-base text-foreground group-hover/title:text-primary transition-colors leading-snug capitalize tracking-tight">
+                                  {item.name}
+                                </h3>
+                              </button>
 
                               {/* Clean Description / Tagline */}
                               {desc ? (
@@ -4971,8 +5617,18 @@ export function CustomerMenu() {
 
                           {/* Right: Dish Image / Add Button */}
                           <div className="flex flex-col items-center justify-between shrink-0 w-28 gap-2">
-                            {/* Image container */}
-                            <div className="relative size-24 sm:size-26 rounded-2xl overflow-hidden bg-muted/30 border border-border/80 shadow-xs group-hover:shadow-md transition-all">
+                            {/* Image container (tap to inspect dish details) */}
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setDetailDish({
+                                  ...item,
+                                  restaurantName: activeRestaurant?.name,
+                                })
+                              }
+                              className="relative size-24 sm:size-26 rounded-2xl overflow-hidden bg-muted/30 border border-border/80 shadow-xs group-hover:shadow-md transition-all cursor-pointer block"
+                              aria-label={`View details for ${item.name}`}
+                            >
                               {item.image ? (
                                 <img
                                   src={item.image}
@@ -4993,7 +5649,7 @@ export function CustomerMenu() {
                                   </span>
                                 </div>
                               )}
-                            </div>
+                            </button>
 
                             {/* Controls: Add or Quantity increment/decrement + Customise */}
                             <div className="w-full space-y-1">
@@ -5154,10 +5810,12 @@ export function CustomerMenu() {
             )}
           </div>
         )}
+          </>
+        )}
       </main>
 
       {/* 5. STICKY BOTTOM CART FLOATING BAR (DESKTOP) - Mobile uses the unified bottom action dock */}
-      {cartItemCount > 0 && !isCartOpen && (
+      {!isExploreView && cartItemCount > 0 && !isCartOpen && (
         <div className="hidden sm:block fixed bottom-5 inset-x-4 max-w-lg mx-auto z-40 animate-in slide-in-from-bottom-5 duration-300">
           <button
             onClick={() => setIsCartOpen(true)}

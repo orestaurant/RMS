@@ -9,7 +9,6 @@ import {
   Sparkles,
   UtensilsCrossed,
   ArrowRight,
-  ShoppingBag,
   RefreshCw,
   Store,
 } from 'lucide-react'
@@ -176,12 +175,16 @@ export function CustomerTopSearch({
 
   const buildMenuUrl = useCallback(
     (options?: {
+      view?: 'explore'
       search?: string
       dishId?: string
       restaurantId?: string
       includeCategoryFilter?: boolean
     }) => {
       const params = new URLSearchParams()
+      if (options?.view) {
+        params.set('view', options.view)
+      }
       const q = (options?.search ?? '').trim()
       if (q) {
         params.set('search', q)
@@ -189,7 +192,9 @@ export function CustomerTopSearch({
       if (options?.dishId) {
         params.set('dishId', options.dishId)
       }
-      const targetRestId = options?.restaurantId ?? selectedRestaurant?.id
+      const targetRestId = options?.view
+        ? options?.restaurantId || ''
+        : options?.restaurantId ?? selectedRestaurant?.id
       if (targetRestId) {
         params.set('restaurantId', targetRestId)
       }
@@ -294,30 +299,15 @@ export function CustomerTopSearch({
     }
   }, [])
 
-  // Execute direct search submission
+  // Execute Find action: open simple Restaurants + Popular Dishes explore view (never auto-add to cart)
   const handleSubmitSearch = (e?: React.FormEvent) => {
     if (e) e.preventDefault()
     setIsDropdownOpen(false)
     setIsMobileExpanded(false)
 
-    const trimmed = searchQuery.trim().toLowerCase()
-    const exactRestaurantMatch = trimmed
-      ? restaurantResults.find((r) => r.name.toLowerCase() === trimmed)
-      : undefined
-    const matchedRestaurant =
-      exactRestaurantMatch ||
-      (trimmed && restaurantResults.length > 0 && dishResults.length === 0
-        ? restaurantResults[0]
-        : undefined)
-
-    if (matchedRestaurant) {
-      persistSelectedRestaurant(matchedRestaurant)
-      router.push(buildMenuUrl({ restaurantId: matchedRestaurant.id }))
-      return
-    }
-
     router.push(
       buildMenuUrl({
+        view: 'explore',
         search: searchQuery,
         restaurantId: '',
         includeCategoryFilter: true,
@@ -361,7 +351,7 @@ export function CustomerTopSearch({
           className={cn(
             'relative flex-1 min-w-0 transition-all duration-200',
             isMobileExpanded &&
-              'fixed inset-x-2 top-2.5 z-50 max-w-none shadow-2xl rounded-2xl bg-background'
+            'fixed inset-x-2 top-2.5 z-50 max-w-none shadow-2xl rounded-2xl bg-background'
           )}
         >
           <form
@@ -369,7 +359,7 @@ export function CustomerTopSearch({
             className={cn(
               'relative flex items-center min-w-0 h-8 sm:h-9 rounded-full border border-border/80 bg-muted/40 hover:bg-muted/60 transition-all shadow-2xs',
               (isFocused || isDropdownOpen) &&
-                'bg-background border-[#E23744]/50 ring-1 ring-[#E23744]/20'
+              'bg-background border-[#E23744]/50 ring-1 ring-[#E23744]/20'
             )}
           >
             {/* ── Unified Restaurant & Dish Input ── */}
@@ -482,8 +472,8 @@ export function CustomerTopSearch({
                     {totalResultsCount > 0
                       ? `Results Found (${totalResultsCount})`
                       : searchQuery
-                      ? `Searching for "${searchQuery}"`
-                      : 'Explore Restaurants & Dishes'}
+                        ? `Searching for "${searchQuery}"`
+                        : 'Explore Restaurants & Dishes'}
                   </span>
                 </div>
                 <button
@@ -520,11 +510,11 @@ export function CustomerTopSearch({
                     )}
                     <div className="pt-1.5">
                       <Link
-                        href={buildMenuUrl()}
+                        href={buildMenuUrl({ view: 'explore', restaurantId: '' })}
                         onClick={() => setIsDropdownOpen(false)}
                       >
                         <Button size="sm" variant="outline" className="h-7 text-xs font-medium cursor-pointer">
-                          Browse Full Menu Catalog
+                          Explore Restaurants &amp; Popular Dishes
                         </Button>
                       </Link>
                     </div>
@@ -600,9 +590,9 @@ export function CustomerTopSearch({
                         <div className="divide-y divide-border/40">
                           {dishResults.map((dish) => {
                             const dishUrl = buildMenuUrl({
-                              search: dish.name,
+                              view: 'explore',
                               dishId: dish.id,
-                              restaurantId: dish.restaurantId,
+                              restaurantId: '',
                             })
                             return (
                               <Link
@@ -667,9 +657,9 @@ export function CustomerTopSearch({
                                   </div>
                                 </div>
 
-                                <span className="shrink-0 inline-flex items-center gap-1 h-7 px-2.5 rounded-md text-[11px] font-semibold bg-[#E23744] text-white group-hover:bg-[#CB202D] shadow-2xs">
-                                  <ShoppingBag className="size-3 hidden xs:inline" />
-                                  <span>Order</span>
+                                <span className="shrink-0 inline-flex items-center gap-1 h-7 px-2.5 rounded-md text-[11px] font-semibold bg-[#E23744]/10 text-[#E23744] group-hover:bg-[#E23744] group-hover:text-white transition-colors">
+                                  <span>Details</span>
+                                  <ArrowRight className="size-3" />
                                 </span>
                               </Link>
                             )
@@ -681,14 +671,14 @@ export function CustomerTopSearch({
                 )}
               </div>
 
-              {/* Footer link to all menu */}
+              {/* Footer link to explore page */}
               <div className="p-2 bg-muted/30 border-t border-border/60 text-center">
                 <Link
-                  href={buildMenuUrl({ restaurantId: '' })}
+                  href={buildMenuUrl({ view: 'explore', restaurantId: '' })}
                   onClick={() => setIsDropdownOpen(false)}
                   className="text-xs text-[#E23744] font-semibold hover:underline inline-flex items-center gap-1 cursor-pointer"
                 >
-                  <span>View Complete Menu Catalog</span>
+                  <span>Explore Restaurants &amp; Popular Dishes</span>
                   <ArrowRight className="size-3" />
                 </Link>
               </div>

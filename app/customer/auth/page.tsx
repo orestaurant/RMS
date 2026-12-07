@@ -173,11 +173,11 @@ function CustomerAuthContent({ initialTab = 'guest' }: CustomerAuthPageProps) {
         body: JSON.stringify({ email: loginEmail, password: loginPassword }),
       })
 
-      const data = await res.json()
+      const data = await res.json().catch(() => null)
 
-      if (!res.ok || !data.success) {
-        setLoginError(data.message || 'Invalid email or password.')
-        setLoginErrorCode(data.code || null)
+      if (!res.ok || !data?.success) {
+        setLoginError(data?.message || 'Unable to sign in right now. Please try again.')
+        setLoginErrorCode(data?.code || null)
         setLoginLoading(false)
         return
       }

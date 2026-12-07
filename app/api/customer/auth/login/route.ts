@@ -3,6 +3,32 @@ import bcrypt from 'bcryptjs'
 import prisma from '@/lib/prisma'
 import { signCustomerToken, CUSTOMER_SESSION_COOKIE } from '@/lib/customer-auth'
 
+function isDbConnectionError(error: any): boolean {
+  const name = String(error?.name || '')
+  const code = String(error?.code || '')
+  const msg = String(error?.message || '')
+  return (
+    name === 'PrismaClientInitializationError' ||
+    code === 'P1001' ||
+    code === 'P1002' ||
+    /can't reach database server|econnrefused|etimedout|enotfound|connection terminated|query refused/i.test(
+      msg
+    )
+  )
+}
+
+async function fetchLoginRecords(email: string) {
+  return Promise.all([
+    prisma.user.findFirst({
+      where: { email: { equals: email, mode: 'insensitive' } },
+      select: { id: true, role: true, deletedAt: true },
+    }),
+    prisma.customer.findFirst({
+      where: { email: { equals: email, mode: 'insensitive' } },
+    }),
+  ])
+}
+
 export async function POST(request: NextRequest) {
   try {
     const body = await request.json().catch(() => null)
@@ -16,12 +42,18 @@ export async function POST(request: NextRequest) {
     const email = String(body.email).trim().toLowerCase()
     const password = String(body.password)
 
-    // 1. Database-based role check: Block if this email belongs to an ADMIN, OWNER, MANAGER, or STAFF role in User table
-    const staffUser = await prisma.user.findFirst({
-      where: { email: { equals: email, mode: 'insensitive' } },
-      select: { id: true, role: true, deletedAt: true },
-    })
+    // 1. Fetch staff & customer records in parallel (with 1 retry for Neon cold-starts)
+    let staffUser: { id: string; role: any; deletedAt: Date | null } | null = null
+    let customer: Awaited<ReturnType<typeof prisma.customer.findFirst>> = null
+    try {
+      ;[staffUser, customer] = await fetchLoginRecords(email)
+    } catch (dbErr: any) {
+      console.warn('First customer login DB attempt failed, retrying once...', dbErr?.message || dbErr)
+      await new Promise((r) => setTimeout(r, 400))
+      ;[staffUser, customer] = await fetchLoginRecords(email)
+    }
 
+    // 2. Database-based role check: Block if this email belongs to an active ADMIN, OWNER, MANAGER, or STAFF role
     if (staffUser && !staffUser.deletedAt) {
       const roleUpper = String(staffUser.role || '').toUpperCase()
       if (roleUpper !== 'CUSTOMER') {
@@ -36,13 +68,8 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    // 3. Query customer from PostgreSQL via Prisma
-    const customer = await prisma.customer.findFirst({
-      where: { email: { equals: email, mode: 'insensitive' } },
-    })
-
-    // If customer account does not exist, reject with mandatory account creation guidance
-    if (!customer) {
+    // 3. Reject if customer account does not exist or is soft-deleted
+    if (!customer || customer.deletedAt) {
       return NextResponse.json(
         {
           success: false,
@@ -66,8 +93,19 @@ export async function POST(request: NextRequest) {
       )
     }
 
-    // 4. Validate password
-    const isPasswordValid = await bcrypt.compare(password, customer.password || '')
+    // 4. Validate password (guard guest/social accounts that have no password hash)
+    if (!customer.password || !customer.password.trim()) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: 'NO_PASSWORD_SET',
+          message: 'This account does not have a password set (guest/social account). Please use Guest Login or Sign Up.',
+        },
+        { status: 401 }
+      )
+    }
+
+    const isPasswordValid = await bcrypt.compare(password, customer.password)
     if (!isPasswordValid) {
       return NextResponse.json(
         { success: false, message: 'Invalid password. Please check your credentials.' },
@@ -120,6 +158,17 @@ export async function POST(request: NextRequest) {
     return response
   } catch (error: any) {
     console.error('Customer login error:', error)
+    if (isDbConnectionError(error)) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: 'DB_UNREACHABLE',
+          message:
+            'Database connection failed (DNS/network unreachable). Please check your internet or switch DNS to 8.8.8.8 / 1.1.1.1 and try again.',
+        },
+        { status: 503 }
+      )
+    }
     return NextResponse.json(
       { success: false, message: 'Internal server error occurred during login' },
       { status: 500 }
