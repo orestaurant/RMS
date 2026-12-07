@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect, useCallback, useRef, useMemo } from 'react'
+import { useState, useEffect, useCallback, useRef, useMemo, memo } from 'react'
 import {
   Search,
   Plus,
@@ -28,6 +28,10 @@ import {
   Sparkles,
   Check,
   RefreshCw,
+  Eye,
+  Leaf,
+  PackageCheck,
+  PackageX,
 } from 'lucide-react'
 import { TableQRGenerator } from '@/components/tables/table-qr-generator'
 import { useAuthContext } from '@/hooks/useAuthContext'
@@ -84,6 +88,8 @@ export interface MenuItem {
   missingIngredients?: string[]
   maxServings?: number | null
   prepTime: number
+  allergens?: string
+  variants?: Array<{ id: string; name: string; price: number }>
   rating?: number
   tags?: string[]
   recipe?: RecipeIngredientPayload[]
@@ -183,7 +189,6 @@ export function MenuScanImportDialog({
   const [warnings, setWarnings] = useState<string[]>([])
   const [draftId, setDraftId] = useState<string | null>(null)
   const [rows, setRows] = useState<ScannedMenuDraftItem[]>([])
-  const [duplicateMode, setDuplicateMode] = useState<'skip' | 'update'>('skip')
 
   // Live Camera capture state
   const [cameraActive, setCameraActive] = useState(false)
@@ -493,7 +498,7 @@ export function MenuScanImportDialog({
         body: JSON.stringify({
           restaurantId: targetRestaurantId || restaurants[0]?.id,
           draftId,
-          duplicateMode,
+          duplicateMode: 'skip',
           items: selectedRows.map((r) => ({
             name: r.name.trim(),
             category: r.category.trim() || 'Main Course',
@@ -809,19 +814,6 @@ export function MenuScanImportDialog({
                     <Plus className="size-3.5" /> Add Row
                   </Button>
                 </div>
-
-                <div className="flex items-center gap-2 text-xs">
-                  <span className="text-muted-foreground">If item exists:</span>
-                  <select
-                    value={duplicateMode}
-                    onChange={(e) => setDuplicateMode(e.target.value as 'skip' | 'update')}
-                    aria-label="Duplicate handling mode"
-                    className="h-8 rounded-lg border border-input bg-background px-2 text-xs"
-                  >
-                    <option value="skip">Skip Duplicates</option>
-                    <option value="update">Update Existing Prices</option>
-                  </select>
-                </div>
               </div>
 
               <datalist id="scanned-menu-categories">
@@ -831,6 +823,13 @@ export function MenuScanImportDialog({
               </datalist>
 
               <div className="rounded-xl border border-border overflow-hidden">
+                <div className="grid grid-cols-12 items-center gap-2 px-3 py-2 bg-muted/60 border-b border-border text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                  <div className="col-span-1 text-center">Select</div>
+                  <div className="col-span-3">Category</div>
+                  <div className="col-span-4">Dish Name</div>
+                  <div className="col-span-2">Price (₹)</div>
+                  <div className="col-span-2 text-right">Veg · Spicy · Del</div>
+                </div>
                 <div className="max-h-[45dvh] overflow-y-auto divide-y divide-border/60">
                   {rows.map((row) => (
                     <div
@@ -950,7 +949,7 @@ export function MenuScanImportDialog({
                 {scanning ? (
                   <>
                     <Loader2 className="size-3.5 animate-spin" />
-                    Scanning & Parsing Menu...
+                    Scanning...
                   </>
                 ) : (
                   <>
@@ -1000,7 +999,990 @@ export function MenuScanImportDialog({
   )
 }
 
-export function MenuManagement() {
+type ChefAvailabilityFilter = 'all' | 'available' | 'out_of_stock'
+
+const CHEF_PREP_PRESETS = [5, 10, 15, 20, 30, 45] as const
+
+interface ChefDishRowProps {
+  item: MenuItem
+  isEditingPrep: boolean
+  editingPrepValue: string
+  savingPrep: boolean
+  onEditingPrepValueChange: (val: string) => void
+  onStartPrepEdit: (item: MenuItem) => void
+  onSavePrepEdit: (item: MenuItem) => void
+  onCancelPrepEdit: () => void
+  onToggleAvailability: (item: MenuItem) => void
+  onOpenDetails: (itemId: string) => void
+}
+
+const ChefDishRow = memo(function ChefDishRow({
+  item,
+  isEditingPrep,
+  editingPrepValue,
+  savingPrep,
+  onEditingPrepValueChange,
+  onStartPrepEdit,
+  onSavePrepEdit,
+  onCancelPrepEdit,
+  onToggleAvailability,
+  onOpenDetails,
+}: ChefDishRowProps) {
+  return (
+    <div
+      className={cn(
+        'flex flex-col sm:flex-row sm:items-center gap-3 sm:gap-4 px-4 py-3.5 hover:bg-muted/30 transition-colors',
+        !item.isAvailable && 'bg-muted/15'
+      )}
+    >
+      {/* Left: Dietary Dot + Thumbnail + Name / Description */}
+      <div className="flex items-center gap-3 flex-1 min-w-0">
+        <div
+          className={cn(
+            'flex size-4 shrink-0 items-center justify-center rounded-sm border-2',
+            item.isVeg ? 'border-success' : 'border-destructive'
+          )}
+          title={item.isVeg ? 'Vegetarian' : 'Non-Vegetarian'}
+        >
+          <div
+            className={cn(
+              'size-2 rounded-full',
+              item.isVeg ? 'bg-success' : 'bg-destructive'
+            )}
+          />
+        </div>
+
+        {item.image && (
+          <div className="size-10 rounded-lg overflow-hidden shrink-0 border border-border/80 bg-muted/40 hidden sm:block">
+            <img
+              src={item.image}
+              alt={item.name}
+              referrerPolicy="no-referrer"
+              loading="lazy"
+              className={cn('size-full object-cover', !item.isAvailable && 'grayscale opacity-70')}
+              onError={(e) => {
+                ;(e.currentTarget as HTMLElement).style.display = 'none'
+              }}
+            />
+          </div>
+        )}
+
+        <button
+          type="button"
+          onClick={() => onOpenDetails(item.id)}
+          className="flex-1 min-w-0 text-left cursor-pointer group/title"
+        >
+          <div className="flex items-center gap-2 flex-wrap">
+            <span
+              className={cn(
+                'text-sm font-semibold truncate group-hover/title:text-primary transition-colors',
+                !item.isAvailable ? 'text-muted-foreground' : 'text-foreground'
+              )}
+            >
+              {item.name}
+            </span>
+            {item.isSpicy && (
+              <Badge
+                variant="outline"
+                className="text-[10px] h-4 px-1 text-destructive border-destructive/30 gap-0.5"
+              >
+                <Flame className="size-2.5" />
+                Spicy
+              </Badge>
+            )}
+            {!item.isAvailable && (
+              <Badge
+                variant="secondary"
+                className="text-[10px] h-4 px-1.5 py-0 text-destructive bg-destructive/10 border border-destructive/20"
+              >
+                {item.missingIngredients && item.missingIngredients.length > 0
+                  ? `Out of stock (${item.missingIngredients.slice(0, 2).join(', ')})`
+                  : 'Out of Stock'}
+              </Badge>
+            )}
+            {item.isAvailable &&
+              item.maxServings !== null &&
+              item.maxServings !== undefined &&
+              item.maxServings <= 5 && (
+                <Badge
+                  variant="outline"
+                  className="text-[10px] h-4 px-1.5 py-0 text-amber-600 dark:text-amber-400 border-amber-500/30 bg-amber-500/10"
+                >
+                  Only {item.maxServings} left
+                </Badge>
+              )}
+          </div>
+          {item.description && (
+            <p className="text-xs text-muted-foreground truncate mt-0.5">{item.description}</p>
+          )}
+        </button>
+      </div>
+
+      {/* Right: Category, Price (read-only), Prep Time Editor, Availability Switch, View Details */}
+      <div className="flex items-center justify-between sm:justify-end gap-2.5 sm:gap-3 flex-wrap shrink-0">
+        <Badge variant="outline" className="text-xs capitalize">
+          {item.category}
+        </Badge>
+
+        <span className="text-sm font-bold text-foreground font-mono min-w-[54px] text-right">
+          ₹{item.price}
+        </span>
+
+        {/* Prep Time inline editor / trigger */}
+        {isEditingPrep ? (
+          <div className="flex items-center gap-1 rounded-lg border border-primary/40 bg-background px-1.5 py-0.5 shadow-xs">
+            <Clock className="size-3.5 text-primary shrink-0" />
+            <Input
+              type="number"
+              min={1}
+              max={480}
+              value={editingPrepValue}
+              onChange={(e) => onEditingPrepValueChange(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault()
+                  onSavePrepEdit(item)
+                } else if (e.key === 'Escape') {
+                  onCancelPrepEdit()
+                }
+              }}
+              autoFocus
+              aria-label={`Preparation time in minutes for ${item.name}`}
+              className="h-6 w-14 px-1.5 text-xs font-mono text-center border-0 focus-visible:ring-0"
+            />
+            <span className="text-[11px] text-muted-foreground pr-0.5">m</span>
+            <Button
+              type="button"
+              size="icon"
+              variant="ghost"
+              disabled={savingPrep}
+              onClick={() => onSavePrepEdit(item)}
+              className="size-6 text-emerald-600 hover:text-emerald-700 hover:bg-emerald-500/10 cursor-pointer"
+              title="Save prep time"
+            >
+              {savingPrep ? <Loader2 className="size-3 animate-spin" /> : <Check className="size-3.5" />}
+            </Button>
+            <Button
+              type="button"
+              size="icon"
+              variant="ghost"
+              disabled={savingPrep}
+              onClick={onCancelPrepEdit}
+              className="size-6 text-muted-foreground hover:text-destructive cursor-pointer"
+              title="Cancel"
+            >
+              <X className="size-3.5" />
+            </Button>
+          </div>
+        ) : (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => onStartPrepEdit(item)}
+            className="h-8 px-2.5 text-xs font-medium gap-1.5 cursor-pointer border-border/70 hover:border-primary/50"
+            title="Click to update preparation time"
+          >
+            <Clock className="size-3.5 text-amber-500" />
+            <span className="font-mono">{item.prepTime}m</span>
+            <Edit2 className="size-3 text-muted-foreground" />
+          </Button>
+        )}
+
+        {/* Available / Out of Stock Toggle */}
+        <button
+          type="button"
+          role="switch"
+          aria-checked={item.isAvailable}
+          onClick={() => onToggleAvailability(item)}
+          title={item.isAvailable ? 'Mark Out of Stock' : 'Mark Available'}
+          className={cn(
+            'inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg border text-xs font-semibold transition-colors cursor-pointer shrink-0',
+            item.isAvailable
+              ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/20'
+              : 'border-destructive/30 bg-destructive/10 text-destructive hover:bg-destructive/20'
+          )}
+        >
+          {item.isAvailable ? (
+            <>
+              <ToggleRight className="size-4" />
+              <span>Available</span>
+            </>
+          ) : (
+            <>
+              <ToggleLeft className="size-4" />
+              <span>Out of Stock</span>
+            </>
+          )}
+        </button>
+
+        {/* View Details & Ingredients */}
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          onClick={() => onOpenDetails(item.id)}
+          className="h-8 px-2.5 text-xs font-medium gap-1.5 border border-border/60 hover:border-primary/40 hover:text-primary cursor-pointer"
+          title="View dish details & ingredients"
+        >
+          <Eye className="size-3.5" />
+          <span className="hidden md:inline">Details</span>
+        </Button>
+      </div>
+    </div>
+  )
+})
+
+function ChefMenuView({ defaultRestaurantName }: { defaultRestaurantName?: string }) {
+  const [items, setItems] = useState<MenuItem[]>([])
+  const [categories, setCategories] = useState<MenuCategory[]>([])
+  const [restaurantName, setRestaurantName] = useState(defaultRestaurantName || '')
+  const [loading, setLoading] = useState(true)
+  const [search, setSearch] = useState('')
+  const [selectedCategory, setSelectedCategory] = useState('all')
+  const [availabilityFilter, setAvailabilityFilter] = useState<ChefAvailabilityFilter>('all')
+  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(
+    null
+  )
+
+  // Inline prep time editor state
+  const [editingPrepId, setEditingPrepId] = useState<string | null>(null)
+  const [editingPrepValue, setEditingPrepValue] = useState('')
+  const [savingPrep, setSavingPrep] = useState(false)
+
+  // Dish Details & Ingredients modal state (ID-driven so updates stay 100% reactive)
+  const [detailItemId, setDetailItemId] = useState<string | null>(null)
+  const [modalPrepValue, setModalPrepValue] = useState('')
+  const [savingModalPrep, setSavingModalPrep] = useState(false)
+
+  const feedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const showFeedback = useCallback((type: 'success' | 'error', message: string) => {
+    if (feedbackTimerRef.current) clearTimeout(feedbackTimerRef.current)
+    setFeedback({ type, message })
+    feedbackTimerRef.current = setTimeout(() => setFeedback(null), 3200)
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      if (feedbackTimerRef.current) clearTimeout(feedbackTimerRef.current)
+    }
+  }, [])
+
+  const loadChefMenu = useCallback(async (showLoading = true) => {
+    try {
+      if (showLoading) setLoading(true)
+      const [catRes, itemsRes] = await Promise.all([
+        fetch('/api/menu/categories', { cache: 'no-store' }),
+        fetch('/api/menu/items?includeRecipe=true', { cache: 'no-store' }),
+      ])
+      const [catJson, itemsJson] = await Promise.all([catRes.json(), itemsRes.json()])
+
+      if (catJson.success && Array.isArray(catJson.data)) {
+        setCategories(
+          catJson.data.filter((c: any) => (c.name || '').toLowerCase().trim() !== 'inventory')
+        )
+      }
+
+      if (itemsJson.success && Array.isArray(itemsJson.data)) {
+        const cleanItems = itemsJson.data.filter(
+          (item: any) =>
+            (item.category || '').toLowerCase().trim() !== 'inventory' &&
+            !/^sku:\s*[^\s|]+\s*\|/i.test(item.description || '')
+        )
+        setItems(cleanItems)
+        if (itemsJson.meta?.restaurantName) {
+          setRestaurantName(itemsJson.meta.restaurantName)
+        }
+      } else {
+        setItems([])
+      }
+    } catch (err) {
+      console.error('Failed to load chef menu:', err)
+      showFeedback('error', 'Failed to load restaurant menu.')
+    } finally {
+      if (showLoading) setLoading(false)
+    }
+  }, [showFeedback])
+
+  useEffect(() => {
+    loadChefMenu(true)
+  }, [loadChefMenu])
+
+  const detailItem = useMemo(
+    () => (detailItemId ? items.find((i) => i.id === detailItemId) || null : null),
+    [items, detailItemId]
+  )
+
+  useEffect(() => {
+    if (detailItem) {
+      setModalPrepValue(String(detailItem.prepTime || 15))
+    }
+  }, [detailItem?.id, detailItem?.prepTime])
+
+  // Single-pass O(N) summary & category counts
+  const { totalCount, availableCount, outOfStockCount, categoryCounts } = useMemo(() => {
+    let available = 0
+    let outOfStock = 0
+    const byCatId = new Map<string, number>()
+    const byCatName = new Map<string, number>()
+
+    for (const item of items) {
+      if (item.isAvailable) available++
+      else outOfStock++
+
+      if (item.categoryId) {
+        byCatId.set(item.categoryId, (byCatId.get(item.categoryId) || 0) + 1)
+      }
+      const catKey = (item.category || '').toLowerCase()
+      if (catKey) {
+        byCatName.set(catKey, (byCatName.get(catKey) || 0) + 1)
+      }
+    }
+
+    const catMap = new Map<string, number>()
+    for (const cat of categories) {
+      const cId = byCatId.get(cat.id) || 0
+      const cName = byCatName.get(cat.name.toLowerCase()) || 0
+      catMap.set(cat.id, Math.max(cId, cName))
+    }
+
+    return {
+      totalCount: items.length,
+      availableCount: available,
+      outOfStockCount: outOfStock,
+      categoryCounts: catMap,
+    }
+  }, [items, categories])
+
+  // Filtered dishes (availability filter + category tab + search across dish/category/ingredients)
+  const filteredItems = useMemo(() => {
+    const q = search.trim().toLowerCase()
+    const selectedCatLower = selectedCategory.toLowerCase()
+
+    return items.filter((item) => {
+      if (availabilityFilter === 'available' && !item.isAvailable) return false
+      if (availabilityFilter === 'out_of_stock' && item.isAvailable) return false
+
+      const matchCat =
+        selectedCategory === 'all' ||
+        item.categoryId === selectedCategory ||
+        item.category.toLowerCase() === selectedCatLower
+      if (!matchCat) return false
+
+      if (!q) return true
+
+      const ingredientMatch =
+        Array.isArray(item.recipe) &&
+        item.recipe.some((ing) => ing.ingredientName.toLowerCase().includes(q))
+
+      return (
+        item.name.toLowerCase().includes(q) ||
+        item.description.toLowerCase().includes(q) ||
+        item.category.toLowerCase().includes(q) ||
+        ingredientMatch
+      )
+    })
+  }, [items, availabilityFilter, selectedCategory, search])
+
+  const handleToggleAvailability = useCallback(
+    async (item: MenuItem) => {
+      const nextStatus = !item.isAvailable
+      setItems((prev) =>
+        prev.map((i) => (i.id === item.id ? { ...i, isAvailable: nextStatus } : i))
+      )
+
+      try {
+        const res = await fetch(`/api/menu/items/${item.id}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ isAvailable: nextStatus }),
+        })
+        const json = await res.json().catch(() => null)
+        if (!res.ok || !json?.success) {
+          throw new Error(json?.message || 'Failed to update availability')
+        }
+        showFeedback(
+          'success',
+          `"${item.name}" marked as ${nextStatus ? 'Available' : 'Out of Stock'}.`
+        )
+      } catch (err: any) {
+        setItems((prev) =>
+          prev.map((i) => (i.id === item.id ? { ...i, isAvailable: item.isAvailable } : i))
+        )
+        showFeedback('error', err?.message || 'Failed to update dish availability')
+      }
+    },
+    [showFeedback]
+  )
+
+  const persistPrepTime = useCallback(
+    async (item: MenuItem, rawMinutes: string) => {
+      const parsed = parseInt(rawMinutes, 10)
+      if (!Number.isFinite(parsed) || parsed < 1 || parsed > 480) {
+        showFeedback('error', 'Preparation time must be between 1 and 480 minutes.')
+        return false
+      }
+      if (parsed === item.prepTime) return true
+
+      const previousPrep = item.prepTime
+      setItems((prev) =>
+        prev.map((i) => (i.id === item.id ? { ...i, prepTime: parsed } : i))
+      )
+
+      try {
+        const res = await fetch(`/api/menu/items/${item.id}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ prepTime: parsed }),
+        })
+        const json = await res.json().catch(() => null)
+        if (!res.ok || !json?.success) {
+          throw new Error(json?.message || 'Failed to update preparation time')
+        }
+        if (json.data) {
+          setItems((prev) =>
+            prev.map((i) => (i.id === item.id ? { ...i, ...json.data } : i))
+          )
+        }
+        showFeedback('success', `Preparation time for "${item.name}" updated to ${parsed} min.`)
+        return true
+      } catch (err: any) {
+        setItems((prev) =>
+          prev.map((i) => (i.id === item.id ? { ...i, prepTime: previousPrep } : i))
+        )
+        showFeedback('error', err?.message || 'Failed to update preparation time')
+        return false
+      }
+    },
+    [showFeedback]
+  )
+
+  const handleStartPrepEdit = useCallback((item: MenuItem) => {
+    setEditingPrepId(item.id)
+    setEditingPrepValue(String(item.prepTime || 15))
+  }, [])
+
+  const handleCancelPrepEdit = useCallback(() => {
+    setEditingPrepId(null)
+    setEditingPrepValue('')
+  }, [])
+
+  const handleSavePrepEdit = useCallback(
+    async (item: MenuItem) => {
+      setSavingPrep(true)
+      const ok = await persistPrepTime(item, editingPrepValue)
+      setSavingPrep(false)
+      if (ok) {
+        setEditingPrepId(null)
+      }
+    },
+    [editingPrepValue, persistPrepTime]
+  )
+
+  const handleSaveModalPrep = useCallback(
+    async (nextMinutes?: number) => {
+      if (!detailItem) return
+      const targetVal = nextMinutes !== undefined ? String(nextMinutes) : modalPrepValue
+      setModalPrepValue(targetVal)
+      setSavingModalPrep(true)
+      await persistPrepTime(detailItem, targetVal)
+      setSavingModalPrep(false)
+    },
+    [detailItem, modalPrepValue, persistPrepTime]
+  )
+
+  return (
+    <main className="flex flex-col gap-6 p-6">
+      {feedback && (
+        <div
+          role="alert"
+          className={cn(
+            'flex items-center gap-2 px-4 py-3 rounded-lg text-xs font-medium animate-in fade-in slide-in-from-top-1 border',
+            feedback.type === 'success'
+              ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/20'
+              : 'bg-destructive/10 text-destructive border-destructive/20'
+          )}
+        >
+          {feedback.type === 'success' ? (
+            <CheckCircle2 className="size-4 shrink-0" />
+          ) : (
+            <AlertCircle className="size-4 shrink-0" />
+          )}
+          <span>{feedback.message}</span>
+        </div>
+      )}
+
+      {/* Summary Stats */}
+      <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+        <Card className="border-border/60 shadow-sm">
+          <CardContent className="p-4">
+            <p className="text-xs text-muted-foreground">Total Dishes</p>
+            <p className="text-2xl font-bold mt-0.5 text-foreground">{totalCount}</p>
+          </CardContent>
+        </Card>
+        <Card className="border-border/60 shadow-sm">
+          <CardContent className="p-4">
+            <p className="text-xs text-muted-foreground">Available</p>
+            <p className="text-2xl font-bold mt-0.5 text-emerald-600 dark:text-emerald-400">
+              {availableCount}
+            </p>
+          </CardContent>
+        </Card>
+        <Card className="border-border/60 shadow-sm">
+          <CardContent className="p-4">
+            <p className="text-xs text-muted-foreground">Out of Stock</p>
+            <p className="text-2xl font-bold mt-0.5 text-destructive">{outOfStockCount}</p>
+          </CardContent>
+        </Card>
+        <Card className="border-border/60 shadow-sm">
+          <CardContent className="p-4">
+            <p className="text-xs text-muted-foreground">Categories</p>
+            <p className="text-2xl font-bold mt-0.5 text-foreground">{categories.length}</p>
+          </CardContent>
+        </Card>
+      </div>
+
+      {/* Chef Toolbar: Search + Availability Filter + Restaurant Badge (no Add/QR/Admin controls) */}
+      <div className="flex items-center justify-between gap-3 flex-wrap">
+        <div className="flex items-center gap-2.5 flex-1 min-w-[240px] max-w-md">
+          <div className="relative flex-1">
+            <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 size-4 text-muted-foreground" />
+            <Input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search dishes or ingredients..."
+              className="pl-9 h-9 bg-background/50 text-sm"
+            />
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2.5 flex-wrap">
+          {/* Availability Filter: All Dishes | Available | Out of Stock */}
+          <div
+            role="group"
+            aria-label="Filter dishes by availability"
+            className="inline-flex items-center rounded-lg border border-border/70 bg-muted/40 p-0.5 gap-0.5"
+          >
+            <button
+              type="button"
+              onClick={() => setAvailabilityFilter('all')}
+              className={cn(
+                'h-8 px-3 rounded-md text-xs font-medium transition-colors cursor-pointer',
+                availabilityFilter === 'all'
+                  ? 'bg-primary text-primary-foreground shadow-xs'
+                  : 'text-muted-foreground hover:text-foreground'
+              )}
+            >
+              All Dishes ({totalCount})
+            </button>
+            <button
+              type="button"
+              onClick={() => setAvailabilityFilter('available')}
+              className={cn(
+                'inline-flex items-center gap-1.5 h-8 px-3 rounded-md text-xs font-medium transition-colors cursor-pointer',
+                availabilityFilter === 'available'
+                  ? 'bg-emerald-600 text-white shadow-xs'
+                  : 'text-muted-foreground hover:text-foreground'
+              )}
+            >
+              <PackageCheck className="size-3.5" />
+              Available ({availableCount})
+            </button>
+            <button
+              type="button"
+              onClick={() => setAvailabilityFilter('out_of_stock')}
+              className={cn(
+                'inline-flex items-center gap-1.5 h-8 px-3 rounded-md text-xs font-medium transition-colors cursor-pointer',
+                availabilityFilter === 'out_of_stock'
+                  ? 'bg-destructive text-white shadow-xs'
+                  : 'text-muted-foreground hover:text-foreground'
+              )}
+            >
+              <PackageX className="size-3.5" />
+              Out of Stock ({outOfStockCount})
+            </button>
+          </div>
+
+          {restaurantName && (
+            <Badge
+              variant="secondary"
+              className="h-9 px-3 text-xs font-semibold bg-primary/10 text-primary border border-primary/20 gap-1.5"
+            >
+              <Store className="size-3.5 shrink-0" />
+              <span>{restaurantName}</span>
+            </Badge>
+          )}
+        </div>
+      </div>
+
+      {/* Category Tabs */}
+      <Tabs value={selectedCategory} onValueChange={setSelectedCategory}>
+        <TabsList className="flex-wrap h-auto gap-1.5 bg-transparent p-0">
+          <TabsTrigger
+            value="all"
+            className="rounded-lg data-active:bg-primary data-active:text-primary-foreground data-[state=active]:bg-primary data-[state=active]:text-primary-foreground text-xs h-8 px-3 cursor-pointer border border-border/50"
+          >
+            All Categories
+            <span className="ml-1.5 opacity-70">({items.length})</span>
+          </TabsTrigger>
+          {categories.map((cat) => (
+            <TabsTrigger
+              key={cat.id}
+              value={cat.id}
+              className="rounded-lg data-active:bg-primary data-active:text-primary-foreground data-[state=active]:bg-primary data-[state=active]:text-primary-foreground text-xs h-8 px-3 cursor-pointer border border-border/50"
+            >
+              {cat.name}
+              <span className="ml-1.5 opacity-70">({categoryCounts.get(cat.id) || 0})</span>
+            </TabsTrigger>
+          ))}
+        </TabsList>
+      </Tabs>
+
+      {/* Dishes List */}
+      <Card className="border-border/60 shadow-sm overflow-hidden">
+        {loading ? (
+          <div className="flex flex-col items-center justify-center p-12 text-muted-foreground gap-3">
+            <Loader2 className="size-6 animate-spin text-primary" />
+            <p className="text-xs">Loading restaurant dishes...</p>
+          </div>
+        ) : filteredItems.length === 0 ? (
+          <div className="flex flex-col items-center justify-center py-14 px-4 text-center">
+            <div className="size-12 rounded-2xl bg-primary/10 text-primary flex items-center justify-center mb-3">
+              <UtensilsCrossed className="size-6" />
+            </div>
+            <h3 className="text-sm font-semibold text-foreground">
+              {search.trim() || availabilityFilter !== 'all' || selectedCategory !== 'all'
+                ? 'No Matching Dishes Found'
+                : 'No Dishes Assigned Yet'}
+            </h3>
+            <p className="text-xs text-muted-foreground max-w-sm mt-1 mb-4">
+              {search.trim() || availabilityFilter !== 'all' || selectedCategory !== 'all'
+                ? 'Try clearing your search or switching the availability/category filter.'
+                : 'Your Admin has not added any dishes to this restaurant yet.'}
+            </p>
+            {(search.trim() || availabilityFilter !== 'all' || selectedCategory !== 'all') && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  setSearch('')
+                  setAvailabilityFilter('all')
+                  setSelectedCategory('all')
+                }}
+              >
+                Reset Filters
+              </Button>
+            )}
+          </div>
+        ) : (
+          <div className="divide-y divide-border/50">
+            {filteredItems.map((item) => (
+              <ChefDishRow
+                key={item.id}
+                item={item}
+                isEditingPrep={editingPrepId === item.id}
+                editingPrepValue={editingPrepValue}
+                savingPrep={savingPrep}
+                onEditingPrepValueChange={setEditingPrepValue}
+                onStartPrepEdit={handleStartPrepEdit}
+                onSavePrepEdit={handleSavePrepEdit}
+                onCancelPrepEdit={handleCancelPrepEdit}
+                onToggleAvailability={handleToggleAvailability}
+                onOpenDetails={setDetailItemId}
+              />
+            ))}
+          </div>
+        )}
+      </Card>
+
+      {/* Dish Details & Ingredients Modal (Read-only details & ingredients + Availability & Prep Time controls) */}
+      <Dialog
+        open={Boolean(detailItem)}
+        onOpenChange={(open) => {
+          if (!open) setDetailItemId(null)
+        }}
+      >
+        <DialogContent className="sm:max-w-lg max-h-[88vh] flex flex-col overflow-hidden">
+          {detailItem && (
+            <>
+              <DialogHeader className="shrink-0">
+                <div className="flex items-start gap-3 pr-6">
+                  {detailItem.image && (
+                    <div className="size-14 rounded-xl overflow-hidden shrink-0 border border-border bg-muted/40">
+                      <img
+                        src={detailItem.image}
+                        alt={detailItem.name}
+                        referrerPolicy="no-referrer"
+                        className="size-full object-cover"
+                      />
+                    </div>
+                  )}
+                  <div className="min-w-0 flex-1">
+                    <DialogTitle className="flex items-center gap-2 flex-wrap text-base">
+                      <span
+                        className={cn(
+                          'inline-flex size-4 shrink-0 items-center justify-center rounded-sm border-2',
+                          detailItem.isVeg ? 'border-success' : 'border-destructive'
+                        )}
+                      >
+                        <span
+                          className={cn(
+                            'size-2 rounded-full',
+                            detailItem.isVeg ? 'bg-success' : 'bg-destructive'
+                          )}
+                        />
+                      </span>
+                      <span className="truncate">{detailItem.name}</span>
+                    </DialogTitle>
+                    <DialogDescription className="flex items-center gap-2 flex-wrap mt-1.5 text-xs">
+                      <Badge variant="outline" className="text-[11px] capitalize">
+                        {detailItem.category}
+                      </Badge>
+                      <span className="font-mono font-bold text-foreground">₹{detailItem.price}</span>
+                      {detailItem.isVegan && (
+                        <Badge variant="secondary" className="text-[10px] gap-1 text-emerald-600">
+                          <Leaf className="size-2.5" /> Vegan
+                        </Badge>
+                      )}
+                      {detailItem.isSpicy && (
+                        <Badge
+                          variant="outline"
+                          className="text-[10px] text-destructive border-destructive/30 gap-0.5"
+                        >
+                          <Flame className="size-2.5" /> Spicy
+                        </Badge>
+                      )}
+                    </DialogDescription>
+                  </div>
+                </div>
+              </DialogHeader>
+
+              <div className="flex-1 overflow-y-auto space-y-4 py-2 pr-1">
+                {/* Description */}
+                {detailItem.description && (
+                  <div className="rounded-xl border border-border/60 bg-muted/20 p-3 text-xs text-muted-foreground leading-relaxed">
+                    {detailItem.description}
+                  </div>
+                )}
+
+                {/* Allergens / Variants if configured */}
+                {(detailItem.allergens || (detailItem.variants && detailItem.variants.length > 0)) && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    {detailItem.allergens && (
+                      <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-3 text-xs">
+                        <p className="font-semibold text-amber-600 dark:text-amber-400 mb-0.5">
+                          Allergens
+                        </p>
+                        <p className="text-muted-foreground">{detailItem.allergens}</p>
+                      </div>
+                    )}
+                    {detailItem.variants && detailItem.variants.length > 0 && (
+                      <div className="rounded-xl border border-border/60 bg-muted/20 p-3 text-xs">
+                        <p className="font-semibold text-foreground mb-1">Portion Variants</p>
+                        <div className="flex flex-wrap gap-1.5">
+                          {detailItem.variants.map((v) => (
+                            <Badge key={v.id} variant="outline" className="text-[11px]">
+                              {v.name} (+₹{v.price})
+                            </Badge>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Kitchen Controls: Availability & Preparation Time */}
+                <div className="rounded-xl border border-border bg-muted/20 p-3.5 space-y-3.5">
+                  <div className="flex items-center justify-between gap-3">
+                    <div>
+                      <p className="text-xs font-semibold text-foreground">Dish Availability</p>
+                      <p className="text-[11px] text-muted-foreground">
+                        Mark out of stock if ingredients are unavailable
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={detailItem.isAvailable}
+                      onClick={() => handleToggleAvailability(detailItem)}
+                      className={cn(
+                        'inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border text-xs font-semibold transition-colors cursor-pointer shrink-0',
+                        detailItem.isAvailable
+                          ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+                          : 'border-destructive/30 bg-destructive/10 text-destructive'
+                      )}
+                    >
+                      {detailItem.isAvailable ? (
+                        <>
+                          <ToggleRight className="size-4" />
+                          <span>Available</span>
+                        </>
+                      ) : (
+                        <>
+                          <ToggleLeft className="size-4" />
+                          <span>Out of Stock</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+
+                  <div className="border-t border-border/60 pt-3 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <Label htmlFor="chef-modal-prep" className="text-xs font-semibold">
+                        Preparation Time (minutes)
+                      </Label>
+                      <span className="text-[11px] text-muted-foreground">
+                        Current: <strong className="text-foreground">{detailItem.prepTime} min</strong>
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <Input
+                        id="chef-modal-prep"
+                        type="number"
+                        min={1}
+                        max={480}
+                        value={modalPrepValue}
+                        onChange={(e) => setModalPrepValue(e.target.value)}
+                        className="h-8 w-24 text-xs font-mono"
+                      />
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={savingModalPrep}
+                        onClick={() => handleSaveModalPrep()}
+                        className="h-8 text-xs cursor-pointer"
+                      >
+                        {savingModalPrep ? (
+                          <Loader2 className="size-3.5 animate-spin mr-1" />
+                        ) : null}
+                        Update Prep Time
+                      </Button>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5 pt-0.5">
+                      {CHEF_PREP_PRESETS.map((mins) => (
+                        <button
+                          key={mins}
+                          type="button"
+                          disabled={savingModalPrep}
+                          onClick={() => handleSaveModalPrep(mins)}
+                          className={cn(
+                            'px-2 py-0.5 rounded-md text-[11px] font-medium border transition-colors cursor-pointer',
+                            detailItem.prepTime === mins
+                              ? 'border-primary bg-primary/15 text-primary'
+                              : 'border-border bg-background hover:border-primary/50 text-muted-foreground hover:text-foreground'
+                          )}
+                        >
+                          {mins}m
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Ingredients / Recipe List (Read-Only) */}
+                <div className="rounded-xl border border-border bg-muted/15 p-3.5 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <h4 className="text-xs font-bold flex items-center gap-1.5 text-foreground">
+                      <ChefHat className="size-3.5 text-amber-500" />
+                      Ingredients (Per Serving)
+                    </h4>
+                    {detailItem.maxServings !== null && detailItem.maxServings !== undefined && (
+                      <Badge variant="outline" className="text-[10px] font-mono">
+                        Est. stock: {detailItem.maxServings} servings
+                      </Badge>
+                    )}
+                  </div>
+
+                  {detailItem.recipe && detailItem.recipe.length > 0 ? (
+                    <div className="divide-y divide-border/50 rounded-lg border border-border/60 bg-background">
+                      {detailItem.recipe.map((ing, idx) => {
+                        const isMissing = detailItem.missingIngredients?.some(
+                          (m) =>
+                            m.toLowerCase() === ing.ingredientName.toLowerCase() ||
+                            m.toLowerCase().includes(ing.ingredientName.toLowerCase()) ||
+                            ing.ingredientName.toLowerCase().includes(m.toLowerCase())
+                        )
+                        return (
+                          <div
+                            key={`${ing.ingredientName}-${idx}`}
+                            className="flex items-center justify-between gap-2 px-3 py-2 text-xs"
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span className="font-medium text-foreground truncate">
+                                {ing.ingredientName}
+                              </span>
+                              {isMissing && (
+                                <Badge
+                                  variant="secondary"
+                                  className="text-[10px] h-4 px-1.5 text-destructive bg-destructive/10 border border-destructive/20"
+                                >
+                                  Out of Stock
+                                </Badge>
+                              )}
+                            </div>
+                            <span className="font-mono text-muted-foreground shrink-0">
+                              {ing.quantity} {ing.unit}
+                            </span>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  ) : (
+                    <p className="text-xs text-muted-foreground py-2">
+                      No ingredients linked to this dish by Admin yet.
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              <DialogFooter className="shrink-0 pt-2 border-t">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setDetailItemId(null)}
+                >
+                  Close
+                </Button>
+              </DialogFooter>
+            </>
+          )}
+        </DialogContent>
+      </Dialog>
+    </main>
+  )
+}
+
+export function MenuManagement({ initialRole }: { initialRole?: string } = {}) {
+  const { auth, loading: authLoading } = useAuthContext()
+  const resolvedRole = String(
+    (!authLoading ? auth?.role : undefined) || initialRole || auth?.role || ''
+  )
+    .toUpperCase()
+    .trim()
+  const isChef = resolvedRole === 'CHEF'
+  const roleReady = Boolean(resolvedRole) || !authLoading
+
+  if (!roleReady) {
+    return (
+      <main className="flex flex-col gap-6 p-6">
+        <div className="flex flex-col items-center justify-center p-12 text-muted-foreground gap-3">
+          <Loader2 className="size-6 animate-spin text-primary" />
+          <p className="text-xs">Loading menu management...</p>
+        </div>
+      </main>
+    )
+  }
+
+  if (isChef) {
+    return <ChefMenuView defaultRestaurantName={auth?.restaurantName} />
+  }
+
+  return <AdminMenuManagement />
+}
+
+function AdminMenuManagement() {
   const { auth } = useAuthContext()
   const isSuperAdmin =
     String(auth?.role || '').toUpperCase() === 'SUPER_ADMIN' ||
@@ -2402,7 +3384,7 @@ export function MenuManagement() {
         <TabsList className="flex-wrap h-auto gap-1.5 bg-transparent p-0">
           <TabsTrigger
             value="all"
-            className="rounded-lg data-[state=active]:bg-primary data-[state=active]:text-primary-foreground text-xs h-8 px-3 cursor-pointer border border-border/50"
+            className="rounded-lg data-active:bg-primary data-active:text-primary-foreground data-[state=active]:bg-primary data-[state=active]:text-primary-foreground text-xs h-8 px-3 cursor-pointer border border-border/50"
           >
             All Items
             <span className="ml-1.5 opacity-70">({items.length})</span>

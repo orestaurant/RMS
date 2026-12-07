@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import prisma from '@/lib/prisma'
-import { authenticateAdmin } from '@/lib/admin-auth'
+import { authenticateAdmin, getRequestActor, resolveChefAssignedRestaurant } from '@/lib/admin-auth'
 import {
   getCachedMenuItems,
   setCachedMenuItems,
@@ -38,6 +38,16 @@ export async function GET(request: NextRequest) {
     const pageParam = searchParams.get('page')
     const limitParam = searchParams.get('limit')
     let restaurantId = explicitRestId
+    let chefRestaurantName: string | null = null
+
+    const actor = await getRequestActor(request)
+    if (actor?.isChef) {
+      const assigned = await resolveChefAssignedRestaurant(actor.userId)
+      if (assigned.restaurantId) {
+        restaurantId = assigned.restaurantId
+        chefRestaurantName = assigned.restaurantName
+      }
+    }
 
     // 1. High-speed in-memory cache check (< 1ms response time)
     let allItems: CachedMenuItem[] | null = getCachedMenuItems()
@@ -78,6 +88,7 @@ export async function GET(request: NextRequest) {
           spiceLevel: true,
           isAvailable: true,
           preparationTimeMinutes: true,
+          allergens: true,
           displayOrder: true,
           metadata: true,
           category: {
@@ -120,6 +131,7 @@ export async function GET(request: NextRequest) {
           spiceLevel: item.spiceLevel || 0,
           isAvailable: item.isAvailable,
           prepTime: item.preparationTimeMinutes || 15,
+          allergens: item.allergens || '',
           rating: 4.8,
           tags: item.isSpicy ? ['spicy'] : [],
           recipe: Array.isArray((item.metadata as any)?.recipe)
@@ -156,9 +168,9 @@ export async function GET(request: NextRequest) {
       }
     }
 
-    // 3. Scope to requested restaurant/branch BEFORE stock annotation for faster response
+    // 3. Scope to requested restaurant/branch (or Chef's assigned restaurant) BEFORE stock annotation
     const scopedItems =
-      restaurantId && (explicitRestId || branchId)
+      restaurantId && (explicitRestId || branchId || actor?.isChef)
         ? allItems.filter((i) => i.restaurantId === restaurantId)
         : allItems
 
@@ -259,6 +271,7 @@ export async function GET(request: NextRequest) {
         data: responseData,
         meta: {
           total,
+          ...(chefRestaurantName ? { restaurantId, restaurantName: chefRestaurantName } : {}),
           ...(pageNum ? { page: pageNum, limit: limitNum, totalPages } : {}),
         },
       },
@@ -280,6 +293,14 @@ export async function GET(request: NextRequest) {
 
 export async function POST(request: NextRequest) {
   try {
+    const actor = await getRequestActor(request)
+    if (actor?.isChef) {
+      return NextResponse.json(
+        { success: false, message: 'Forbidden: Only Admin can add new menu items' },
+        { status: 403 }
+      )
+    }
+
     const body = await request.json().catch(() => null)
     if (!body) {
       return NextResponse.json(

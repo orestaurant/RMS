@@ -803,7 +803,7 @@ export function SettingsView() {
               type="button"
               variant="outline"
               className="flex-1 gap-2 cursor-pointer hover:bg-accent"
-              onClick={() => router.push('/integrations?tab=reviews')}
+              onClick={() => router.push('/integrations?view=feedback')}
             >
               <Star className="size-4 text-amber-500" />
               Configure Google Reviews & OAuth
@@ -812,7 +812,7 @@ export function SettingsView() {
               type="button"
               variant="outline"
               className="flex-1 gap-2 cursor-pointer hover:bg-accent"
-              onClick={() => router.push('/integrations?tab=delivery')}
+              onClick={() => router.push('/integrations')}
             >
               <Globe className="size-4" />
               Delivery Aggregators (Zomato/Swiggy)

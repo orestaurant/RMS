@@ -39,6 +39,7 @@ export interface CachedMenuItem {
   spiceLevel: number
   isAvailable: boolean
   prepTime: number
+  allergens?: string
   rating: number
   tags: string[]
   recipe?: CachedRecipeIngredient[]

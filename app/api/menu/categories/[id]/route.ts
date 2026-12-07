@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import prisma from '@/lib/prisma'
+import { getRequestActor } from '@/lib/admin-auth'
 import { invalidateAllMenuCaches, updateCachedCategory } from '@/lib/menu-cache'
 
 export async function PATCH(
@@ -7,6 +8,14 @@ export async function PATCH(
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
+    const actor = await getRequestActor(request)
+    if (actor?.isChef) {
+      return NextResponse.json(
+        { success: false, message: 'Forbidden: Only Admin can modify menu categories' },
+        { status: 403 }
+      )
+    }
+
     const { id } = await params
     const body = await request.json().catch(() => null)
 
@@ -133,6 +142,14 @@ export async function DELETE(
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
+    const actor = await getRequestActor(request)
+    if (actor?.isChef) {
+      return NextResponse.json(
+        { success: false, message: 'Forbidden: Only Admin can delete menu categories' },
+        { status: 403 }
+      )
+    }
+
     const { id } = await params
     const searchParams = request.nextUrl.searchParams
     const force = searchParams.get('force') === 'true'

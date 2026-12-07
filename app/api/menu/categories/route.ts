@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import prisma from '@/lib/prisma'
+import { getRequestActor, resolveChefAssignedRestaurant } from '@/lib/admin-auth'
 import {
   getCachedCategories,
   setCachedCategories,
@@ -12,7 +13,15 @@ export const revalidate = 0
 
 export async function GET(request: NextRequest) {
   try {
-    const restaurantId = request.nextUrl.searchParams.get('restaurantId') || 'all'
+    let restaurantId = request.nextUrl.searchParams.get('restaurantId') || 'all'
+
+    const actor = await getRequestActor(request)
+    if (actor?.isChef) {
+      const assigned = await resolveChefAssignedRestaurant(actor.userId)
+      if (assigned.restaurantId) {
+        restaurantId = assigned.restaurantId
+      }
+    }
 
     // 1. Check in-memory cache (< 1ms)
     const cached = getCachedCategories(restaurantId)
@@ -120,6 +129,14 @@ export async function GET(request: NextRequest) {
 
 export async function POST(request: NextRequest) {
   try {
+    const actor = await getRequestActor(request)
+    if (actor?.isChef) {
+      return NextResponse.json(
+        { success: false, message: 'Forbidden: Only Admin can add menu categories' },
+        { status: 403 }
+      )
+    }
+
     const body = await request.json().catch(() => null)
     if (!body || !body.name || !String(body.name).trim()) {
       return NextResponse.json(

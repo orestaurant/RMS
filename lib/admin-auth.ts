@@ -1,6 +1,90 @@
 import { NextRequest } from 'next/server'
 import prisma from '@/lib/prisma'
-import { verifyJWT, getAdminTokenFromRequest } from '@/lib/auth'
+import { verifyJWT, getAdminTokenFromRequest, normalizeRole } from '@/lib/auth'
+
+export interface RequestActor {
+  userId: string
+  role: string
+  isChef: boolean
+}
+
+const CHEF_RESTAURANT_TTL_MS = 30_000
+const chefRestaurantCache = new Map<
+  string,
+  { restaurantId: string | null; restaurantName: string | null; expiresAt: number }
+>()
+
+/**
+ * Extracts the authenticated staff/admin actor from the request JWT if present.
+ */
+export async function getRequestActor(request: NextRequest): Promise<RequestActor | null> {
+  const token = getAdminTokenFromRequest(request)
+  if (!token) return null
+  const payload = await verifyJWT(token).catch(() => null)
+  if (!payload?.userId) return null
+  const role = normalizeRole(payload.role)
+  return {
+    userId: payload.userId,
+    role,
+    isChef: role === 'CHEF',
+  }
+}
+
+/**
+ * Resolves the restaurant assigned to a Chef (staffProfile -> organization -> first active restaurant)
+ * with a short 30s in-memory cache for sub-millisecond API scoping.
+ */
+export async function resolveChefAssignedRestaurant(userId: string): Promise<{
+  restaurantId: string | null
+  restaurantName: string | null
+}> {
+  const cached = chefRestaurantCache.get(userId)
+  if (cached && Date.now() < cached.expiresAt) {
+    return { restaurantId: cached.restaurantId, restaurantName: cached.restaurantName }
+  }
+
+  const user = await prisma.user.findUnique({
+    where: { id: userId },
+    select: {
+      staffProfile: {
+        select: {
+          restaurant: {
+            select: { id: true, name: true },
+          },
+        },
+      },
+      organization: {
+        select: {
+          restaurants: {
+            where: { deletedAt: null },
+            orderBy: { createdAt: 'asc' },
+            take: 1,
+            select: { id: true, name: true },
+          },
+        },
+      },
+    },
+  })
+
+  let restaurant = user?.staffProfile?.restaurant || user?.organization?.restaurants?.[0] || null
+  if (!restaurant) {
+    restaurant = await prisma.restaurant.findFirst({
+      where: { deletedAt: null, status: 'active' },
+      orderBy: { createdAt: 'asc' },
+      select: { id: true, name: true },
+    })
+  }
+
+  const result = {
+    restaurantId: restaurant?.id || null,
+    restaurantName: restaurant?.name || null,
+  }
+  chefRestaurantCache.set(userId, {
+    ...result,
+    expiresAt: Date.now() + CHEF_RESTAURANT_TTL_MS,
+  })
+  return result
+}
 
 export interface AdminAuthContext {
   userId: string

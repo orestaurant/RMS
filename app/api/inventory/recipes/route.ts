@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import prisma from '@/lib/prisma'
+import { getRequestActor } from '@/lib/admin-auth'
 import {
   evaluateSingleMenuItemStock,
   getRecipeForDish,
@@ -142,6 +143,14 @@ export async function GET(request: NextRequest) {
 
 export async function POST(request: NextRequest) {
   try {
+    const actor = await getRequestActor(request)
+    if (actor?.isChef) {
+      return NextResponse.json(
+        { success: false, message: 'Forbidden: Chefs can view ingredients but cannot modify recipes' },
+        { status: 403 }
+      )
+    }
+
     const body = await request.json().catch(() => null)
     if (!body || !body.menuItemId) {
       return NextResponse.json(

@@ -50,10 +50,30 @@ export async function GET(request: NextRequest) {
             lastName: true,
             role: true,
             organizationId: true,
+            staffProfile: {
+              select: {
+                restaurantId: true,
+                restaurant: {
+                  select: {
+                    id: true,
+                    name: true,
+                    branches: {
+                      take: 1,
+                      select: {
+                        id: true,
+                        name: true,
+                      },
+                    },
+                  },
+                },
+              },
+            },
             organization: {
               select: {
                 id: true,
                 restaurants: {
+                  where: { deletedAt: null },
+                  orderBy: { createdAt: 'asc' },
                   take: 1,
                   select: {
                     id: true,
@@ -73,7 +93,22 @@ export async function GET(request: NextRequest) {
         })
 
         if (user) {
-          const firstRestaurant = user.organization?.restaurants?.[0]
+          let firstRestaurant = user.staffProfile?.restaurant || user.organization?.restaurants?.[0]
+          if (!firstRestaurant) {
+            firstRestaurant =
+              (await prisma.restaurant.findFirst({
+                where: { deletedAt: null, status: 'active' },
+                orderBy: { createdAt: 'asc' },
+                select: {
+                  id: true,
+                  name: true,
+                  branches: {
+                    take: 1,
+                    select: { id: true, name: true },
+                  },
+                },
+              })) ?? undefined
+          }
           const firstBranch = firstRestaurant?.branches?.[0]
 
           const restaurantId = firstRestaurant?.id || '089c77df-cd5e-4233-b6f1-b35f17631e5b'

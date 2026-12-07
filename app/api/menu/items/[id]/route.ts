@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import prisma from '@/lib/prisma'
+import { getRequestActor, resolveChefAssignedRestaurant } from '@/lib/admin-auth'
 import {
   invalidateAllMenuCaches,
   updateCachedItemAvailability,
@@ -52,6 +53,13 @@ export async function GET(
         isSpicy: item.isSpicy,
         isAvailable: item.isAvailable,
         prepTime: item.preparationTimeMinutes || 15,
+        allergens: item.allergens || '',
+        variants:
+          item.variants?.map((v) => ({
+            id: v.id,
+            name: v.name,
+            price: Number(v.priceModifier || 0),
+          })) || [],
         recipe: getRecipeForDish(item.name, (item.metadata as any)?.recipe),
       },
     })
@@ -70,6 +78,7 @@ export async function PATCH(
 ) {
   try {
     const { id } = await params
+    const actor = await getRequestActor(request)
     const body = await request.json().catch(() => null)
 
     if (!body) {
@@ -77,6 +86,47 @@ export async function PATCH(
         { success: false, message: 'Invalid request body' },
         { status: 400 }
       )
+    }
+
+    if (actor?.isChef) {
+      const chefForbiddenFields = [
+        'name',
+        'description',
+        'categoryId',
+        'price',
+        'basePrice',
+        'costPrice',
+        'isVeg',
+        'isVegetarian',
+        'isVegan',
+        'isSpicy',
+        'imageUrl',
+        'image',
+        'restaurantId',
+        'restaurantName',
+        'recipe',
+      ]
+      const attemptedForbidden = chefForbiddenFields.filter((field) => body[field] !== undefined)
+      if (attemptedForbidden.length > 0) {
+        return NextResponse.json(
+          {
+            success: false,
+            message: 'Forbidden: Chefs can only update dish availability and preparation time',
+          },
+          { status: 403 }
+        )
+      }
+
+      if (
+        body.isAvailable === undefined &&
+        body.prepTime === undefined &&
+        body.preparationTimeMinutes === undefined
+      ) {
+        return NextResponse.json(
+          { success: false, message: 'Provide isAvailable or prepTime to update' },
+          { status: 400 }
+        )
+      }
     }
 
     const data: any = {}
@@ -98,7 +148,14 @@ export async function PATCH(
     if (body.isVegan !== undefined) data.isVegan = Boolean(body.isVegan)
     if (body.isSpicy !== undefined) data.isSpicy = Boolean(body.isSpicy)
     if (body.prepTime !== undefined || body.preparationTimeMinutes !== undefined) {
-      data.preparationTimeMinutes = parseInt(body.prepTime ?? body.preparationTimeMinutes) || 15
+      const parsedPrep = parseInt(String(body.prepTime ?? body.preparationTimeMinutes), 10)
+      if (!Number.isFinite(parsedPrep) || parsedPrep < 1 || parsedPrep > 480) {
+        return NextResponse.json(
+          { success: false, message: 'Preparation time must be between 1 and 480 minutes' },
+          { status: 400 }
+        )
+      }
+      data.preparationTimeMinutes = parsedPrep
     }
     if (body.imageUrl !== undefined || body.image !== undefined) {
       const imgVal = body.imageUrl !== undefined ? body.imageUrl : body.image
@@ -109,6 +166,7 @@ export async function PATCH(
     let stockEval: Awaited<ReturnType<typeof evaluateSingleMenuItemStock>> | null = null
 
     const needsExistingItem =
+      Boolean(actor?.isChef) ||
       body.recipe !== undefined ||
       body.restaurantId !== undefined ||
       body.restaurantName !== undefined
@@ -133,6 +191,19 @@ export async function PATCH(
         { success: false, message: 'Menu item not found' },
         { status: 404 }
       )
+    }
+
+    if (actor?.isChef && existing) {
+      const assigned = await resolveChefAssignedRestaurant(actor.userId)
+      if (assigned.restaurantId && existing.restaurantId !== assigned.restaurantId) {
+        return NextResponse.json(
+          {
+            success: false,
+            message: 'Forbidden: You can only manage dishes assigned to your restaurant',
+          },
+          { status: 403 }
+        )
+      }
     }
 
     // Reassign menu item (and scope its category) to target restaurant when requested
@@ -287,6 +358,14 @@ export async function DELETE(
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
+    const actor = await getRequestActor(request)
+    if (actor?.isChef) {
+      return NextResponse.json(
+        { success: false, message: 'Forbidden: Only Admin can delete menu items' },
+        { status: 403 }
+      )
+    }
+
     const { id } = await params
 
     const existing = await prisma.menuItem.findUnique({
