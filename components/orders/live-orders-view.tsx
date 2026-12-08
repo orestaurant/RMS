@@ -205,17 +205,17 @@ const OrderRow = memo(function OrderRow({
         isHighlighted && 'ring-2 ring-inset ring-[#E23744] bg-[#E23744]/[0.06]'
       )}
     >
-      {/* Main row */}
+      {/* Desktop row */}
       <div
-        className="flex items-center gap-4 px-5 py-3.5 cursor-pointer"
+        className="hidden lg:flex items-center gap-4 px-5 py-3.5 cursor-pointer"
         onClick={() => setExpanded((v) => !v)}
       >
         {/* Priority dot */}
         <span className={cn('size-2 shrink-0 rounded-full', pri.dot)} />
 
         {/* Order ID */}
-        <div className="w-24 shrink-0">
-          <span className="text-sm font-semibold font-mono">{order.id}</span>
+        <div className="w-36 shrink-0">
+          <span className="text-sm font-semibold font-mono whitespace-nowrap">{order.id}</span>
         </div>
 
         {/* Table & waiter */}
@@ -353,9 +353,168 @@ const OrderRow = memo(function OrderRow({
         </div>
       </div>
 
+      {/* Mobile & Tablet card row */}
+      <div
+        className="lg:hidden px-3.5 py-3.5 space-y-2.5 cursor-pointer"
+        onClick={() => setExpanded((v) => !v)}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0 flex-1">
+            <span className={cn('size-2 shrink-0 rounded-full', pri.dot)} />
+            <span className="text-sm font-bold font-mono text-foreground truncate">
+              {order.id}
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <Badge variant="outline" className={cn('text-[11px] h-6 px-2 gap-1 shrink-0', cfg.badge)}>
+              <StatusIcon className="size-3" />
+              {cfg.label}
+            </Badge>
+            <ChevronRight
+              className={cn(
+                'size-4 text-muted-foreground transition-transform duration-150 shrink-0',
+                expanded && 'rotate-90'
+              )}
+            />
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-xs">
+          <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 min-w-0">
+            <span className="font-semibold text-foreground inline-flex items-center gap-1">
+              {typeof order.tableNumber === 'number' || !isNaN(Number(order.tableNumber))
+                ? `Table ${order.tableNumber}`
+                : order.tableNumber}
+              {order.isLocationLocked && (
+                <Lock className="size-3 text-emerald-500 shrink-0" />
+              )}
+            </span>
+            <span className="text-muted-foreground">•</span>
+            <span className="text-muted-foreground truncate max-w-[120px]">{order.waiter}</span>
+            {(order.vehicleNumber || order.vehicleName) && (
+              <span className="text-[10px] font-mono font-bold text-primary truncate max-w-[140px]">
+                • {order.vehicleName ? `${order.vehicleName}${order.vehicleNumber ? ` (${order.vehicleNumber})` : ''}` : order.vehicleNumber}
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2.5 shrink-0">
+            <span className="inline-flex items-center gap-1 text-[11px] font-mono text-muted-foreground">
+              <Clock className="size-3 shrink-0" />
+              <span className={cn(order.ticketTime > 20 && 'text-destructive font-bold')}>
+                {order.ticketTime}m ago
+              </span>
+            </span>
+            <span className="text-sm font-bold font-mono text-foreground">
+              ₹{order.total.toLocaleString('en-IN')}
+            </span>
+          </div>
+        </div>
+
+        <p className="text-xs text-muted-foreground line-clamp-2 leading-relaxed">
+          {order.items.length > 0
+            ? order.items.map((i) => `${i.quantity}× ${i.name}`).join(', ')
+            : 'No items recorded'}
+        </p>
+
+        <div
+          className="flex flex-wrap items-center justify-between gap-2 pt-1"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="flex flex-wrap items-center gap-1.5">
+            {!isCustomer && !isChef && order.status === 'pending' && (
+              <Button
+                size="sm"
+                className="h-7 px-2.5 text-xs font-extrabold bg-emerald-600 hover:bg-emerald-700 text-white gap-1 shadow-sm cursor-pointer"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  onAcceptOrder?.(order.id, order.fullId)
+                }}
+              >
+                <Check className="size-3" />
+                Accept
+              </Button>
+            )}
+            {!isCustomer && order.status === 'ready' && (
+              <Button
+                size="sm"
+                className="h-7 px-2.5 text-xs font-extrabold bg-sky-600 hover:bg-sky-700 text-white gap-1 shadow-sm cursor-pointer"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  onMarkServed?.(order.id, order.fullId)
+                }}
+              >
+                <Check className="size-3" />
+                Serve
+              </Button>
+            )}
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-7 px-2.5 text-xs gap-1 cursor-pointer"
+              onClick={() => onOpenDetails(order)}
+            >
+              <Eye className="size-3" />
+              Details
+            </Button>
+            {!isCustomer && (
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-7 px-2.5 text-xs gap-1 font-semibold text-emerald-600 dark:text-emerald-400 border-emerald-500/30 hover:bg-emerald-500/10 cursor-pointer"
+                onClick={() => onGenerateBill?.(order)}
+              >
+                <Receipt className="size-3" />
+                Bill
+              </Button>
+            )}
+          </div>
+
+          <DropdownMenu>
+            <DropdownMenuTrigger
+              render={<Button variant="ghost" size="icon" className="size-7 cursor-pointer" />}
+            >
+              <MoreHorizontal className="size-4" />
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="w-44">
+              <DropdownMenuItem
+                className="gap-2 cursor-pointer font-medium text-primary"
+                onClick={() => onOpenLocate(order)}
+              >
+                <Navigation className="size-3.5" /> Locate Customer
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                className="gap-2 cursor-pointer"
+                onClick={() => onOpenDetails(order)}
+              >
+                <Eye className="size-3.5" /> View Details
+              </DropdownMenuItem>
+              {!isCustomer && (
+                <>
+                  <DropdownMenuItem
+                    className="gap-2 cursor-pointer font-bold text-emerald-600 dark:text-emerald-400"
+                    onClick={() => onGenerateBill?.(order)}
+                  >
+                    <Receipt className="size-3.5 text-emerald-600" /> Generate Bill
+                  </DropdownMenuItem>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem
+                    variant="destructive"
+                    className="gap-2 cursor-pointer text-destructive focus:text-destructive"
+                    onClick={() => onOpenDelete(order)}
+                  >
+                    <Trash2 className="size-3.5 text-destructive" /> Delete Order
+                  </DropdownMenuItem>
+                </>
+              )}
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </div>
+      </div>
+
       {/* Expanded detail */}
       {expanded && (
-        <div className="px-5 pb-4">
+        <div className="px-3.5 sm:px-5 pb-4">
           <div className="rounded-xl border border-border bg-card p-4">
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               {/* Items list */}
@@ -416,7 +575,7 @@ const OrderRow = memo(function OrderRow({
 
             {/* Footer actions */}
             <Separator className="mt-4 mb-3" />
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               {order.status !== 'served' && (
                 <Badge
                   variant="outline"
@@ -431,7 +590,7 @@ const OrderRow = memo(function OrderRow({
                   {priorityConfig[order.priority].label} priority
                 </Badge>
               )}
-              <div className="ml-auto flex items-center gap-2">
+              <div className="ml-auto flex flex-wrap items-center gap-2">
                 {hasLocation && (
                   <Button
                     variant="outline"
@@ -772,11 +931,11 @@ function OrderActionModals({
               </div>
             </div>
 
-            <DialogFooter className="p-4 border-t border-border bg-muted/30 shrink-0 mx-0 mb-0 flex items-center justify-between sm:justify-between gap-2">
+            <DialogFooter className="p-4 border-t border-border bg-muted/30 shrink-0 mx-0 mb-0 flex flex-col-reverse sm:flex-row sm:items-center sm:justify-between gap-2">
               <Button
                 variant="destructive"
                 size="sm"
-                className="gap-1.5 text-xs h-8"
+                className="gap-1.5 text-xs h-8 w-full sm:w-auto"
                 onClick={() => {
                   onCloseDetails()
                   onRequestDeleteFromDetails(detailsOrder)
@@ -785,7 +944,7 @@ function OrderActionModals({
                 <Trash2 className="size-3.5" />
                 Delete Order
               </Button>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center justify-end gap-2 w-full sm:w-auto">
                 {!isCustomer && (
                   <Button
                     size="sm"
@@ -1440,9 +1599,9 @@ export function LiveOrdersView() {
   }, [orders, tab, filterMode, urgentOnly])
 
   return (
-    <main className="flex flex-col gap-6 p-6">
+    <main className="flex flex-col w-full min-w-0 gap-4 sm:gap-6 p-3.5 sm:p-6">
       {/* Summary KPIs - Dynamic from PostgreSQL with Interactive One-Click Filters */}
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+      <div className="grid grid-cols-2 gap-2.5 sm:gap-3 sm:grid-cols-3 lg:grid-cols-5">
         {[
           {
             label: 'Total Orders',
@@ -1507,15 +1666,16 @@ export function LiveOrdersView() {
               setFilterMode('all')
             },
           },
-        ].map((stat) => (
+        ].map((stat, idx) => (
           <Card
             key={stat.label}
             onClick={stat.onClick}
             role="button"
             tabIndex={0}
             className={cn(
-              'transition-all duration-200 cursor-pointer select-none relative overflow-hidden',
+              'transition-all duration-200 cursor-pointer select-none relative overflow-hidden min-w-0',
               'hover:shadow-md hover:border-primary/50 active:scale-[0.98]',
+              idx === 4 && 'col-span-2 sm:col-span-1',
               stat.active
                 ? stat.activeClass
                 : 'border-border/70 bg-card/60 hover:bg-muted/30',
@@ -1533,28 +1693,28 @@ export function LiveOrdersView() {
                 'border-amber-500/30 bg-amber-500/5 hover:border-amber-500/60'
             )}
           >
-            <CardContent className="p-4 flex items-center justify-between">
-              <div className="flex items-center gap-3">
+            <CardContent className="p-3 sm:p-4 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
                 <div
                   className={cn(
-                    'flex size-9 shrink-0 items-center justify-center rounded-xl bg-muted transition-transform duration-200',
+                    'flex size-8 sm:size-9 shrink-0 items-center justify-center rounded-xl bg-muted transition-transform duration-200',
                     stat.color,
                     stat.active && 'scale-110 shadow-sm'
                   )}
                 >
                   <stat.icon className="size-4" />
                 </div>
-                <div>
+                <div className="min-w-0">
                   <div className="flex items-center gap-1.5">
-                    <p className="text-xs text-muted-foreground">{stat.label}</p>
+                    <p className="text-[11px] sm:text-xs text-muted-foreground truncate">{stat.label}</p>
                     {stat.active && (
-                      <span className="size-1.5 rounded-full bg-primary animate-ping" />
+                      <span className="size-1.5 rounded-full bg-primary animate-ping shrink-0" />
                     )}
                   </div>
                   {loading && orders.length === 0 ? (
                     <Skeleton className="h-7 w-10 mt-0.5" />
                   ) : (
-                    <p className="text-xl font-bold">{stat.value}</p>
+                    <p className="text-lg sm:text-xl font-bold">{stat.value}</p>
                   )}
                 </div>
               </div>
@@ -1697,40 +1857,55 @@ export function LiveOrdersView() {
       )}
 
       {/* Table card */}
-      <Card className="overflow-hidden">
-        <CardHeader className="pb-0 pt-4 px-5">
-          <div className="flex items-center justify-between gap-4 flex-wrap">
-            <CardTitle className="text-sm font-semibold flex items-center gap-2">
-              <Zap className="size-4 text-warning" />
-              {filterMode === 'car'
-                ? 'Car & GPS Locked Orders'
-                : urgentOnly
-                ? 'Urgent Orders (>20m)'
-                : tab === 'ready'
-                ? 'Ready to Serve Orders'
-                : tab === 'served'
-                ? 'Served Today Orders'
-                : tab !== 'all'
-                ? `${tab.charAt(0).toUpperCase() + tab.slice(1)} Orders`
-                : 'All Orders'}
-              <div className="flex items-center gap-1 ml-1">
-                <span className="size-1.5 rounded-full bg-success animate-pulse" />
-                <span className="text-xs font-normal text-muted-foreground">Live</span>
-              </div>
-              {urgentOnly && (
-                <Badge
-                  variant="outline"
-                  className="cursor-pointer gap-1 border-destructive/40 bg-destructive/10 text-destructive text-xs py-0.5 px-2 hover:bg-destructive/20 ml-2"
-                  onClick={() => setUrgentOnly(false)}
-                >
-                  Urgent Only ✕
-                </Badge>
-              )}
-            </CardTitle>
+      <Card className="w-full min-w-0 overflow-hidden py-0 gap-0">
+        <CardHeader className="pb-3 pt-4 px-3.5 sm:px-5">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-center justify-between gap-2 min-w-0">
+              <CardTitle className="text-sm font-semibold flex flex-wrap items-center gap-1.5 sm:gap-2 min-w-0">
+                <Zap className="size-4 text-warning shrink-0" />
+                <span className="truncate">
+                  {filterMode === 'car'
+                    ? 'Car & GPS Locked Orders'
+                    : urgentOnly
+                    ? 'Urgent Orders (>20m)'
+                    : tab === 'ready'
+                    ? 'Ready to Serve Orders'
+                    : tab === 'served'
+                    ? 'Served Today Orders'
+                    : tab !== 'all'
+                    ? `${tab.charAt(0).toUpperCase() + tab.slice(1)} Orders`
+                    : 'All Orders'}
+                </span>
+                <div className="flex items-center gap-1 ml-0.5 shrink-0">
+                  <span className="size-1.5 rounded-full bg-success animate-pulse" />
+                  <span className="text-xs font-normal text-muted-foreground">Live</span>
+                </div>
+                {urgentOnly && (
+                  <Badge
+                    variant="outline"
+                    className="cursor-pointer gap-1 border-destructive/40 bg-destructive/10 text-destructive text-xs py-0.5 px-2 hover:bg-destructive/20 ml-1 shrink-0"
+                    onClick={() => setUrgentOnly(false)}
+                  >
+                    Urgent Only ✕
+                  </Badge>
+                )}
+              </CardTitle>
 
-            <div className="flex items-center gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => fetchLiveOrders(true)}
+                disabled={loading}
+                className="sm:hidden h-7 px-2.5 gap-1 text-xs shrink-0 cursor-pointer"
+              >
+                <RefreshCw className={cn('size-3', loading && 'animate-spin')} />
+                Refresh
+              </Button>
+            </div>
+
+            <div className="flex items-center gap-2 w-full sm:w-auto">
               {/* Filter: All Orders | Car / GPS Locked Orders */}
-              <div className="inline-flex rounded-lg border border-border p-0.5 bg-muted/50">
+              <div className="grid grid-cols-2 sm:inline-flex w-full sm:w-auto rounded-lg border border-border p-0.5 bg-muted/50">
                 <button
                   type="button"
                   onClick={() => {
@@ -1738,7 +1913,7 @@ export function LiveOrdersView() {
                     setUrgentOnly(false)
                   }}
                   className={cn(
-                    'px-3 py-1 text-xs font-semibold rounded-md transition-all',
+                    'px-2.5 sm:px-3 py-1.5 sm:py-1 text-xs font-semibold rounded-md transition-all text-center truncate cursor-pointer',
                     filterMode === 'all' && !urgentOnly
                       ? 'bg-background text-foreground shadow-sm'
                       : 'text-muted-foreground hover:text-foreground'
@@ -1753,14 +1928,17 @@ export function LiveOrdersView() {
                     setFilterMode('car')
                   }}
                   className={cn(
-                    'flex items-center gap-1.5 px-3 py-1 text-xs font-semibold rounded-md transition-all',
+                    'flex items-center justify-center gap-1.5 px-2.5 sm:px-3 py-1.5 sm:py-1 text-xs font-semibold rounded-md transition-all truncate cursor-pointer',
                     filterMode === 'car'
                       ? 'bg-primary text-primary-foreground shadow-sm'
                       : 'text-muted-foreground hover:text-foreground'
                   )}
                 >
-                  <Car className="size-3.5" />
-                  <span>Car / GPS Orders ({carOrdersCount})</span>
+                  <Car className="size-3.5 shrink-0" />
+                  <span className="truncate">
+                    <span className="sm:hidden">Car / GPS ({carOrdersCount})</span>
+                    <span className="hidden sm:inline">Car / GPS Orders ({carOrdersCount})</span>
+                  </span>
                 </button>
               </div>
 
@@ -1769,7 +1947,7 @@ export function LiveOrdersView() {
                 size="sm"
                 onClick={() => fetchLiveOrders(true)}
                 disabled={loading}
-                className="h-7 gap-1.5 text-xs"
+                className="hidden sm:inline-flex h-7 gap-1.5 text-xs shrink-0 cursor-pointer"
               >
                 <RefreshCw className={cn('size-3', loading && 'animate-spin')} />
                 Refresh
@@ -1777,8 +1955,8 @@ export function LiveOrdersView() {
             </div>
           </div>
 
-          {/* Status tabs */}
-          <div className="pt-3 pb-0">
+          {/* Status tabs (horizontally scrollable on mobile without clipping) */}
+          <div className="pt-3 pb-0 w-full min-w-0 overflow-x-auto no-scrollbar">
             <Tabs
               value={tab}
               onValueChange={(v) => {
@@ -1786,7 +1964,7 @@ export function LiveOrdersView() {
                 if (urgentOnly) setUrgentOnly(false)
               }}
             >
-              <TabsList className="h-8 bg-muted/50 p-0.5">
+              <TabsList className="h-8 bg-muted/50 p-0.5 w-max min-w-full sm:w-fit justify-start">
                 {(
                   [
                     ['all', 'All'],
@@ -1800,12 +1978,12 @@ export function LiveOrdersView() {
                   <TabsTrigger
                     key={val}
                     value={val}
-                    className="h-7 px-3 text-xs gap-1.5 data-[state=active]:bg-background"
+                    className="flex-none shrink-0 h-7 px-2.5 sm:px-3 text-xs gap-1.5 data-[state=active]:bg-background cursor-pointer"
                   >
                     {label}
                     <span
                       className={cn(
-                        'flex size-4 items-center justify-center rounded-full text-[10px] font-bold',
+                        'flex size-4 items-center justify-center rounded-full text-[10px] font-bold shrink-0',
                         'bg-muted text-muted-foreground',
                         tab === val && 'bg-primary/15 text-primary'
                       )}
@@ -1819,10 +1997,10 @@ export function LiveOrdersView() {
           </div>
         </CardHeader>
 
-        {/* Column headers */}
-        <div className="flex items-center gap-4 px-5 py-2.5 border-y border-border bg-muted/20 mt-3 select-none">
+        {/* Desktop column headers (hidden on mobile/tablet where card rows are shown) */}
+        <div className="hidden lg:flex items-center gap-4 px-5 py-2.5 border-y border-border bg-muted/20 select-none">
           <span className="w-2 shrink-0" />
-          <span className="w-24 shrink-0 text-xs font-semibold text-muted-foreground uppercase tracking-wider">
+          <span className="w-36 shrink-0 text-xs font-semibold text-muted-foreground uppercase tracking-wider">
             Order
           </span>
           <span className="w-36 shrink-0 text-xs font-semibold text-muted-foreground uppercase tracking-wider">
@@ -1847,17 +2025,27 @@ export function LiveOrdersView() {
 
         <CardContent className="p-0">
           {loading && orders.length === 0 ? (
-            <div className="p-6 space-y-3">
+            <div className="p-4 sm:p-6 space-y-3">
               {[1, 2, 3].map((i) => (
-                <div key={i} className="flex items-center gap-4 py-2">
-                  <Skeleton className="size-2 rounded-full" />
-                  <Skeleton className="h-4 w-24" />
-                  <Skeleton className="h-4 w-36" />
-                  <Skeleton className="h-4 flex-1" />
-                  <Skeleton className="h-6 w-28" />
-                  <Skeleton className="h-4 w-24" />
-                  <Skeleton className="h-4 w-20" />
-                  <Skeleton className="h-7 w-28" />
+                <div key={i}>
+                  <div className="hidden lg:flex items-center gap-4 py-2">
+                    <Skeleton className="size-2 rounded-full" />
+                    <Skeleton className="h-4 w-36" />
+                    <Skeleton className="h-4 w-36" />
+                    <Skeleton className="h-4 flex-1" />
+                    <Skeleton className="h-6 w-28" />
+                    <Skeleton className="h-4 w-24" />
+                    <Skeleton className="h-4 w-20" />
+                    <Skeleton className="h-7 w-28" />
+                  </div>
+                  <div className="lg:hidden space-y-2 rounded-xl border border-border/60 p-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <Skeleton className="h-4 w-32" />
+                      <Skeleton className="h-5 w-20" />
+                    </div>
+                    <Skeleton className="h-3.5 w-44" />
+                    <Skeleton className="h-3.5 w-full" />
+                  </div>
                 </div>
               ))}
             </div>

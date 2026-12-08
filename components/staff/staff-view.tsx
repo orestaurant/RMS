@@ -585,28 +585,28 @@ export function StaffView() {
   const isCurrentAdmin = (userId: string) => auth?.id === userId
 
   return (
-    <div className="flex-1 space-y-6 p-6 pb-20 max-w-7xl mx-auto">
+    <div className="flex-1 w-full min-w-0 space-y-5 sm:space-y-6 p-4 sm:p-6 pb-20 max-w-7xl mx-auto">
       {/* Dynamic Feedback Banner */}
       {feedback && (
         <div
           className={cn(
-            'flex items-center justify-between rounded-lg p-4 border text-sm transition-all shadow-sm animate-in fade-in',
+            'flex flex-wrap items-center justify-between gap-2 rounded-lg p-3.5 sm:p-4 border text-xs sm:text-sm transition-all shadow-sm animate-in fade-in',
             feedback.type === 'success'
               ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400'
               : 'bg-destructive/10 border-destructive/30 text-destructive'
           )}
         >
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 min-w-0 flex-1">
             {feedback.type === 'success' ? (
               <CheckCircle2 className="size-5 shrink-0 text-emerald-400" />
             ) : (
               <AlertTriangle className="size-5 shrink-0 text-destructive" />
             )}
-            <span className="font-medium">{feedback.message}</span>
+            <span className="font-medium break-words">{feedback.message}</span>
           </div>
           <button
             onClick={() => setFeedback(null)}
-            className="text-muted-foreground hover:text-foreground text-xs underline cursor-pointer"
+            className="text-muted-foreground hover:text-foreground text-xs underline cursor-pointer shrink-0"
           >
             Dismiss
           </button>
@@ -614,33 +614,33 @@ export function StaffView() {
       )}
 
       {/* Header and Quick Action */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2.5">
-            <h2 className="text-2xl font-bold tracking-tight">Staff & Role Management</h2>
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 sm:gap-4">
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-2 sm:gap-2.5">
+            <h2 className="text-xl sm:text-2xl font-bold tracking-tight">Staff & Role Management</h2>
             {isSuperAdmin ? (
-              <Badge className="bg-indigo-500/15 text-indigo-400 border-indigo-500/30 text-xs font-semibold gap-1.5 px-2.5 py-0.5">
+              <Badge className="bg-indigo-500/15 text-indigo-400 border-indigo-500/30 text-xs font-semibold gap-1.5 px-2.5 py-0.5 shrink-0">
                 <Crown className="size-3.5 text-indigo-400" /> Super Admin Console
               </Badge>
             ) : (
-              <Badge className="bg-rose-500/15 text-rose-400 border-rose-500/30 text-xs font-semibold gap-1.5 px-2.5 py-0.5">
+              <Badge className="bg-rose-500/15 text-rose-400 border-rose-500/30 text-xs font-semibold gap-1.5 px-2.5 py-0.5 shrink-0">
                 <Shield className="size-3.5 text-rose-400" /> Admin Console
               </Badge>
             )}
           </div>
-          <p className="text-sm text-muted-foreground mt-1">
+          <p className="text-xs sm:text-sm text-muted-foreground mt-1 leading-relaxed">
             {isSuperAdmin
               ? 'Super Admin Mode: Assign Admins, manage roles, and control all operational staff accounts.'
               : 'Admin Mode: Assign and manage operational roles (Waiter, Counter Manager, Chef, Inventory Manager, Vendor).'}
           </p>
         </div>
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2 sm:gap-2.5 w-full md:w-auto shrink-0">
           <Button
             variant="outline"
             size="sm"
             onClick={() => fetchUsers(false, true)}
             disabled={loading}
-            className="gap-2 border-border/80 hover:bg-muted/60"
+            className="flex-1 sm:flex-initial justify-center gap-2 border-border/80 hover:bg-muted/60 cursor-pointer"
             title="Refresh user list & stats from database"
           >
             <RefreshCw className={cn('size-4', (loading || isBackgroundFetching) && 'animate-spin')} />
@@ -652,7 +652,7 @@ export function StaffView() {
               setIsCreateOpen(true)
               setCreateError(null)
             }}
-            className="gap-2 bg-primary text-primary-foreground shadow-sm hover:bg-primary/90"
+            className="flex-1 sm:flex-initial justify-center gap-2 bg-primary text-primary-foreground shadow-sm hover:bg-primary/90 cursor-pointer"
           >
             <Plus className="size-4" />
             {isSuperAdmin ? 'Add Staff / Admin' : 'Add Staff User'}
@@ -661,24 +661,25 @@ export function StaffView() {
       </div>
 
       {/* Main Tab Switcher */}
-      <div className="flex items-center gap-2 border-b border-border/80 pb-2">
+      <div className="flex items-center gap-1.5 sm:gap-2 border-b border-border/80 pb-2 overflow-x-auto no-scrollbar">
         <Button
           size="sm"
           variant={activeMainTab === 'directory' ? 'default' : 'ghost'}
           onClick={() => setActiveMainTab('directory')}
-          className="gap-2 text-xs font-semibold"
+          className="gap-2 text-xs font-semibold shrink-0 whitespace-nowrap cursor-pointer"
         >
-          <Users className="size-4" />
-          Staff Directory
+          <Users className="size-4 shrink-0" />
+          <span>Staff Directory</span>
         </Button>
         <Button
           size="sm"
           variant={activeMainTab === 'permissions' ? 'default' : 'ghost'}
           onClick={() => setActiveMainTab('permissions')}
-          className="gap-2 text-xs font-semibold"
+          className="gap-2 text-xs font-semibold shrink-0 whitespace-nowrap cursor-pointer"
         >
-          <Sliders className="size-4" />
-          Roles & Permissions Matrix (RBAC & Bypass)
+          <Sliders className="size-4 shrink-0" />
+          <span className="sm:hidden">Roles &amp; Permissions</span>
+          <span className="hidden sm:inline">Roles &amp; Permissions Matrix (RBAC &amp; Bypass)</span>
         </Button>
       </div>
 
@@ -687,7 +688,7 @@ export function StaffView() {
       ) : (
         <>
       {/* Live Stats Overview */}
-      <div className="grid gap-4 grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-7">
+      <div className="grid gap-3 sm:gap-4 grid-cols-2 sm:grid-cols-4 xl:grid-cols-8">
         <Card className="p-4 border-border/60 bg-card/60 backdrop-blur-sm">
           <div className="flex items-center justify-between">
             <div>
@@ -806,16 +807,16 @@ export function StaffView() {
       </div>
 
       {/* Filter and Search Bar */}
-      <Card className="p-4 border-border/60 bg-card/60 backdrop-blur-sm">
+      <Card className="p-3.5 sm:p-4 border-border/60 bg-card/60 backdrop-blur-sm w-full min-w-0">
         <div className="flex flex-col md:flex-row gap-3 items-stretch md:items-center justify-between">
           {/* Live Search with instant 300ms debounce */}
-          <div className="relative flex-1 min-w-[240px]">
+          <div className="relative flex-1 min-w-0 w-full">
             <Search className="absolute left-3 top-1/2 -translate-y-1/2 size-4 text-muted-foreground" />
             <Input
               placeholder="Search staff by full name, email, or mobile..."
               value={searchInput}
               onChange={(e) => setSearchInput(e.target.value)}
-              className="pl-9 pr-8 bg-background/50 border-input/60 focus-visible:ring-1"
+              className="pl-9 pr-8 bg-background/50 border-input/60 focus-visible:ring-1 w-full"
             />
             {searchInput && (
               <button
@@ -832,16 +833,16 @@ export function StaffView() {
             )}
           </div>
 
-          {/* Role Filter Dropdown */}
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+          {/* Role & Status Filter Dropdowns */}
+          <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 w-full md:w-auto">
+            <div className="hidden sm:flex items-center gap-1.5 text-xs text-muted-foreground">
               <Filter className="size-3.5" />
               <span>Role:</span>
             </div>
             <select
               value={selectedRole}
               onChange={(e) => setSelectedRole(e.target.value)}
-              className="h-9 px-3 rounded-md bg-background/80 border border-input/60 text-xs font-medium text-foreground focus:outline-none focus:ring-1 focus:ring-ring"
+              className="h-9 px-2.5 sm:px-3 rounded-md bg-background/80 border border-input/60 text-xs font-medium text-foreground focus:outline-none focus:ring-1 focus:ring-ring w-full sm:w-auto"
             >
               <option value="ALL">All Roles</option>
               {isSuperAdmin && <option value="SUPER_ADMIN">Super Admin</option>}
@@ -858,7 +859,7 @@ export function StaffView() {
             <select
               value={selectedStatus}
               onChange={(e) => setSelectedStatus(e.target.value)}
-              className="h-9 px-3 rounded-md bg-background/80 border border-input/60 text-xs font-medium text-foreground focus:outline-none focus:ring-1 focus:ring-ring"
+              className="h-9 px-2.5 sm:px-3 rounded-md bg-background/80 border border-input/60 text-xs font-medium text-foreground focus:outline-none focus:ring-1 focus:ring-ring w-full sm:w-auto"
             >
               <option value="ALL">All Status</option>
               <option value="active">Active Only</option>
@@ -875,7 +876,7 @@ export function StaffView() {
                   setSelectedRole('ALL')
                   setSelectedStatus('ALL')
                 }}
-                className="text-xs h-9 text-muted-foreground hover:text-foreground"
+                className="col-span-2 sm:col-span-1 text-xs h-9 text-muted-foreground hover:text-foreground"
               >
                 Clear Filters
               </Button>
@@ -884,8 +885,8 @@ export function StaffView() {
         </div>
       </Card>
 
-      {/* Users Table */}
-      <Card className="border-border/60 bg-card/60 backdrop-blur-sm overflow-hidden relative">
+      {/* Users Table (Desktop) & Card List (Mobile) */}
+      <Card className="border-border/60 bg-card/60 backdrop-blur-sm overflow-hidden relative w-full min-w-0 py-0 gap-0">
         {/* Subtle top progress bar during background revalidation or page transitions */}
         {(loading || isBackgroundFetching) && displayedUsers.length > 0 && (
           <div className="absolute top-0 left-0 right-0 h-0.5 bg-primary/20 overflow-hidden z-10">
@@ -893,7 +894,142 @@ export function StaffView() {
           </div>
         )}
 
-        <div className="overflow-x-auto">
+        {/* Mobile Staff Card List */}
+        <div className="md:hidden divide-y divide-border/60">
+          {loading && displayedUsers.length === 0 ? (
+            <div className="p-10 flex flex-col items-center justify-center gap-2 text-muted-foreground">
+              <RefreshCw className="size-6 animate-spin text-primary" />
+              <span className="text-sm font-medium">Loading staff members...</span>
+            </div>
+          ) : displayedUsers.length === 0 ? (
+            <div className="p-8 text-center flex flex-col items-center justify-center gap-2 text-muted-foreground">
+              <UserX className="size-8 stroke-[1.5]" />
+              <p className="text-sm font-medium">No users found matching current filters</p>
+              <p className="text-xs text-muted-foreground/80">
+                Try clearing filters or add a new staff member with the button above.
+              </p>
+            </div>
+          ) : (
+            displayedUsers.map((user) => {
+              const isSelf = isCurrentAdmin(user.id)
+              const displayName = getUserDisplayName(user)
+              return (
+                <div
+                  key={user.id}
+                  className={cn(
+                    'p-4 space-y-3',
+                    isSelf && 'bg-primary/5'
+                  )}
+                >
+                  <div className="flex items-start justify-between gap-2.5">
+                    <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                      <Avatar className="size-9 border border-border shrink-0">
+                        <AvatarFallback className="bg-primary/15 text-primary text-xs font-bold">
+                          {getInitials(displayName)}
+                        </AvatarFallback>
+                      </Avatar>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="font-semibold text-sm truncate text-foreground">
+                            {displayName}
+                          </span>
+                          {isSelf && (
+                            <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold bg-primary text-primary-foreground shrink-0">
+                              YOU
+                            </span>
+                          )}
+                        </div>
+                        <span className="text-[11px] text-muted-foreground block truncate">
+                          ID: {user.id.slice(0, 8)}...
+                        </span>
+                      </div>
+                    </div>
+
+                    <button
+                      onClick={() => handleQuickStatusToggle(user)}
+                      disabled={isSelf || !canModifyUser(user)}
+                      className={cn(
+                        'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border transition-colors shrink-0',
+                        user.status === 'active'
+                          ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30 hover:bg-emerald-500/20'
+                          : 'bg-muted text-muted-foreground border-border hover:bg-muted/80',
+                        (isSelf || !canModifyUser(user)) && 'cursor-not-allowed opacity-60'
+                      )}
+                    >
+                      <span
+                        className={cn(
+                          'size-1.5 rounded-full',
+                          user.status === 'active' ? 'bg-emerald-400' : 'bg-muted-foreground'
+                        )}
+                      />
+                      {user.status === 'active' ? 'Active' : 'Inactive'}
+                    </button>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    {renderRoleBadge(user.role)}
+                    <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+                      <Calendar className="size-3 text-muted-foreground/70" />
+                      {new Date(user.createdAt).toLocaleDateString('en-IN', {
+                        day: 'numeric',
+                        month: 'short',
+                        year: 'numeric',
+                      })}
+                    </span>
+                  </div>
+
+                  <div className="flex flex-col gap-1 text-xs text-muted-foreground bg-muted/25 rounded-lg p-2.5 border border-border/50">
+                    <span className="flex items-center gap-1.5 text-foreground/90 break-all">
+                      <Mail className="size-3 text-muted-foreground shrink-0" />
+                      {user.email}
+                    </span>
+                    {user.phone && user.phone !== 'N/A' && (
+                      <span className="flex items-center gap-1.5">
+                        <Phone className="size-3 text-muted-foreground shrink-0" />
+                        {user.phone}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-2 pt-0.5">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => handleOpenEdit(user)}
+                      disabled={!canModifyUser(user)}
+                      className={cn(
+                        'flex-1 gap-1.5 text-xs h-8.5 border-border transition-all',
+                        canModifyUser(user)
+                          ? 'hover:bg-primary hover:text-primary-foreground'
+                          : 'opacity-40 cursor-not-allowed'
+                      )}
+                    >
+                      {!canModifyUser(user) ? <Lock className="size-3.5" /> : <Edit3 className="size-3.5" />}
+                      Edit Role
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => setDeleteConfirmUser(user)}
+                      disabled={isSelf || !canModifyUser(user)}
+                      className={cn(
+                        'h-8.5 w-9 p-0 border-border transition-all shrink-0',
+                        !isSelf && canModifyUser(user)
+                          ? 'hover:bg-destructive hover:text-destructive-foreground hover:border-destructive text-muted-foreground'
+                          : 'opacity-30 cursor-not-allowed'
+                      )}
+                      aria-label="Delete user"
+                    >
+                      <Trash2 className="size-3.5" />
+                    </Button>
+                  </div>
+                </div>
+              )
+            })
+          )}
+        </div>
+
+        <div className="hidden md:block overflow-x-auto">
           <Table className={cn('transition-opacity duration-150', loading && displayedUsers.length === 0 && 'opacity-60')}>
             <TableHeader className="bg-muted/40">
               <TableRow className="border-border/60 hover:bg-transparent">
@@ -1083,7 +1219,7 @@ export function StaffView() {
         {/* Modern Full Pagination Controls */}
         <div className="flex flex-col lg:flex-row items-center justify-between p-4 border-t border-border/60 gap-4 text-xs text-muted-foreground bg-muted/20">
           {/* Left: Range info and Rows per page selector */}
-          <div className="flex flex-wrap items-center gap-3">
+          <div className="flex flex-wrap items-center justify-center sm:justify-start gap-3">
             <div>
               Showing{' '}
               <span className="font-semibold text-foreground">
@@ -1197,7 +1333,7 @@ export function StaffView() {
       {/* 1. EDIT ROLE & STATUS MODAL (ASSIGN ROLE)                                */}
       {/* ========================================================================= */}
       <Dialog open={!!editUser} onOpenChange={(open) => !open && setEditUser(null)}>
-        <DialogContent className="sm:max-w-md bg-card border-border shadow-xl">
+        <DialogContent className="w-[calc(100vw-2rem)] sm:max-w-md max-h-[90vh] overflow-y-auto bg-card border-border shadow-xl">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2 text-lg">
               <Shield className="size-5 text-primary" />
@@ -1361,7 +1497,7 @@ export function StaffView() {
       {/* CONFIRM DELETE USER MODAL                                                 */}
       {/* ========================================================================= */}
       <Dialog open={!!deleteConfirmUser} onOpenChange={(open) => !open && !isDeleting && setDeleteConfirmUser(null)}>
-        <DialogContent className="sm:max-w-md bg-card border-border shadow-xl">
+        <DialogContent className="w-[calc(100vw-2rem)] sm:max-w-md max-h-[90vh] overflow-y-auto bg-card border-border shadow-xl">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2 text-lg text-destructive">
               <Trash2 className="size-5" />
@@ -1432,7 +1568,7 @@ export function StaffView() {
       {/* 2. CREATE STAFF USER MODAL                                                */}
       {/* ========================================================================= */}
       <Dialog open={isCreateOpen} onOpenChange={setIsCreateOpen}>
-        <DialogContent className="sm:max-w-md bg-card border-border shadow-xl">
+        <DialogContent className="w-[calc(100vw-2rem)] sm:max-w-md max-h-[90vh] overflow-y-auto bg-card border-border shadow-xl">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2 text-lg">
               <Plus className="size-5 text-primary" />

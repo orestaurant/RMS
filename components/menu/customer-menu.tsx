@@ -86,6 +86,7 @@ import { triggerNotificationFeedback } from '@/lib/sound-vibrate'
 import { LiveBatchAddonBanner } from '@/components/orders/LiveBatchAddonBanner'
 import {
   OrderLiveTimingStrip,
+  isLiveOrderAddonAvailable,
   useLiveTimerTick,
 } from '@/components/orders/order-live-timing-strip'
 
@@ -459,7 +460,11 @@ export function CustomerMenu() {
   const [serverTimeDelta, setServerTimeDelta] = useState<number>(0)
   const [liveWindowSeconds, setLiveWindowSeconds] = useState<number>(20)
   const liveNow = useLiveTimerTick(
-    showOrdersModal ? tableOrders : [],
+    showOrdersModal
+      ? tableOrders
+      : isAppendMode && appendTargetOrder
+        ? [appendTargetOrder]
+        : [],
     serverTimeDelta,
     liveWindowSeconds
   )
@@ -2574,17 +2579,48 @@ export function CustomerMenu() {
     }
   }, [fetchTableOrders, loadLiveTables, showOrdersModal])
 
-  // Detect appendOrderId from URL query
+  // Detect appendOrderId from URL query (only activate if live add-on window is still open)
   useEffect(() => {
     const urlAppendId = searchParams?.get('appendOrderId')
     if (urlAppendId && tableOrders.length > 0) {
-      const matched = tableOrders.find((o: any) => o.id === urlAppendId)
+      const matched = tableOrders.find((o: any) => o.id === urlAppendId || o.orderNumber === urlAppendId)
       if (matched) {
-        setIsAppendMode(true)
-        setAppendTargetOrder(matched)
+        if (isLiveOrderAddonAvailable(matched, Date.now() + serverTimeDelta, liveWindowSeconds)) {
+          setIsAppendMode(true)
+          setAppendTargetOrder(matched)
+        } else {
+          setIsAppendMode(false)
+          setAppendTargetOrder(null)
+          setOrderError(
+            `Live add-on timer for Order #${matched.orderNumber || matched.id} has expired. You can place a fresh order instead.`
+          )
+        }
       }
     }
-  }, [searchParams, tableOrders])
+  }, [searchParams, tableOrders, serverTimeDelta, liveWindowSeconds])
+
+  // Auto-expire Append Mode the instant the target order's live add-on timer closes
+  useEffect(() => {
+    if (!isAppendMode || !appendTargetOrder) return
+    const latestOrder =
+      tableOrders.find(
+        (o: any) =>
+          o.id === appendTargetOrder.id ||
+          (appendTargetOrder.orderNumber && o.orderNumber === appendTargetOrder.orderNumber)
+      ) || appendTargetOrder
+
+    if (latestOrder !== appendTargetOrder) {
+      setAppendTargetOrder(latestOrder)
+    }
+
+    if (!isLiveOrderAddonAvailable(latestOrder, liveNow, liveWindowSeconds)) {
+      setIsAppendMode(false)
+      setAppendTargetOrder(null)
+      setOrderError(
+        `Live add-on window for Order #${latestOrder.orderNumber || latestOrder.id} has closed. Place a new order instead.`
+      )
+    }
+  }, [isAppendMode, appendTargetOrder, tableOrders, liveNow, liveWindowSeconds])
 
   const selectAvailableTable = useCallback(
     (tableNum: string, tableId?: string | null) => {
@@ -3151,6 +3187,16 @@ export function CustomerMenu() {
 
       // ── Handle Append Mode (Attach to Existing Live Order) ──
       if (isAppendMode && appendTargetOrder) {
+        if (!isLiveOrderAddonAvailable(appendTargetOrder, Date.now() + serverTimeDelta, liveWindowSeconds)) {
+          setIsAppendMode(false)
+          setAppendTargetOrder(null)
+          setIsCartOpen(true)
+          setOrderError(
+            `Live add-on timer for Order #${appendTargetOrder.orderNumber || appendTargetOrder.id} has expired. Place a new order instead.`
+          )
+          return
+        }
+
         const appendPayload = {
           orderId: appendTargetOrder.id,
           tableNumber: finalTable || appendTargetOrder.tableNumber || '1',
@@ -3178,6 +3224,11 @@ export function CustomerMenu() {
 
         const json = await res.json()
         if (!res.ok || !json.success) {
+          if (res.status === 409 || json.code === 'ADDON_WINDOW_LOCKED') {
+            setIsAppendMode(false)
+            setAppendTargetOrder(null)
+            fetchTableOrders()
+          }
           if (json.code === 'INSUFFICIENT_INVENTORY' || json.code === 'ITEM_OUT_OF_STOCK') {
             loadMenu()
           }
@@ -3428,17 +3479,17 @@ export function CustomerMenu() {
   }, [categories, getCategoryItemCount])
 
   return (
-    <div className="min-h-screen bg-background text-foreground flex flex-col antialiased selection:bg-primary/20 transition-colors duration-200">
+    <div className="min-h-screen w-full max-w-full overflow-x-clip bg-background text-foreground flex flex-col antialiased selection:bg-primary/20 transition-colors duration-200">
       {/* 1. TOP CUSTOMER HEADER */}
-      <header className="sticky top-0 z-30 bg-background/90 backdrop-blur-xl border-b border-border/70 px-4 py-3 shadow-xs">
-        <div className="max-w-5xl mx-auto flex items-center justify-between gap-3">
+      <header className="sticky top-0 z-30 w-full bg-background/90 backdrop-blur-xl border-b border-border/70 px-3 sm:px-4 py-2.5 sm:py-3 shadow-xs">
+        <div className="max-w-5xl mx-auto flex flex-wrap items-center justify-between gap-2 sm:gap-3 min-w-0">
           {/* Back Button + Brand */}
-          <div className="flex items-center gap-2 sm:gap-3">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1 sm:flex-initial">
             <Button
               variant="outline"
               size="sm"
               onClick={handleBack}
-              className="h-9 px-2.5 sm:px-3 rounded-xl border-border/80 hover:bg-muted text-foreground font-semibold gap-1.5 cursor-pointer shadow-2xs transition-all active:scale-95 shrink-0"
+              className="h-8 sm:h-9 px-2 sm:px-3 rounded-xl border-border/80 hover:bg-muted text-foreground font-semibold gap-1.5 cursor-pointer shadow-2xs transition-all active:scale-95 shrink-0"
               title="Go Back"
               aria-label="Go Back"
             >
@@ -3446,13 +3497,13 @@ export function CustomerMenu() {
               <span className="hidden sm:inline text-xs font-bold">Back</span>
             </Button>
 
-            <Link href="/" className="flex items-center gap-3 hover:opacity-90 transition-opacity cursor-pointer" title="Go to Home Page">
-              <div className="size-10 rounded-2xl bg-gradient-to-tr from-primary to-indigo-600 text-primary-foreground flex items-center justify-center font-bold shadow-md shadow-primary/25 shrink-0">
-                <UtensilsCrossed className="size-5" />
+            <Link href="/" className="flex items-center gap-2 sm:gap-3 hover:opacity-90 transition-opacity cursor-pointer min-w-0" title="Go to Home Page">
+              <div className="size-9 sm:size-10 rounded-xl sm:rounded-2xl bg-gradient-to-tr from-primary to-indigo-600 text-primary-foreground flex items-center justify-center font-bold shadow-md shadow-primary/25 shrink-0">
+                <UtensilsCrossed className="size-4 sm:size-5" />
               </div>
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
-                  <h1 className="text-base font-black tracking-tight leading-none text-foreground truncate">
+                  <h1 className="text-sm sm:text-base font-black tracking-tight leading-none text-foreground truncate">
                     {isExploreView ? 'Explore Restaurants' : activeRestaurant?.name || 'RestoSphere'}
                   </h1>
                 </div>
@@ -3470,7 +3521,7 @@ export function CustomerMenu() {
           </div>
 
           {/* Right Header Actions: Mode Toggle (Dine-In & Drive-In) + Live Orders + Cart */}
-          <div className="flex items-center gap-1.5 sm:gap-2">
+          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 w-full sm:w-auto justify-end min-w-0">
             {/* 1. Dine-In Option (Editable Table Number) */}
             {!isExploreView && (
             <Button
@@ -3486,14 +3537,14 @@ export function CustomerMenu() {
                 setShowTableModal(true)
               }}
               className={cn(
-                'h-9 px-2.5 sm:px-3 rounded-xl text-xs font-bold gap-1.5 shadow-2xs cursor-pointer transition-all',
+                'h-8 sm:h-9 px-2 sm:px-3 rounded-xl text-[11px] sm:text-xs font-bold gap-1 sm:gap-1.5 shadow-2xs cursor-pointer transition-all shrink-0',
                 orderMode === 'dine_in'
                   ? 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-600 shadow-emerald-600/20'
                   : 'border-border/80 text-muted-foreground hover:text-foreground hover:bg-muted/50'
               )}
               title="Dine-In - Click to select or edit table"
             >
-              <UtensilsCrossed className="size-3.5" />
+              <UtensilsCrossed className="size-3.5 shrink-0" />
               <span>Dine-In</span>
               {tableNumber ? (
                 <span className={cn(
@@ -3525,7 +3576,7 @@ export function CustomerMenu() {
                 setIsDriveInModalOpen(true)
               }}
               className={cn(
-                'h-9 w-9 shrink-0 rounded-xl shadow-2xs cursor-pointer transition-all',
+                'h-8 w-8 sm:h-9 sm:w-9 shrink-0 rounded-xl shadow-2xs cursor-pointer transition-all',
                 orderMode === 'drive_in'
                   ? 'bg-amber-600 hover:bg-amber-700 text-white border-amber-600 shadow-amber-600/20'
                   : 'border-border/80 text-muted-foreground hover:text-foreground hover:bg-muted/50'
@@ -3567,14 +3618,14 @@ export function CustomerMenu() {
                   setShowPartyModal(true)
                 }}
                 className={cn(
-                  'h-9 px-2.5 sm:px-3 rounded-xl font-extrabold gap-1.5 shadow-xs cursor-pointer',
+                  'h-8 sm:h-9 px-2 sm:px-3 rounded-xl font-extrabold gap-1.5 shadow-xs cursor-pointer shrink-0',
                   partyGroup
                     ? 'border-amber-500/50 bg-amber-500/10 text-amber-700 dark:text-amber-300 hover:bg-amber-500/20'
                     : 'border-border/80 text-muted-foreground hover:text-foreground'
                 )}
                 title="Party Host Limit & Group QR"
               >
-                <Users className="size-3.5" />
+                <Users className="size-3.5 shrink-0" />
                 <span className="hidden sm:inline">
                   {partyGroup
                     ? partyGroup.billingMode === 'self_pay'
@@ -3595,7 +3646,7 @@ export function CustomerMenu() {
               variant="outline"
               size="sm"
               onClick={() => setShowOrdersModal(true)}
-              className="animate-live-blink h-9 px-3 rounded-xl font-extrabold gap-1.5 border-[#E23744]/40 bg-[#E23744]/10 hover:bg-[#E23744]/20 text-[#E23744] dark:text-rose-400 shadow-xs cursor-pointer relative"
+              className="animate-live-blink h-8 sm:h-9 px-2.5 sm:px-3 rounded-xl text-[11px] sm:text-xs font-extrabold gap-1.5 border-[#E23744]/40 bg-[#E23744]/10 hover:bg-[#E23744]/20 text-[#E23744] dark:text-rose-400 shadow-xs cursor-pointer relative shrink-0"
               title="Track live table orders and kitchen status"
             >
               <span className="relative flex size-2 shrink-0">
@@ -3606,7 +3657,7 @@ export function CustomerMenu() {
               {tableOrders.length > 0 && (
                 <span
                   className={cn(
-                    'flex size-5 items-center justify-center rounded-full text-[10px] font-black shadow-xs',
+                    'flex size-4.5 sm:size-5 items-center justify-center rounded-full text-[10px] font-black shadow-xs',
                     totalActiveOrders > 0
                       ? 'bg-[#E23744] text-white animate-pulse'
                       : 'bg-muted text-muted-foreground'
@@ -3617,13 +3668,13 @@ export function CustomerMenu() {
               )}
             </Button>
 
-            {/* Bring Bill / Pay Button (Visible once customer has placed at least one order) */}
+            {/* Bring Bill / Pay Button (Desktop; mobile uses bottom dock) */}
             {!isExploreView && tableOrders.length > 0 && (
               <Button
                 variant="outline"
                 size="sm"
                 onClick={() => setShowBillModal(true)}
-                className="h-9 px-3 rounded-xl font-extrabold gap-1.5 border-emerald-500/40 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/10 shadow-xs cursor-pointer"
+                className="hidden sm:inline-flex h-9 px-3 rounded-xl font-extrabold gap-1.5 border-emerald-500/40 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/10 shadow-xs cursor-pointer shrink-0"
                 title="View itemized bill, tip waiter, or pay online"
               >
                 <Receipt className="size-3.5 text-emerald-500" />
@@ -3631,16 +3682,16 @@ export function CustomerMenu() {
               </Button>
             )}
 
-            {/* Cart Icon Button with Counter (hidden in Explore mode so user explores first) */}
+            {/* Cart Icon Button with Counter (Desktop; mobile uses bottom dock) */}
             {!isExploreView && (
             <Button
               variant="default"
               size="sm"
               onClick={() => setIsCartOpen(true)}
-              className="relative h-9 px-3.5 rounded-xl font-extrabold gap-2 shadow-md shadow-primary/25 cursor-pointer"
+              className="hidden sm:inline-flex relative h-9 px-3.5 rounded-xl font-extrabold gap-2 shadow-md shadow-primary/25 cursor-pointer shrink-0"
             >
               <ShoppingBag className="size-4" />
-              <span className="hidden sm:inline">Cart</span>
+              <span>Cart</span>
               {cartItemCount > 0 && (
                 <span className="flex size-5 items-center justify-center rounded-full bg-white text-primary text-[11px] font-black shadow-sm">
                   {cartItemCount}
@@ -3650,7 +3701,7 @@ export function CustomerMenu() {
             )}
 
             {/* Mobile / Customer Light-Dark Theme Toggle */}
-            <ThemeToggle showLabel={false} className="h-9 w-9 p-0 rounded-xl" />
+            <ThemeToggle showLabel={false} className="h-8 w-8 sm:h-9 sm:w-9 p-0 rounded-xl shrink-0" />
           </div>
         </div>
       </header>
@@ -4173,6 +4224,7 @@ export function CustomerMenu() {
                   const itemsList = ord.items || []
                   const s = String(ord.status || '').toLowerCase().trim()
                   const isServed = s === 'served' || s === 'completed'
+                  const canAddOnLiveOrder = isLiveOrderAddonAvailable(ord, liveNow, liveWindowSeconds)
                   // Show only 4 steps until staff marks it served! "Served" step only appears when served.
                   const activeSteps = isServed ? LIFECYCLE_STEPS : LIFECYCLE_STEPS.slice(0, 4)
                   const currentActiveIndex = isServed
@@ -4233,7 +4285,7 @@ export function CustomerMenu() {
                               <Receipt className="size-3" />
                               <span>Bill</span>
                             </Button>
-                            {!isServed && (
+                            {canAddOnLiveOrder && (
                               <Button
                                 type="button"
                                 size="sm"
@@ -4330,7 +4382,7 @@ export function CustomerMenu() {
                           liveBatch={ord.liveBatch}
                           defaultWindowSeconds={liveWindowSeconds}
                           onAppendClick={
-                            !isServed
+                            canAddOnLiveOrder
                               ? () => {
                                   setIsAppendMode(true)
                                   setAppendTargetOrder(ord)
@@ -4965,7 +5017,7 @@ export function CustomerMenu() {
       )}
 
       {/* 5. MAIN CONTENT AREA */}
-      <main className="flex-1 max-w-5xl w-full mx-auto p-4 space-y-5 pb-28">
+      <main className="flex-1 max-w-5xl w-full mx-auto p-3 sm:p-4 space-y-4 sm:space-y-5 pb-28 min-w-0">
         {isExploreView ? (
           /* ── EXPLORE DISCOVERY VIEW (Restaurants + Popular Dishes — Zero Auto Cart) ── */
           <div className="space-y-6">
@@ -5355,8 +5407,8 @@ export function CustomerMenu() {
         )}
 
         {/* Search & Vegetarian Filter Row */}
-        <div className="flex items-center gap-2.5">
-          <div className="relative flex-1">
+        <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 sm:gap-2.5 w-full min-w-0">
+          <div className="relative flex-1 min-w-[180px]">
             <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 size-4 text-muted-foreground" />
             <Input
               value={searchQuery}
@@ -5455,7 +5507,7 @@ export function CustomerMenu() {
             </Button>
           </div>
         ) : (
-          <div className="sticky top-[64px] z-20 -mx-4 px-4 py-2.5 bg-background/90 backdrop-blur-xl border-b border-border/50 flex items-center gap-2 overflow-x-auto no-scrollbar">
+          <div className="sticky top-[64px] z-20 -mx-3 sm:-mx-4 px-3 sm:px-4 py-2.5 bg-background/90 backdrop-blur-xl border-b border-border/50 flex items-center gap-2 overflow-x-auto no-scrollbar">
             <button
               onClick={() => setSelectedCategory('all')}
               className={cn(
@@ -5570,7 +5622,7 @@ export function CustomerMenu() {
                             : 'hover:bg-card/90 hover:shadow-xl hover:border-primary/40 hover:-translate-y-0.5'
                         )}
                       >
-                        <div className="flex gap-4 items-start">
+                        <div className="flex gap-3 sm:gap-4 items-start min-w-0">
                           {/* Left: Info */}
                           <div className="flex-1 min-w-0 flex flex-col h-full justify-between space-y-1.5">
                             <div>
@@ -5660,7 +5712,7 @@ export function CustomerMenu() {
                           </div>
 
                           {/* Right: Dish Image / Add Button */}
-                          <div className="flex flex-col items-center justify-between shrink-0 w-28 gap-2">
+                          <div className="flex flex-col items-center justify-between shrink-0 w-24 sm:w-28 gap-2">
                             {/* Image container (tap to inspect dish details) */}
                             <button
                               type="button"
@@ -5670,7 +5722,7 @@ export function CustomerMenu() {
                                   restaurantName: activeRestaurant?.name,
                                 })
                               }
-                              className="relative size-24 sm:size-26 rounded-2xl overflow-hidden bg-muted/30 border border-border/80 shadow-xs group-hover:shadow-md transition-all cursor-pointer block"
+                              className="relative size-22 sm:size-26 rounded-2xl overflow-hidden bg-muted/30 border border-border/80 shadow-xs group-hover:shadow-md transition-all cursor-pointer block"
                               aria-label={`View details for ${item.name}`}
                             >
                               {item.image ? (
@@ -5890,7 +5942,7 @@ export function CustomerMenu() {
       {/* 6. CART DRAWER / SIDE SHEET */}
       {isCartOpen && (
         <div className="fixed inset-0 z-50 flex justify-end bg-black/60 backdrop-blur-xs animate-in fade-in">
-          <div className="relative w-full max-w-md bg-card border-l border-border h-full flex flex-col shadow-2xl animate-in slide-in-from-right duration-200">
+          <div className="relative w-full max-w-full sm:max-w-md bg-card border-l border-border h-full flex flex-col shadow-2xl animate-in slide-in-from-right duration-200 min-w-0">
             {/* Drawer Header */}
             <div className="p-4 border-b border-border flex items-center justify-between bg-muted/30">
               <div className="flex items-center gap-2">
@@ -6117,7 +6169,7 @@ export function CustomerMenu() {
                             All dine-in tables are currently occupied. Please wait or switch to Car Drive-In.
                           </p>
                         )}
-                        <div className="grid grid-cols-3 gap-1.5 max-h-44 overflow-y-auto pr-0.5">
+                        <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5 max-h-44 overflow-y-auto pr-0.5">
                           {diningTables.map((t) => {
                             const isOwnedByMe = isTableOwnedByCaller(t)
                             const isAvailable = isTableAvailableStatus(t.status) || isOwnedByMe
@@ -6648,9 +6700,11 @@ export function CustomerMenu() {
                         ) : isHardCapBlocked ? (
                           <span>Limit ₹{partyLimitVal} Exceeded (Reduce Cart)</span>
                         ) : isAppendMode && appendTargetOrder ? (
-                          <span className="flex items-center gap-2">
-                            <Plus className="size-4" />
-                            Attach to Live Order #{appendTargetOrder.orderNumber || appendTargetOrder.id} (₹{cartGrandTotal.toFixed(2)})
+                          <span className="flex items-center justify-center gap-2 min-w-0 w-full">
+                            <Plus className="size-4 shrink-0" />
+                            <span className="truncate">
+                              Attach to Live Order #{appendTargetOrder.orderNumber || appendTargetOrder.id} (₹{cartGrandTotal.toFixed(2)})
+                            </span>
                           </span>
                         ) : (
                           <span className="flex items-center gap-2">
@@ -6668,32 +6722,33 @@ export function CustomerMenu() {
         </div>
       )}
       {/* Floating Bottom Bar for Mobile / Table QR Customers */}
-      <div className="fixed bottom-3 inset-x-2.5 sm:hidden z-40 flex items-center gap-1.5 max-w-md mx-auto p-1.5 rounded-2xl bg-card/95 backdrop-blur-xl border border-border/80 shadow-2xl">
+      {!isExploreView && !isCartOpen && (
+      <div className="fixed bottom-3 left-1/2 -translate-x-1/2 w-[calc(100vw-20px)] max-w-md sm:hidden z-40 flex items-center gap-1.5 p-1.5 rounded-2xl bg-card/95 backdrop-blur-xl border border-border/80 shadow-2xl">
         {tableOrders.length > 0 && (
           <Button
             onClick={() => setShowBillModal(true)}
-            className="h-11 px-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-xs shadow-md flex items-center justify-center gap-1 shrink-0 cursor-pointer"
+            className="h-10 px-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-[11px] shadow-md flex items-center justify-center gap-1 shrink-0 cursor-pointer"
           >
-            <Receipt className="size-4 shrink-0" />
-            <span>Bill & Tip</span>
+            <Receipt className="size-3.5 shrink-0" />
+            <span>Bill</span>
           </Button>
         )}
 
         {/* Floating Review & 10% Discount */}
-        <Link href={`/customer/feedback?table=${encodeURIComponent(tableNumber || '1')}`}>
+        <Link href={`/customer/feedback?table=${encodeURIComponent(tableNumber || '1')}`} className="shrink-0">
           <Button
-            className="size-11 rounded-xl bg-gradient-to-tr from-amber-500 to-orange-500 text-white font-extrabold text-xs shadow-md flex items-center justify-center p-0 shrink-0 cursor-pointer"
+            className="size-10 rounded-xl bg-gradient-to-tr from-amber-500 to-orange-500 text-white font-extrabold text-xs shadow-md flex items-center justify-center p-0 shrink-0 cursor-pointer"
             title="Review & Claim 10% Off"
           >
-            <Star className="size-4.5 fill-white" />
+            <Star className="size-4 fill-white" />
           </Button>
         </Link>
 
         <Button
           onClick={() => setShowOrdersModal(true)}
-          className="flex-1 min-w-0 h-11 px-2 rounded-xl bg-muted/60 hover:bg-muted border border-primary/30 text-primary hover:text-primary font-bold text-xs shadow-xs flex items-center justify-center gap-1.5 cursor-pointer truncate"
+          className="flex-1 min-w-0 h-10 px-2 rounded-xl bg-muted/60 hover:bg-muted border border-primary/30 text-primary hover:text-primary font-bold text-[11px] shadow-xs flex items-center justify-center gap-1 cursor-pointer"
         >
-          <Clock className="size-4 text-primary shrink-0" />
+          <Clock className="size-3.5 text-primary shrink-0" />
           <span className="truncate">Orders</span>
           {tableOrders.length > 0 && (
             <Badge className="bg-primary text-primary-foreground text-[10px] px-1.5 h-4 font-black shrink-0">
@@ -6705,17 +6760,22 @@ export function CustomerMenu() {
         <Button
           onClick={() => setIsCartOpen(true)}
           className={cn(
-            'flex-1 min-w-0 h-11 px-2 rounded-xl font-extrabold text-xs shadow-md flex items-center justify-center gap-1.5 cursor-pointer truncate transition-all',
+            'flex-[1.2] min-w-0 h-10 px-2.5 rounded-xl font-extrabold text-xs shadow-md flex items-center justify-center gap-1 cursor-pointer transition-all',
             cartItemCount > 0
               ? 'bg-primary text-primary-foreground shadow-primary/30'
               : 'bg-muted text-muted-foreground hover:text-foreground'
           )}
         >
-          <ShoppingBag className="size-4 shrink-0" />
+          <ShoppingBag className="size-3.5 shrink-0" />
           <span className="truncate">Cart ({cartItemCount})</span>
-          {cartItemCount > 0 && <span className="font-mono font-bold shrink-0 hidden xs:inline">· ₹{cartGrandTotal.toFixed(0)}</span>}
+          {cartItemCount > 0 && (
+            <span className="font-mono font-bold shrink-0 hidden min-[380px]:inline">
+              · ₹{cartGrandTotal.toFixed(0)}
+            </span>
+          )}
         </Button>
       </div>
+      )}
 
       {/* 7. DIGITAL BILL & POST-SERVICE TIPPING MODAL */}
       <CustomerBillModal

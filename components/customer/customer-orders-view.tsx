@@ -31,6 +31,7 @@ import { cn } from '@/lib/utils'
 import { LiveBatchAddonBanner } from '@/components/orders/LiveBatchAddonBanner'
 import {
   OrderLiveTimingStrip,
+  isLiveOrderAddonAvailable,
   useLiveTimerTick,
   type OrderLiveBatchInfo,
 } from '@/components/orders/order-live-timing-strip'
@@ -779,19 +780,6 @@ export function CustomerOrdersView({ hideHeader = false }: CustomerOrdersViewPro
                 </div>
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
                   {activeTrackerOrders.length > 0 && (
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      onClick={() => openBillForOrder(activeTrackerOrders[0])}
-                      className="h-8.5 px-3.5 rounded-full font-extrabold text-xs gap-1.5 border-[#24963F]/40 bg-[#24963F]/10 text-[#24963F] dark:text-emerald-400 hover:bg-[#24963F] hover:text-white transition-all cursor-pointer"
-                      title="Generate bill, tip waiter, or pay online"
-                    >
-                      <Receipt className="size-3.5" />
-                      <span>Bill &amp; Tip</span>
-                    </Button>
-                  )}
-                  {activeTrackerOrders.length > 0 && (
                     <Badge
                       variant="outline"
                       className="shrink-0 whitespace-nowrap rounded-full border-[#24963F]/30 bg-[#24963F]/10 px-3 py-1 font-mono text-[11px] font-bold text-[#24963F] dark:text-emerald-400"
@@ -875,6 +863,7 @@ export function CustomerOrdersView({ hideHeader = false }: CustomerOrdersViewPro
                     const visibleItems = itemsList.slice(0, 4)
                     const extraItemsCount = Math.max(0, itemsList.length - 4)
                     const orderTableParam = encodeURIComponent(order.tableNumber || '1')
+                    const canAddOnLiveOrder = isLiveOrderAddonAvailable(order, liveNowMs, windowSeconds)
 
                     return (
                       <div
@@ -994,7 +983,7 @@ export function CustomerOrdersView({ hideHeader = false }: CustomerOrdersViewPro
                             preparedAt={order.preparedAt}
                             liveBatch={order.liveBatch}
                             defaultWindowSeconds={windowSeconds}
-                            appendHref={!isServed ? `/menu?appendOrderId=${order.id}&table=${orderTableParam}` : undefined}
+                            appendHref={canAddOnLiveOrder ? `/menu?appendOrderId=${order.id}&table=${orderTableParam}` : undefined}
                           />
                         </div>
 
@@ -1046,7 +1035,7 @@ export function CustomerOrdersView({ hideHeader = false }: CustomerOrdersViewPro
                               <Receipt className="size-3.5" />
                               <span>Bill &amp; Pay</span>
                             </Button>
-                            {!isServed && (
+                            {canAddOnLiveOrder && (
                               <Link href={`/menu?appendOrderId=${order.id}&table=${orderTableParam}`}>
                                 <Button
                                   size="sm"
@@ -1231,7 +1220,7 @@ export function CustomerOrdersView({ hideHeader = false }: CustomerOrdersViewPro
               const paid = isOrderPaid(order)
               const statusLower = String(order.status || '').toLowerCase()
               const isCancelled = statusLower === 'cancelled' || statusLower === 'refunded'
-              const isActiveAppendable = !paid && ['pending', 'confirmed', 'accepted', 'preparing', 'cooking', 'ready'].includes(statusLower)
+              const isActiveAppendable = isLiveOrderAddonAvailable(order, liveNowMs, windowSeconds)
               const orderTableParam = encodeURIComponent(order.tableNumber || '1')
 
               return (

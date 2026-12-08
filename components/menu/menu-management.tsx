@@ -1492,7 +1492,7 @@ function ChefMenuView({ defaultRestaurantName }: { defaultRestaurantName?: strin
   )
 
   return (
-    <main className="flex flex-col gap-6 p-6">
+    <main className="flex flex-col gap-4 sm:gap-6 p-3 sm:p-6 min-w-0">
       {feedback && (
         <div
           role="alert"
@@ -1513,7 +1513,7 @@ function ChefMenuView({ defaultRestaurantName }: { defaultRestaurantName?: strin
       )}
 
       {/* Summary Stats */}
-      <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+      <div className="grid grid-cols-2 gap-3 sm:gap-4 sm:grid-cols-4">
         <Card className="border-border/60 shadow-sm">
           <CardContent className="p-4">
             <p className="text-xs text-muted-foreground">Total Dishes</p>
@@ -1544,8 +1544,8 @@ function ChefMenuView({ defaultRestaurantName }: { defaultRestaurantName?: strin
 
       {/* Chef Toolbar: Search + Availability Filter + Restaurant Badge (no Add/QR/Admin controls) */}
       <div className="flex items-center justify-between gap-3 flex-wrap">
-        <div className="flex items-center gap-2.5 flex-1 min-w-[240px] max-w-md">
-          <div className="relative flex-1">
+        <div className="flex items-center gap-2.5 flex-1 min-w-0 w-full sm:w-auto sm:max-w-md">
+          <div className="relative flex-1 min-w-0">
             <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 size-4 text-muted-foreground" />
             <Input
               value={search}
@@ -1556,18 +1556,18 @@ function ChefMenuView({ defaultRestaurantName }: { defaultRestaurantName?: strin
           </div>
         </div>
 
-        <div className="flex items-center gap-2.5 flex-wrap">
+        <div className="flex items-center gap-2 flex-wrap w-full sm:w-auto">
           {/* Availability Filter: All Dishes | Available | Out of Stock */}
           <div
             role="group"
             aria-label="Filter dishes by availability"
-            className="inline-flex items-center rounded-lg border border-border/70 bg-muted/40 p-0.5 gap-0.5"
+            className="inline-flex flex-wrap items-center rounded-lg border border-border/70 bg-muted/40 p-0.5 gap-0.5 max-w-full"
           >
             <button
               type="button"
               onClick={() => setAvailabilityFilter('all')}
               className={cn(
-                'h-8 px-3 rounded-md text-xs font-medium transition-colors cursor-pointer',
+                'h-8 px-2.5 sm:px-3 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap',
                 availabilityFilter === 'all'
                   ? 'bg-primary text-primary-foreground shadow-xs'
                   : 'text-muted-foreground hover:text-foreground'
@@ -1579,26 +1579,26 @@ function ChefMenuView({ defaultRestaurantName }: { defaultRestaurantName?: strin
               type="button"
               onClick={() => setAvailabilityFilter('available')}
               className={cn(
-                'inline-flex items-center gap-1.5 h-8 px-3 rounded-md text-xs font-medium transition-colors cursor-pointer',
+                'inline-flex items-center gap-1.5 h-8 px-2.5 sm:px-3 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap',
                 availabilityFilter === 'available'
                   ? 'bg-emerald-600 text-white shadow-xs'
                   : 'text-muted-foreground hover:text-foreground'
               )}
             >
-              <PackageCheck className="size-3.5" />
+              <PackageCheck className="size-3.5 shrink-0" />
               Available ({availableCount})
             </button>
             <button
               type="button"
               onClick={() => setAvailabilityFilter('out_of_stock')}
               className={cn(
-                'inline-flex items-center gap-1.5 h-8 px-3 rounded-md text-xs font-medium transition-colors cursor-pointer',
+                'inline-flex items-center gap-1.5 h-8 px-2.5 sm:px-3 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap',
                 availabilityFilter === 'out_of_stock'
                   ? 'bg-destructive text-white shadow-xs'
                   : 'text-muted-foreground hover:text-foreground'
               )}
             >
-              <PackageX className="size-3.5" />
+              <PackageX className="size-3.5 shrink-0" />
               Out of Stock ({outOfStockCount})
             </button>
           </div>
@@ -1606,21 +1606,21 @@ function ChefMenuView({ defaultRestaurantName }: { defaultRestaurantName?: strin
           {restaurantName && (
             <Badge
               variant="secondary"
-              className="h-9 px-3 text-xs font-semibold bg-primary/10 text-primary border border-primary/20 gap-1.5"
+              className="h-9 px-3 text-xs font-semibold bg-primary/10 text-primary border border-primary/20 gap-1.5 max-w-full"
             >
               <Store className="size-3.5 shrink-0" />
-              <span>{restaurantName}</span>
+              <span className="truncate">{restaurantName}</span>
             </Badge>
           )}
         </div>
       </div>
 
       {/* Category Tabs */}
-      <Tabs value={selectedCategory} onValueChange={setSelectedCategory}>
-        <TabsList className="flex-wrap h-auto gap-1.5 bg-transparent p-0">
+      <Tabs value={selectedCategory} onValueChange={setSelectedCategory} className="w-full">
+        <TabsList className="flex-wrap group-data-horizontal/tabs:h-auto h-auto! w-full justify-start gap-1.5 bg-transparent p-0">
           <TabsTrigger
             value="all"
-            className="rounded-lg data-active:bg-primary data-active:text-primary-foreground data-[state=active]:bg-primary data-[state=active]:text-primary-foreground text-xs h-8 px-3 cursor-pointer border border-border/50"
+            className="flex-none rounded-lg data-active:bg-primary data-active:text-primary-foreground data-[state=active]:bg-primary data-[state=active]:text-primary-foreground text-xs h-8 px-3 cursor-pointer border border-border/50"
           >
             All Categories
             <span className="ml-1.5 opacity-70">({items.length})</span>
@@ -1629,7 +1629,7 @@ function ChefMenuView({ defaultRestaurantName }: { defaultRestaurantName?: strin
             <TabsTrigger
               key={cat.id}
               value={cat.id}
-              className="rounded-lg data-active:bg-primary data-active:text-primary-foreground data-[state=active]:bg-primary data-[state=active]:text-primary-foreground text-xs h-8 px-3 cursor-pointer border border-border/50"
+              className="flex-none rounded-lg data-active:bg-primary data-active:text-primary-foreground data-[state=active]:bg-primary data-[state=active]:text-primary-foreground text-xs h-8 px-3 cursor-pointer border border-border/50"
             >
               {cat.name}
               <span className="ml-1.5 opacity-70">({categoryCounts.get(cat.id) || 0})</span>
@@ -3243,7 +3243,7 @@ function AdminMenuManagement() {
   }, [items, selectedCategory, selectedRestaurantFilter, search, restaurantNameById])
 
   return (
-    <main className="flex flex-col gap-6 p-6">
+    <main className="flex flex-col gap-4 sm:gap-6 p-3 sm:p-6 min-w-0">
       {/* Table QR Generator Modal */}
       <TableQRGenerator
         isOpen={qrGeneratorOpen}
@@ -3281,10 +3281,10 @@ function AdminMenuManagement() {
       )}
 
       {/* Summary stats from live PostgreSQL data */}
-      <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+      <div className="grid grid-cols-2 gap-3 sm:gap-4 sm:grid-cols-4">
         {summaryStats.map((s) => (
           <Card key={s.label} className="border-border/60 shadow-sm">
-            <CardContent className="p-4">
+            <CardContent className="p-3.5 sm:p-4">
               <p className="text-xs text-muted-foreground">{s.label}</p>
               <p className="text-2xl font-bold mt-0.5 text-foreground">{s.value}</p>
             </CardContent>
@@ -3293,15 +3293,15 @@ function AdminMenuManagement() {
       </div>
 
       {/* Toolbar */}
-      <div className="flex items-center justify-between gap-4 flex-wrap">
-        <div className="flex items-center gap-2 flex-1 min-w-[240px] max-w-xl">
-          <div className="relative flex-1">
-            <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 size-4 text-muted-foreground" />
+      <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+        <div className="flex items-center gap-2 w-full lg:flex-1 lg:max-w-xl min-w-0">
+          <div className="relative flex-1 min-w-0">
+            <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 size-4 text-muted-foreground pointer-events-none" />
             <Input
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Search menu items..."
-              className="pl-9 h-9 bg-background/50 text-sm"
+              className="pl-9 h-9 bg-background/50 text-sm w-full"
             />
           </div>
           {restaurants.length > 0 && (
@@ -3309,7 +3309,7 @@ function AdminMenuManagement() {
               value={selectedRestaurantFilter}
               onChange={(e) => setSelectedRestaurantFilter(e.target.value)}
               aria-label="Filter by restaurant"
-              className="h-9 rounded-md border border-input bg-background px-2.5 py-1 text-xs font-medium shadow-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring max-w-[180px]"
+              className="h-9 rounded-md border border-input bg-background px-2 sm:px-2.5 py-1 text-xs font-medium shadow-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring max-w-[140px] sm:max-w-[180px] shrink-0 truncate"
             >
               <option value="all">All Restaurants</option>
               {restaurants.map((r) => (
@@ -3321,24 +3321,26 @@ function AdminMenuManagement() {
           )}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 w-full lg:w-auto">
           {/* Table QR Generator Button */}
           <Button
+            type="button"
             variant="outline"
             size="sm"
             onClick={() => setQrGeneratorOpen(true)}
-            className="gap-1.5 h-9 text-xs font-semibold border-primary/40 text-primary hover:bg-primary/10 shadow-sm"
+            className="gap-1.5 h-8 sm:h-9 text-xs font-semibold border-primary/40 text-primary hover:bg-primary/10 shadow-sm cursor-pointer shrink-0"
           >
-            <QrCode className="size-4" />
+            <QrCode className="size-3.5 sm:size-4" />
             Table QR Codes
           </Button>
 
           {/* Customer Menu Link */}
           <Button
+            type="button"
             variant="ghost"
             size="sm"
             onClick={() => window.open('/menu?table=1', '_blank')}
-            className="gap-1.5 h-9 text-xs font-medium border border-border"
+            className="gap-1.5 h-8 sm:h-9 text-xs font-medium border border-border cursor-pointer shrink-0"
             title="Open Customer QR Menu in new tab"
           >
             <ExternalLink className="size-3.5" />
@@ -3347,44 +3349,47 @@ function AdminMenuManagement() {
 
           {/* Scan / Import Menu Button */}
           <Button
+            type="button"
             variant="outline"
             size="sm"
             onClick={() => setScanMenuOpen(true)}
-            className="gap-1.5 h-9 text-xs font-semibold border-orange-500/40 text-orange-600 dark:text-orange-400 hover:bg-orange-500/10 cursor-pointer shadow-sm"
+            className="gap-1.5 h-8 sm:h-9 text-xs font-semibold border-orange-500/40 text-orange-600 dark:text-orange-400 hover:bg-orange-500/10 cursor-pointer shadow-sm shrink-0"
           >
-            <ScanLine className="size-4" />
+            <ScanLine className="size-3.5 sm:size-4" />
             Scan Menu
           </Button>
 
           {/* Add Category Button */}
           <Button
+            type="button"
             variant="outline"
             size="sm"
             onClick={() => setAddCatOpen(true)}
-            className="gap-1.5 h-9 text-xs font-semibold cursor-pointer"
+            className="gap-1.5 h-8 sm:h-9 text-xs font-semibold cursor-pointer shrink-0"
           >
-            <FolderPlus className="size-4" />
+            <FolderPlus className="size-3.5 sm:size-4" />
             Add Category
           </Button>
 
           {/* Add Item Button */}
           <Button
+            type="button"
             size="sm"
             onClick={openAddModal}
-            className="gap-1.5 h-9 text-xs font-semibold cursor-pointer shadow-sm"
+            className="gap-1.5 h-8 sm:h-9 text-xs font-semibold cursor-pointer shadow-sm shrink-0"
           >
-            <Plus className="size-4" />
+            <Plus className="size-3.5 sm:size-4" />
             Add Item
           </Button>
         </div>
       </div>
 
       {/* Category tabs */}
-      <Tabs value={selectedCategory} onValueChange={setSelectedCategory}>
-        <TabsList className="flex-wrap h-auto gap-1.5 bg-transparent p-0">
+      <Tabs value={selectedCategory} onValueChange={setSelectedCategory} className="w-full">
+        <TabsList className="flex-wrap group-data-horizontal/tabs:h-auto h-auto! w-full justify-start gap-1.5 bg-transparent p-0">
           <TabsTrigger
             value="all"
-            className="rounded-lg data-active:bg-primary data-active:text-primary-foreground data-[state=active]:bg-primary data-[state=active]:text-primary-foreground text-xs h-8 px-3 cursor-pointer border border-border/50"
+            className="flex-none rounded-lg data-active:bg-primary data-active:text-primary-foreground data-[state=active]:bg-primary data-[state=active]:text-primary-foreground text-xs h-8 px-3 cursor-pointer border border-border/50"
           >
             All Items
             <span className="ml-1.5 opacity-70">({items.length})</span>
@@ -3397,7 +3402,7 @@ function AdminMenuManagement() {
               <TabsTrigger
                 key={cat.id}
                 value={cat.id}
-                className="rounded-lg data-[state=active]:bg-primary data-[state=active]:text-primary-foreground text-xs h-8 px-3 cursor-pointer border border-border/50"
+                className="flex-none rounded-lg data-active:bg-primary data-active:text-primary-foreground data-[state=active]:bg-primary data-[state=active]:text-primary-foreground text-xs h-8 px-3 cursor-pointer border border-border/50"
               >
                 {cat.name}
                 <span className="ml-1.5 opacity-70">({count})</span>
@@ -3460,7 +3465,7 @@ function AdminMenuManagement() {
               <div
                 key={item.id}
                 className={cn(
-                  'flex items-center gap-4 px-4 py-3 hover:bg-muted/30 transition-colors group',
+                  'flex items-center gap-2.5 sm:gap-4 px-3 sm:px-4 py-3 hover:bg-muted/30 transition-colors group',
                   !item.isAvailable && 'opacity-60 bg-muted/10'
                 )}
               >
@@ -3497,8 +3502,8 @@ function AdminMenuManagement() {
 
                 {/* Name, Tag, Description */}
                 <div className="flex-1 min-w-0">
-                  <div className="flex items-center gap-2">
-                    <span className="text-sm font-semibold truncate text-foreground">
+                  <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
+                    <span className="text-sm font-semibold truncate max-w-full text-foreground">
                       {item.name}
                     </span>
                     {item.isSpicy && (
@@ -3579,7 +3584,7 @@ function AdminMenuManagement() {
                 </Button>
 
                 {/* Actions (Recipe / Edit / Delete) */}
-                <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity shrink-0">
+                <div className="flex items-center gap-0.5 sm:gap-1 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100 transition-opacity shrink-0">
                   <Button
                     variant="ghost"
                     size="icon"

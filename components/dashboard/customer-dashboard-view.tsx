@@ -48,9 +48,9 @@ import {
   readCustomerClientCache,
   writeCustomerClientCache,
 } from '@/lib/utils'
-import { LiveBatchAddonBanner } from '@/components/orders/LiveBatchAddonBanner'
 import {
   OrderLiveTimingStrip,
+  isLiveOrderAddonAvailable,
   useLiveTimerTick,
   type OrderLiveBatchInfo,
 } from '@/components/orders/order-live-timing-strip'
@@ -1324,15 +1324,6 @@ export function CustomerDashboardView() {
         </section>
       )}
 
-      {/* ── 4. 20-Second Live Chef Preparation Add-on Banner ─────────────────── */}
-      {activeTableNumber && (
-        <LiveBatchAddonBanner
-          currentTableNumber={activeTableNumber}
-          customerName={customerName}
-          onOrderPlaced={fetchCustomerData}
-        />
-      )}
-
       {/* ── 5. Main Content Grid: Live Tracker (2/3) + Quick Services (1/3) ──── */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
         {/* Left Column: Live Orders Tracker + Chef's Picks */}
@@ -1361,19 +1352,6 @@ export function CustomerDashboardView() {
                   </div>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
-                  {activeOrders.length > 0 && (
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      onClick={() => openBillModalForOrder()}
-                      className="h-8.5 px-3.5 rounded-full font-extrabold text-xs gap-1.5 border-[#24963F]/40 bg-[#24963F]/10 text-[#24963F] dark:text-emerald-400 hover:bg-[#24963F] hover:text-white transition-all cursor-pointer"
-                      title="Generate bill, tip waiter, or pay online"
-                    >
-                      <Receipt className="size-3.5" />
-                      <span>Bill &amp; Tip</span>
-                    </Button>
-                  )}
                   {activeOrdersTotalCount > 0 && (
                     <Badge
                       variant="outline"
@@ -1445,6 +1423,7 @@ export function CustomerDashboardView() {
                     const visibleItems = itemsList.slice(0, 4)
                     const extraItemsCount = Math.max(0, itemsList.length - 4)
                     const orderTableParam = encodeURIComponent(order.tableNumber || '1')
+                    const canAddOnLiveOrder = isLiveOrderAddonAvailable(order, liveNowMs, windowSeconds)
 
                     return (
                       <div
@@ -1568,7 +1547,7 @@ export function CustomerDashboardView() {
                             preparedAt={order.preparedAt}
                             liveBatch={order.liveBatch}
                             defaultWindowSeconds={windowSeconds}
-                            appendHref={!isServed ? `/menu?appendOrderId=${order.id}&table=${orderTableParam}` : undefined}
+                            appendHref={canAddOnLiveOrder ? `/menu?appendOrderId=${order.id}&table=${orderTableParam}` : undefined}
                           />
                         </div>
 
@@ -1620,7 +1599,7 @@ export function CustomerDashboardView() {
                               <Receipt className="size-3.5" />
                               <span>Bill &amp; Pay</span>
                             </Button>
-                            {!isServed && (
+                            {canAddOnLiveOrder && (
                               <Link href={`/menu?appendOrderId=${order.id}&table=${orderTableParam}`}>
                                 <Button
                                   size="sm"

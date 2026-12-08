@@ -8,7 +8,12 @@ import { NextRequest, NextResponse } from 'next/server'
 import prisma from '@/lib/prisma'
 import { extractAuthContext } from '@/api/middleware/auth'
 import { successResponse, errorResponse } from '@/api/utils/responses'
-import { addAddonToBatch, startLiveBatch } from '@/lib/live-batch-manager'
+import {
+  addAddonToBatch,
+  buildLiveBatchOrderIndex,
+  getLiveBatchWindowSeconds,
+  startLiveBatch,
+} from '@/lib/live-batch-manager'
 import { invalidateKDSCache, invalidateLiveOrdersCache, registerActiveLiveOrder } from '@/lib/kds-utils'
 import { checkPermission } from '@/lib/rolesAndPermission'
 import { normalizePhoneForStorage } from '@/lib/phone'
@@ -137,23 +142,27 @@ export async function POST(request: NextRequest) {
       typeof val === 'string' &&
       /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(val.trim())
 
-    let targetOrder = null
+    let targetOrder: any = null
+    const orderInclude = {
+      bill: true,
+      kitchenTickets: { orderBy: { createdAt: 'desc' as const }, take: 1 },
+    }
     if (reqOrderId) {
       if (isUuid(reqOrderId)) {
         try {
           targetOrder = await prisma.order.findUnique({
             where: { id: reqOrderId },
-            include: { bill: true },
+            include: orderInclude,
           })
-        } catch (e) {}
+        } catch {}
       }
       if (!targetOrder) {
         try {
           targetOrder = await prisma.order.findFirst({
             where: { orderNumber: reqOrderId, deletedAt: null },
-            include: { bill: true },
+            include: orderInclude,
           })
-        } catch (e) {}
+        } catch {}
       }
     } else {
       targetOrder = await prisma.order.findFirst({
@@ -162,8 +171,81 @@ export async function POST(request: NextRequest) {
           status: { in: ['pending', 'accepted', 'preparing', 'ready', 'served'] },
         },
         orderBy: { createdAt: 'desc' },
-        include: { bill: true },
+        include: orderInclude,
       })
+    }
+
+    // Strict server-side check: block live add-on once the order's add-on timer expires or order is ready/served/paid
+    if (targetOrder && !canBypass) {
+      const targetPayStatus = String(targetOrder.paymentStatus || '').toLowerCase().trim()
+      if (targetPayStatus === 'paid') {
+        return NextResponse.json(
+          {
+            success: false,
+            code: 'ORDER_ALREADY_PAID',
+            message: 'This order has already been paid. Please place a new order instead.',
+          },
+          { status: 409 }
+        )
+      }
+
+      const targetStatus = String(targetOrder.status || '').toLowerCase().trim()
+      if (['ready', 'served', 'completed', 'cancelled', 'refunded'].includes(targetStatus)) {
+        return NextResponse.json(
+          {
+            success: false,
+            code: 'ADDON_WINDOW_LOCKED',
+            message: 'This order is already prepared or completed. Please place a new order instead.',
+          },
+          { status: 409 }
+        )
+      }
+
+      if (targetStatus === 'preparing' || targetStatus === 'cooking') {
+        const nowMs = Date.now()
+        const { byOrderKey } = buildLiveBatchOrderIndex()
+        const matchedBatch =
+          byOrderKey.get(targetOrder.id) ||
+          byOrderKey.get(targetOrder.orderNumber) ||
+          null
+
+        if (matchedBatch) {
+          if (
+            matchedBatch.status !== 'PREPARING_LOCK_WINDOW' ||
+            nowMs >= matchedBatch.timerExpiresAt
+          ) {
+            return NextResponse.json(
+              {
+                success: false,
+                code: 'ADDON_WINDOW_LOCKED',
+                message: 'The live add-on window has expired and this order is locked in the kitchen. Please place a new order instead.',
+              },
+              { status: 409 }
+            )
+          }
+        } else {
+          const windowSeconds = await getLiveBatchWindowSeconds(
+            targetOrder.restaurantId || restaurantId
+          )
+          const latestTicket = targetOrder.kitchenTickets?.[0]
+          const orderMeta = (targetOrder.metadata as Record<string, any>) || {}
+          const rawStart =
+            latestTicket?.startedAt ||
+            (orderMeta.cookingStartedAt ? new Date(orderMeta.cookingStartedAt) : null) ||
+            targetOrder.updatedAt
+          const startMs = rawStart ? new Date(rawStart).getTime() : NaN
+          if (!Number.isFinite(startMs) || nowMs >= startMs + windowSeconds * 1000) {
+            return NextResponse.json(
+              {
+                success: false,
+                code: 'ADDON_WINDOW_LOCKED',
+                message: `The ${windowSeconds}s live add-on window has expired and this order is locked in the kitchen. Please place a new order instead.`,
+              },
+              { status: 409 }
+            )
+          }
+        }
+      }
     }
 
     const targetBill = await prisma.bill.findFirst({

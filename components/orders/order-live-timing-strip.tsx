@@ -21,6 +21,52 @@ export interface OrderTimingLike {
   liveBatch?: OrderLiveBatchInfo | null
 }
 
+export interface LiveAddonEligibilityInput {
+  status: string
+  cookingStartedAt?: string | null
+  liveBatch?: OrderLiveBatchInfo | null
+  paymentStatus?: string | null
+}
+
+/**
+ * Single source of truth for whether "Add on Live Order" is permitted:
+ * - Queued orders (pending / accepted / confirmed) are open before cooking starts.
+ * - Cooking / preparing orders are open ONLY while the live batch window is active.
+ * - Ready, served, completed, cancelled, refunded, or paid orders are closed.
+ */
+export function isLiveOrderAddonAvailable(
+  order: LiveAddonEligibilityInput,
+  nowMs: number,
+  defaultWindowSeconds = 20
+): boolean {
+  const pay = String(order.paymentStatus || '').toLowerCase().trim()
+  if (pay === 'paid') return false
+
+  const st = String(order.status || '').toLowerCase().trim()
+  if (['pending', 'accepted', 'confirmed'].includes(st)) {
+    return true
+  }
+
+  if (st === 'preparing' || st === 'cooking') {
+    const fallbackWindowMs = Math.max(5, Number(defaultWindowSeconds) || 20) * 1000
+    if (order.liveBatch) {
+      return (
+        order.liveBatch.status === 'PREPARING_LOCK_WINDOW' &&
+        nowMs < order.liveBatch.timerExpiresAt
+      )
+    }
+    if (order.cookingStartedAt) {
+      const startMs = new Date(order.cookingStartedAt).getTime()
+      if (Number.isFinite(startMs)) {
+        return nowMs < startMs + fallbackWindowMs
+      }
+    }
+    return false
+  }
+
+  return false
+}
+
 /**
  * Shared single-timer hook for order lists.
  * Runs at 250ms while a live add-on window is open, 1000ms while cooking,
@@ -33,6 +79,7 @@ export function useLiveTimerTick(
 ): number {
   const [now, setNow] = useState<number>(() => Date.now())
   const fallbackWindowMs = Math.max(5, defaultWindowSeconds) * 1000
+  const currentServerNow = Date.now() + serverDelta
 
   const hasCookingOrder = orders.some((o) => {
     const st = String(o.status || '').toLowerCase()
@@ -42,10 +89,15 @@ export function useLiveTimerTick(
   const hasOpenWindow = orders.some((o) => {
     const st = String(o.status || '').toLowerCase()
     if (st !== 'preparing' && st !== 'cooking') return false
-    if (o.liveBatch?.status === 'PREPARING_LOCK_WINDOW') return true
+    if (o.liveBatch) {
+      return (
+        o.liveBatch.status === 'PREPARING_LOCK_WINDOW' &&
+        currentServerNow < o.liveBatch.timerExpiresAt
+      )
+    }
     if (o.cookingStartedAt) {
       const startMs = new Date(o.cookingStartedAt).getTime()
-      if (Number.isFinite(startMs) && Date.now() + serverDelta < startMs + fallbackWindowMs) {
+      if (Number.isFinite(startMs) && currentServerNow < startMs + fallbackWindowMs) {
         return true
       }
     }
@@ -153,10 +205,11 @@ export const OrderLiveTimingStrip = React.memo(function OrderLiveTimingStrip({
 
   // 3. Actively Cooking / Preparing — show BOTH 20s Grace Window Timer & Prep Countdown
   if (statusLower === 'preparing' || statusLower === 'cooking') {
-    const cookStartMs = cookingStartedAt
-      ? new Date(cookingStartedAt).getTime()
+    const parsedCookStartMs = cookingStartedAt ? new Date(cookingStartedAt).getTime() : NaN
+    const hasExplicitStart = Number.isFinite(parsedCookStartMs) || Boolean(liveBatch?.startedAt)
+    const safeStartMs = Number.isFinite(parsedCookStartMs)
+      ? parsedCookStartMs
       : liveBatch?.startedAt || nowMs
-    const safeStartMs = Number.isFinite(cookStartMs) ? cookStartMs : nowMs
 
     const elapsedSec = Math.max(0, Math.floor((nowMs - safeStartMs) / 1000))
     const targetEndMs = estimatedCompletionTime
@@ -174,10 +227,11 @@ export const OrderLiveTimingStrip = React.memo(function OrderLiveTimingStrip({
         ? Math.max(1000, liveBatch.timerExpiresAt - liveBatch.startedAt)
         : fallbackWindowSec * 1000)
     const windowSec = Math.max(1, Math.round(batchDurationMs / 1000))
-    const batchExpiresAt = liveBatch?.timerExpiresAt || safeStartMs + batchDurationMs
-    const remainingWindowMs = Math.max(0, batchExpiresAt - nowMs)
+    const batchExpiresAt = liveBatch?.timerExpiresAt || (hasExplicitStart ? safeStartMs + batchDurationMs : 0)
+    const remainingWindowMs = hasExplicitStart ? Math.max(0, batchExpiresAt - nowMs) : 0
     const remainingWindowSec = Math.ceil(remainingWindowMs / 1000)
     const isWindowOpen =
+      hasExplicitStart &&
       remainingWindowMs > 0 &&
       (!liveBatch || liveBatch.status === 'PREPARING_LOCK_WINDOW')
     const windowProgress = Math.min(100, Math.max(0, (remainingWindowMs / batchDurationMs) * 100))

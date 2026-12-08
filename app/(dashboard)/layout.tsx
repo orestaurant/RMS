@@ -5,7 +5,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   return (
     <SidebarProvider>
       <AppSidebar />
-      <SidebarInset className="min-h-screen overflow-x-hidden">
+      <SidebarInset className="min-h-screen min-w-0 overflow-x-hidden">
         {children}
       </SidebarInset>
     </SidebarProvider>

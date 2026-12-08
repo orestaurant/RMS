@@ -161,13 +161,29 @@ const nextTransitionLabels: Record<'pending' | 'accepted' | 'cooking' | 'ready',
   ready: 'Mark Served',
 }
 
+// Shared AudioContext singleton to prevent browser AudioContext limit leaks
+let sharedAudioCtx: AudioContext | null = null
+
+function getAudioContext(): AudioContext | null {
+  if (typeof window === 'undefined') return null
+  const AudioContextClass =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+  if (!AudioContextClass) return null
+  if (!sharedAudioCtx || sharedAudioCtx.state === 'closed') {
+    sharedAudioCtx = new AudioContextClass()
+  }
+  if (sharedAudioCtx.state === 'suspended') {
+    sharedAudioCtx.resume().catch(() => {})
+  }
+  return sharedAudioCtx
+}
+
 // Kitchen lock notification sound (Web Audio API)
 function playLockChime() {
-  if (typeof window === 'undefined') return
   try {
-    const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext
-    if (!AudioContextClass) return
-    const ctx = new AudioContextClass()
+    const ctx = getAudioContext()
+    if (!ctx) return
 
     const now = ctx.currentTime
     const osc = ctx.createOscillator()
@@ -186,18 +202,16 @@ function playLockChime() {
 
     osc.start(now)
     osc.stop(now + 0.5)
-  } catch (e) {
+  } catch {
     // Audio context may be restricted by autoplay policy
   }
 }
 
 // Kitchen sound synthesizer (Web Audio API)
 function playKitchenChime() {
-  if (typeof window === 'undefined') return
   try {
-    const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext
-    if (!AudioContextClass) return
-    const ctx = new AudioContextClass()
+    const ctx = getAudioContext()
+    if (!ctx) return
 
     const now = ctx.currentTime
     const osc1 = ctx.createOscillator()
@@ -222,18 +236,16 @@ function playKitchenChime() {
     osc2.start(now + 0.15)
     osc1.stop(now + 0.6)
     osc2.stop(now + 0.6)
-  } catch (e) {
+  } catch {
     // Audio context may be restricted by autoplay policy
   }
 }
 
 // Order Prepared notification chime (Pleasant ascending chime C5 -> E5 -> G5 -> C6)
 function playOrderPreparedChime() {
-  if (typeof window === 'undefined') return
   try {
-    const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext
-    if (!AudioContextClass) return
-    const ctx = new AudioContextClass()
+    const ctx = getAudioContext()
+    if (!ctx) return
 
     const now = ctx.currentTime
     const osc = ctx.createOscillator()
@@ -253,19 +265,27 @@ function playOrderPreparedChime() {
 
     osc.start(now)
     osc.stop(now + 0.7)
-  } catch (e) {
+  } catch {
     // Audio context may be restricted by autoplay policy
   }
 }
 
 // Live ticking Order Timer
-function OrderTimer({ startTime, priority }: { startTime: string; priority: PriorityLevel }) {
-  const [now, setNow] = useState<number>(Date.now())
+const OrderTimer = React.memo(function OrderTimer({
+  startTime,
+  priority,
+}: {
+  startTime: string
+  priority: PriorityLevel
+}) {
+  const [now, setNow] = useState<number>(() => Date.now())
 
   useEffect(() => {
+    const parsed = new Date(startTime).getTime()
+    if (!isNaN(parsed) && Date.now() - parsed >= 7200_000) return
     const id = setInterval(() => setNow(Date.now()), 1000)
     return () => clearInterval(id)
-  }, [])
+  }, [startTime])
 
   // Safely parse start date
   const parsedDate = new Date(startTime).getTime()
@@ -300,6 +320,27 @@ function OrderTimer({ startTime, priority }: { startTime: string; priority: Prio
       {isOverdue && <AlertTriangle className="size-3 text-destructive shrink-0" />}
     </div>
   )
+})
+
+const PRIORITY_STYLES: Record<PriorityLevel, { ring: string; badge: string; dot: string; label: string }> = {
+  normal: {
+    ring: 'ring-border/60',
+    badge: 'border-border bg-muted/40 text-muted-foreground',
+    dot: 'bg-muted-foreground/50',
+    label: 'Normal',
+  },
+  high: {
+    ring: 'ring-warning/50 border-warning/30',
+    badge: 'border-warning/40 bg-warning/10 text-warning',
+    dot: 'bg-warning',
+    label: 'High',
+  },
+  urgent: {
+    ring: 'ring-destructive/60 border-destructive/40 bg-destructive/[0.02]',
+    badge: 'border-destructive/40 bg-destructive/15 text-destructive',
+    dot: 'bg-destructive animate-ping',
+    label: 'Urgent',
+  },
 }
 
 const KitchenOrderCard = React.memo(function KitchenOrderCard({
@@ -344,34 +385,13 @@ const KitchenOrderCard = React.memo(function KitchenOrderCard({
     return null
   }, [ticketCuisines, cuisineBatches])
 
-  const priorityStyles: Record<PriorityLevel, { ring: string; badge: string; dot: string; label: string }> = {
-    normal: {
-      ring: 'ring-border/60',
-      badge: 'border-border bg-muted/40 text-muted-foreground',
-      dot: 'bg-muted-foreground/50',
-      label: 'Normal',
-    },
-    high: {
-      ring: 'ring-warning/50 border-warning/30',
-      badge: 'border-warning/40 bg-warning/10 text-warning',
-      dot: 'bg-warning',
-      label: 'High',
-    },
-    urgent: {
-      ring: 'ring-destructive/60 border-destructive/40 bg-destructive/[0.02]',
-      badge: 'border-destructive/40 bg-destructive/15 text-destructive',
-      dot: 'bg-destructive animate-ping',
-      label: 'Urgent',
-    },
-  }
-
-  const pConfig = priorityStyles[ticket.priority] || priorityStyles.normal
+  const pConfig = PRIORITY_STYLES[ticket.priority] || PRIORITY_STYLES.normal
   const allItemsCompleted = ticket.items.length > 0 && ticket.items.every((i) => i.completed)
 
   return (
     <div
       className={cn(
-        'flex flex-col rounded-2xl border bg-card p-4 sm:p-5 gap-3.5 ring-1 ring-inset shadow-sm hover:shadow-md transition-all relative overflow-hidden min-w-[280px]',
+        'flex flex-col rounded-2xl border bg-card p-4 sm:p-5 gap-3.5 ring-1 ring-inset shadow-sm hover:shadow-md transition-all relative overflow-hidden min-w-0',
         pConfig.ring
       )}
     >
@@ -738,17 +758,47 @@ export function KitchenDisplay() {
   const [stations, setStations] = useState<string[]>(['All', 'Grill & Tandoor', 'Main Kitchen', 'Beverages / Bar', 'Desserts'])
   const [activeStation, setActiveStation] = useState<string>('All')
   const [viewMode, setViewMode] = useState<'vertical' | 'batch'>('vertical')
+  const [statusFilter, setStatusFilter] = useState<'all' | 'pending' | 'accepted' | 'cooking' | 'ready'>('all')
   const [upcomingFilter, setUpcomingFilter] = useState<'all' | 'pending' | 'accepted'>('all')
   const [showReadySection, setShowReadySection] = useState<boolean>(true)
   const [search, setSearch] = useState('')
   const [soundEnabled, setSoundEnabled] = useState(true)
   const [loading, setLoading] = useState(true)
+  const [isRefreshing, setIsRefreshing] = useState(false)
+
+  const scrollContainerRef = useRef<HTMLDivElement>(null)
+  const soundEnabledRef = useRef(soundEnabled)
+  soundEnabledRef.current = soundEnabled
+  const ticketsRef = useRef(tickets)
+  ticketsRef.current = tickets
+  const isFetchingTicketsRef = useRef(false)
+  const isFetchingBatchesRef = useRef(false)
+  const pendingTimeoutsRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set())
+
+  const scheduleTimeout = useCallback((fn: () => void, ms: number) => {
+    const id = setTimeout(() => {
+      pendingTimeoutsRef.current.delete(id)
+      fn()
+    }, ms)
+    pendingTimeoutsRef.current.add(id)
+    return id
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      for (const id of pendingTimeoutsRef.current) {
+        clearTimeout(id)
+      }
+      pendingTimeoutsRef.current.clear()
+    }
+  }, [])
 
   useEffect(() => {
     if (typeof window === 'undefined') return
     const applyOrderLink = (orderKey?: string | null) => {
       if (!orderKey) return
       setActiveStation('All')
+      setStatusFilter('all')
       setUpcomingFilter('all')
       setSearch(orderKey.replace(/^#/, ''))
     }
@@ -771,6 +821,8 @@ export function KitchenDisplay() {
 
   // Fetch live tickets from backend API
   const fetchTickets = useCallback(async (isInitial = false) => {
+    if (isFetchingTicketsRef.current && !isInitial) return
+    isFetchingTicketsRef.current = true
     try {
       if (isInitial) setLoading(true)
       const res = await fetch(`/api/kds/tickets?station=${encodeURIComponent(activeStation)}`, {
@@ -837,7 +889,7 @@ export function KitchenDisplay() {
         const alertCount = isChef
           ? reconciledTickets.filter((t) => t.status === 'accepted').length
           : reconciledTickets.filter((t) => t.status === 'pending').length
-        if (!isInitial && alertCount > prevIncomingCountRef.current && soundEnabled) {
+        if (!isInitial && alertCount > prevIncomingCountRef.current && soundEnabledRef.current) {
           playKitchenChime()
         }
         prevIncomingCountRef.current = alertCount
@@ -846,13 +898,18 @@ export function KitchenDisplay() {
     } catch (err) {
       console.error('Failed to sync KDS tickets:', err)
     } finally {
+      isFetchingTicketsRef.current = false
       if (isInitial) setLoading(false)
     }
-  }, [activeStation, soundEnabled, isChef])
+  }, [activeStation, isChef])
 
   // Active cuisine batch timers state (synced with Admin-configured window)
   const [cuisineBatches, setCuisineBatches] = useState<Record<string, CuisineBatch>>({})
   const [serverBatches, setServerBatches] = useState<LiveBatch[]>([])
+  const cuisineBatchesRef = useRef(cuisineBatches)
+  cuisineBatchesRef.current = cuisineBatches
+  const serverBatchesRef = useRef(serverBatches)
+  serverBatchesRef.current = serverBatches
   const [configuredWindowSeconds, setConfiguredWindowSeconds] = useState<number>(20)
   const [savingWindowSec, setSavingWindowSec] = useState<boolean>(false)
   const [serverTimeDelta, setServerTimeDelta] = useState<number>(0)
@@ -879,6 +936,8 @@ export function KitchenDisplay() {
 
   // Fetch server synchronized live batches
   const fetchServerBatches = useCallback(async () => {
+    if (isFetchingBatchesRef.current) return
+    isFetchingBatchesRef.current = true
     try {
       const res = await fetch('/api/kds/batches', { cache: 'no-store' })
       if (!res.ok) return
@@ -897,7 +956,7 @@ export function KitchenDisplay() {
           const prevQty = lastQuantityMap.current[b.id]
           if (prevQty !== undefined && b.totalQuantity > prevQty) {
             newPulsing.push(b.id)
-            if (soundEnabled) {
+            if (soundEnabledRef.current) {
               playLockChime()
             }
           }
@@ -906,17 +965,19 @@ export function KitchenDisplay() {
 
         if (newPulsing.length > 0) {
           setPulsingBatchIds((curr) => Array.from(new Set([...curr, ...newPulsing])))
-          setTimeout(() => {
+          scheduleTimeout(() => {
             setPulsingBatchIds((curr) => curr.filter((id) => !newPulsing.includes(id)))
           }, 3500)
         }
 
         setServerBatches(data.batches)
       }
-    } catch (e) {
+    } catch {
       // background polling error suppression
+    } finally {
+      isFetchingBatchesRef.current = false
     }
-  }, [soundEnabled])
+  }, [scheduleTimeout])
 
   // Admin Quick-Adjust handler for Live Add-on Batch Timer
   const handleQuickAdjustWindow = useCallback(
@@ -964,11 +1025,22 @@ export function KitchenDisplay() {
     [configuredWindowSeconds, savingWindowSec, fetchServerBatches]
   )
 
-  // Poll server batches every 2.5s for real-time live sync
+  // Poll server batches every 2.5s for real-time live sync (paused when tab is hidden)
   useEffect(() => {
     fetchServerBatches()
-    const timer = setInterval(fetchServerBatches, 2500)
-    return () => clearInterval(timer)
+    const timer = setInterval(() => {
+      if (typeof document === 'undefined' || !document.hidden) {
+        fetchServerBatches()
+      }
+    }, 2500)
+    const onVisibility = () => {
+      if (!document.hidden) fetchServerBatches()
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      clearInterval(timer)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
   }, [fetchServerBatches])
 
   // Order Prepared Notification State (Sound + Toast + WhatsApp/SMS Dispatch)
@@ -984,6 +1056,7 @@ export function KitchenDisplay() {
   useEffect(() => {
     const timer = setInterval(() => {
       setCuisineBatches((prev) => {
+        if (Object.keys(prev).length === 0) return prev
         const now = Date.now()
         let hasChanges = false
         const nextBatches = { ...prev }
@@ -999,7 +1072,7 @@ export function KitchenDisplay() {
                   remainingSeconds: 0,
                   isLocked: true,
                 }
-                if (soundEnabled) {
+                if (soundEnabledRef.current) {
                   playLockChime()
                 }
               } else {
@@ -1017,28 +1090,37 @@ export function KitchenDisplay() {
     }, 1000)
 
     return () => clearInterval(timer)
-  }, [soundEnabled])
+  }, [])
 
-  // Initial load and periodic polling every 5 seconds for real-time dynamic sync
+  // Initial load and periodic polling every 5 seconds for real-time dynamic sync (paused when tab is hidden)
   useEffect(() => {
     fetchTickets(true)
     const interval = setInterval(() => {
-      fetchTickets(false)
+      if (typeof document === 'undefined' || !document.hidden) {
+        fetchTickets(false)
+      }
     }, 5000)
-    return () => clearInterval(interval)
+    const onVisibility = () => {
+      if (!document.hidden) fetchTickets(false)
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      clearInterval(interval)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
   }, [fetchTickets])
 
   // Reset or manual unlock of cuisine batch
-  const handleResetCuisineBatch = (cuisine: string) => {
+  const handleResetCuisineBatch = useCallback((cuisine: string) => {
     setCuisineBatches((prev) => {
       const copy = { ...prev }
       delete copy[cuisine]
       return copy
     })
-  }
+  }, [])
 
   // Mark server synchronized batch as Ready (Executing fair FIFO distribution)
-  const handleMarkBatchReady = async (batchId: string) => {
+  const handleMarkBatchReady = useCallback(async (batchId: string) => {
     try {
       const res = await fetch('/api/kds/batches', {
         method: 'POST',
@@ -1047,7 +1129,7 @@ export function KitchenDisplay() {
       })
       const data = await res.json()
       if (data.success) {
-        if (soundEnabled) {
+        if (soundEnabledRef.current) {
           playOrderPreparedChime()
         }
         if (data.distributions && data.distributions.length > 0) {
@@ -1062,25 +1144,11 @@ export function KitchenDisplay() {
     } catch (e) {
       console.warn('Failed to mark batch ready:', e)
     }
-  }
-
-  // Quick add queued order to existing active batch
-  const handleQuickAddBatch = (ticketId: string, cuisine: string) => {
-    const batch = cuisineBatches[cuisine]
-    if (batch && batch.isLocked) {
-      setBatchLockAlert({
-        open: true,
-        cuisine,
-        message: `The ${configuredWindowSeconds}-second selection timer for ${cuisine} has expired. Chef cannot add more ${cuisine} orders to this preparation batch.`,
-      })
-      return
-    }
-    handleAdvance(ticketId, 'cooking')
-  }
+  }, [fetchTickets, fetchServerBatches])
 
   // Optimistic status advance with backend persistence & 20s cuisine batch timer logic
-  const handleAdvance = async (id: string, nextStatus: KanbanStatus) => {
-    const targetTicket = tickets.find((t) => t.id === id || t.fullId === id)
+  const handleAdvance = useCallback(async (id: string, nextStatus: KanbanStatus) => {
+    const targetTicket = ticketsRef.current.find((t) => t.id === id || t.fullId === id)
     if (!targetTicket) return
 
     // RBAC: Waiters can only accept orders or mark them served; Chefs cannot accept incoming orders
@@ -1157,7 +1225,7 @@ export function KitchenDisplay() {
     // When tickets are served or ready, clean up completed batches
     if (nextStatus === 'ready' || nextStatus === 'served') {
       if (nextStatus === 'ready') {
-        if (soundEnabled) {
+        if (soundEnabledRef.current) {
           playOrderPreparedChime()
         }
         const targetOrderNumber = targetTicket.orderNumber || targetTicket.fullId || targetTicket.id
@@ -1178,7 +1246,7 @@ export function KitchenDisplay() {
         })
 
         // Check if this ticket belongs to an active live batch and execute fair distribution
-        const matchingBatch = serverBatches.find((b) =>
+        const matchingBatch = serverBatchesRef.current.find((b) =>
           b.allocations.some(
             (a) =>
               a.orderNumber === targetOrderNumber ||
@@ -1190,7 +1258,7 @@ export function KitchenDisplay() {
         }
 
         // Auto-dismiss notification after 7 seconds
-        setTimeout(() => {
+        scheduleTimeout(() => {
           setOrderPreparedAlert((curr) => (curr?.orderNumber === targetOrderNumber ? null : curr))
         }, 7000)
 
@@ -1224,7 +1292,7 @@ export function KitchenDisplay() {
         const next = { ...prev }
         for (const [cuisine, batch] of Object.entries(next)) {
           if (batch.ticketIds.includes(targetTicket.id) || batch.ticketIds.includes(id)) {
-            const activeRemaining = tickets.filter(
+            const activeRemaining = ticketsRef.current.filter(
               (t) => (t.id !== id && t.fullId !== id) && batch.ticketIds.includes(t.id) && t.status === 'cooking'
             )
             if (activeRemaining.length === 0) {
@@ -1281,16 +1349,30 @@ export function KitchenDisplay() {
       })
 
       // Silently sync in background after a brief delay without racing
-      setTimeout(() => {
+      scheduleTimeout(() => {
         fetchTickets(false)
       }, 600)
     } catch (err) {
       console.error('Failed to update ticket status on server:', err)
     }
-  }
+  }, [isWaiter, isChef, activeStation, configuredWindowSeconds, fetchServerBatches, handleMarkBatchReady, scheduleTimeout, fetchTickets])
+
+  // Quick add queued order to existing active batch
+  const handleQuickAddBatch = useCallback((ticketId: string, cuisine: string) => {
+    const batch = cuisineBatchesRef.current[cuisine]
+    if (batch && batch.isLocked) {
+      setBatchLockAlert({
+        open: true,
+        cuisine,
+        message: `The ${configuredWindowSeconds}-second selection timer for ${cuisine} has expired. Chef cannot add more ${cuisine} orders to this preparation batch.`,
+      })
+      return
+    }
+    handleAdvance(ticketId, 'cooking')
+  }, [configuredWindowSeconds, handleAdvance])
 
   // Toggle individual item completion
-  const handleToggleItem = async (ticketId: string, itemId: string) => {
+  const handleToggleItem = useCallback(async (ticketId: string, itemId: string) => {
     setTickets((prev) =>
       prev.map((t) => {
         if (t.id !== ticketId) return t
@@ -1310,10 +1392,10 @@ export function KitchenDisplay() {
     } catch (err) {
       console.error('Failed to toggle item completion:', err)
     }
-  }
+  }, [])
 
   // Reprioritize ticket (Supervisor / Chef role per PRD)
-  const handleReprioritize = async (ticketId: string, priority: PriorityLevel) => {
+  const handleReprioritize = useCallback(async (ticketId: string, priority: PriorityLevel) => {
     setTickets((prev) =>
       prev.map((t) => (t.id === ticketId ? { ...t, priority } : t))
     )
@@ -1327,22 +1409,69 @@ export function KitchenDisplay() {
     } catch (err) {
       console.error('Failed to reprioritize ticket:', err)
     }
-  }
+  }, [])
+
+  // Clickable status pill handler (filters board & jumps to top)
+  const handleStatusPillClick = useCallback((colId: 'pending' | 'accepted' | 'cooking' | 'ready') => {
+    setViewMode('vertical')
+    setStatusFilter((prev) => {
+      const next = prev === colId ? 'all' : colId
+      if (next === 'pending' || next === 'accepted') {
+        setUpcomingFilter(next)
+      } else {
+        setUpcomingFilter('all')
+      }
+      if (next === 'ready') {
+        setShowReadySection(true)
+      }
+      return next
+    })
+    scrollContainerRef.current?.scrollTo({ top: 0, behavior: 'smooth' })
+  }, [])
+
+  const handleResetStatusFilter = useCallback(() => {
+    setViewMode('vertical')
+    setStatusFilter('all')
+    setUpcomingFilter('all')
+    scrollContainerRef.current?.scrollTo({ top: 0, behavior: 'smooth' })
+  }, [])
+
+  const handleManualRefresh = useCallback(async () => {
+    if (isRefreshing) return
+    setIsRefreshing(true)
+    try {
+      await Promise.all([fetchTickets(false), fetchServerBatches()])
+    } finally {
+      setIsRefreshing(false)
+    }
+  }, [isRefreshing, fetchTickets, fetchServerBatches])
+
+  // Single-pass status counts for top summary pills
+  const statusCounts = useMemo(() => {
+    const counts = { pending: 0, accepted: 0, cooking: 0, ready: 0 }
+    for (const t of tickets) {
+      if (t.status === 'pending' || t.status === 'accepted' || t.status === 'cooking' || t.status === 'ready') {
+        counts[t.status] += 1
+      }
+    }
+    return counts
+  }, [tickets])
 
   // Filtered tickets based on search & role (Chef only sees orders accepted by Waiter)
   const filteredTickets = useMemo(() => {
+    const normalizedSearch = search.trim().toLowerCase()
     return tickets.filter((t) => {
       if (isChef && t.status === 'pending') return false
+      if (!normalizedSearch) return true
 
-      const matchSearch =
-        search === '' ||
-        t.id.toLowerCase().includes(search.toLowerCase()) ||
-        String(t.tableNumber).toLowerCase().includes(search.toLowerCase()) ||
-        (t.waiter || '').toLowerCase().includes(search.toLowerCase()) ||
-        (t.customerName || '').toLowerCase().includes(search.toLowerCase()) ||
-        t.items.some((i) => i.name.toLowerCase().includes(search.toLowerCase()))
-
-      return matchSearch
+      return (
+        t.id.toLowerCase().includes(normalizedSearch) ||
+        (t.orderNumber || '').toLowerCase().includes(normalizedSearch) ||
+        String(t.tableNumber).toLowerCase().includes(normalizedSearch) ||
+        (t.waiter || '').toLowerCase().includes(normalizedSearch) ||
+        (t.customerName || '').toLowerCase().includes(normalizedSearch) ||
+        t.items.some((i) => i.name.toLowerCase().includes(normalizedSearch))
+      )
     })
   }, [tickets, search, isChef])
 
@@ -1356,6 +1485,16 @@ export function KitchenDisplay() {
     () => filteredTickets.filter((t) => t.status === 'pending' || t.status === 'accepted'),
     [filteredTickets]
   )
+
+  const { upcomingPendingCount, upcomingAcceptedCount } = useMemo(() => {
+    let pending = 0
+    let accepted = 0
+    for (const t of upcomingTickets) {
+      if (t.status === 'pending') pending += 1
+      else if (t.status === 'accepted') accepted += 1
+    }
+    return { upcomingPendingCount: pending, upcomingAcceptedCount: accepted }
+  }, [upcomingTickets])
 
   const filteredUpcomingTickets = useMemo(() => {
     if (!isChef && upcomingFilter === 'pending') return upcomingTickets.filter((t) => t.status === 'pending')
@@ -1418,61 +1557,74 @@ export function KitchenDisplay() {
     [activePreparedDishes]
   )
 
+  const showBeingPreparedSection = statusFilter === 'all' || statusFilter === 'cooking'
+  const showUpcomingSection = statusFilter === 'all' || statusFilter === 'pending' || statusFilter === 'accepted'
+  const showReadySectionBlock = statusFilter === 'ready' || (statusFilter === 'all' && readyTickets.length > 0)
+
   return (
-    <main className="flex h-[calc(100vh-56px)] flex-col gap-0 overflow-hidden bg-background">
+    <main className="flex h-[calc(100vh-56px)] flex-col gap-0 overflow-hidden bg-background w-full min-w-0">
       {/* ── Summary & Control Bar ──────────────────────────────── */}
-      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-border bg-card/60 backdrop-blur-md px-6 py-3 shrink-0">
+      <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-2.5 lg:gap-4 border-b border-border bg-card/60 backdrop-blur-md px-3 sm:px-6 py-2.5 sm:py-3 shrink-0 w-full min-w-0">
         {/* Status Count Pills */}
-        <div className="flex items-center gap-2 overflow-x-auto no-scrollbar">
+        <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 min-w-0">
           {columns
             .filter((col) => !(isChef && col.id === 'pending'))
             .map((col) => {
-            const count = tickets.filter((o) => o.status === col.id).length
-            return (
-              <button
-                key={col.id}
-                onClick={() => {
-                  if (col.id === 'cooking') {
-                    setViewMode('vertical')
-                  } else if (col.id === 'pending') {
-                    setViewMode('vertical')
-                    setUpcomingFilter((prev) => (prev === 'pending' ? 'all' : 'pending'))
-                  } else if (col.id === 'accepted') {
-                    setViewMode('vertical')
-                    setUpcomingFilter((prev) => (prev === 'accepted' ? 'all' : 'accepted'))
-                  } else if (col.id === 'ready') {
-                    setViewMode('vertical')
-                    setShowReadySection((prev) => !prev)
-                  }
-                }}
-                className={cn(
-                  'flex items-center gap-2 rounded-xl border px-3 py-1.5 transition-all cursor-pointer hover:opacity-85 text-left',
-                  col.badgeBg
-                )}
-                title={`Filter ${col.label}`}
-              >
-                <col.icon className={cn('size-4 shrink-0', col.color)} />
-                <span className="text-xs font-semibold">{col.label}</span>
-                <Badge
-                  variant="secondary"
-                  className={cn('text-xs font-bold h-5 min-w-5 px-1.5 rounded-md bg-background/80')}
+              const count = statusCounts[col.id]
+              const isActive = viewMode === 'vertical' && statusFilter === col.id
+              const hasActiveFilter = viewMode === 'vertical' && statusFilter !== 'all'
+              return (
+                <button
+                  key={col.id}
+                  type="button"
+                  aria-pressed={isActive}
+                  onClick={() => handleStatusPillClick(col.id)}
+                  className={cn(
+                    'flex items-center gap-1.5 sm:gap-2 rounded-xl border px-2.5 py-1 sm:px-3 sm:py-1.5 transition-all cursor-pointer text-left shrink-0 whitespace-nowrap select-none active:scale-[0.98]',
+                    col.badgeBg,
+                    isActive
+                      ? 'ring-2 ring-offset-1 ring-offset-background ring-current shadow-xs font-bold'
+                      : hasActiveFilter
+                      ? 'opacity-65 hover:opacity-100'
+                      : 'hover:opacity-90'
+                  )}
+                  title={isActive ? `Clear ${col.label} filter` : `Filter ${col.label}`}
                 >
-                  {count}
-                </Badge>
-              </button>
-            )
-          })}
+                  <col.icon className={cn('size-3.5 sm:size-4 shrink-0', col.color)} />
+                  <span className="text-xs font-semibold">{col.label}</span>
+                  <Badge
+                    variant="secondary"
+                    className="text-xs font-bold h-5 min-w-5 px-1.5 rounded-md bg-background/80"
+                  >
+                    {count}
+                  </Badge>
+                </button>
+              )
+            })}
+
+          {viewMode === 'vertical' && statusFilter !== 'all' && (
+            <button
+              type="button"
+              onClick={handleResetStatusFilter}
+              className="flex items-center gap-1 rounded-xl border border-border bg-muted/60 hover:bg-muted px-2.5 py-1 sm:py-1.5 text-xs font-semibold text-foreground transition-colors cursor-pointer shrink-0 whitespace-nowrap"
+              title="Show all kitchen stages"
+            >
+              <X className="size-3" />
+              <span>All</span>
+            </button>
+          )}
         </div>
 
         {/* Action Controls */}
-        <div className="flex items-center gap-2.5 ml-auto">
+        <div className="flex flex-wrap items-center gap-2 w-full lg:w-auto lg:ml-auto min-w-0">
           {/* Station Selector - Always Visible */}
-          <div className="flex items-center gap-1.5 bg-muted/40 border border-border rounded-lg px-2.5 py-1">
-            <span className="text-[11px] font-semibold text-muted-foreground hidden sm:inline">Station:</span>
+          <div className="flex items-center gap-1.5 bg-muted/40 border border-border rounded-lg px-2 sm:px-2.5 py-1 shrink-0 max-w-[130px] sm:max-w-none">
+            <span className="text-[11px] font-semibold text-muted-foreground hidden sm:inline shrink-0">Station:</span>
             <select
               value={activeStation}
               onChange={(e) => setActiveStation(e.target.value)}
-              className="h-6 text-xs bg-transparent border-0 font-semibold text-foreground focus:outline-none cursor-pointer"
+              aria-label="Filter by kitchen station"
+              className="h-6 w-full text-xs bg-transparent border-0 font-semibold text-foreground focus:outline-none cursor-pointer truncate"
             >
               {stations.map((s) => (
                 <option key={s} value={s} className="bg-card text-foreground">
@@ -1483,88 +1635,101 @@ export function KitchenDisplay() {
           </div>
 
           {/* Search */}
-          <div className="relative w-44 sm:w-56">
-            <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 size-3.5 text-muted-foreground" />
+          <div className="relative flex-1 min-w-[130px] sm:flex-none sm:w-52 md:w-56">
+            <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 size-3.5 text-muted-foreground pointer-events-none" />
             <Input
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Search order, table, dish..."
-              className="pl-8 h-8 text-xs bg-muted/40"
+              className="w-full pl-8 h-8 text-xs bg-muted/40"
             />
           </div>
 
-          {/* Batch Cooking View Toggle */}
-          <button
-            onClick={() => setViewMode((prev) => (prev === 'batch' ? 'vertical' : 'batch'))}
-            className={cn(
-              'flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-all cursor-pointer',
-              viewMode === 'batch'
-                ? 'bg-primary text-primary-foreground border-primary shadow-xs font-bold'
-                : 'border-border bg-muted/30 text-muted-foreground hover:text-foreground'
-            )}
-            title="Batch Cooking Queue"
-          >
-            <Layers className="size-3.5" />
-            <span className="hidden sm:inline">Batch Cooking</span>
-            {batchItems.length > 0 && (
-              <Badge variant="secondary" className="h-4 px-1 text-[10px]">
-                {batchItems.length}
-              </Badge>
-            )}
-          </button>
+          {/* Right Action Cluster - stays bounded inside viewport */}
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 ml-auto sm:ml-0">
+            {/* Batch Cooking View Toggle */}
+            <button
+              type="button"
+              onClick={() => setViewMode((prev) => (prev === 'batch' ? 'vertical' : 'batch'))}
+              className={cn(
+                'flex items-center gap-1.5 rounded-lg border px-2 sm:px-2.5 h-8 text-xs font-medium transition-all cursor-pointer shrink-0',
+                viewMode === 'batch'
+                  ? 'bg-primary text-primary-foreground border-primary shadow-xs font-bold'
+                  : 'border-border bg-muted/30 text-muted-foreground hover:text-foreground'
+              )}
+              title="Batch Cooking Queue"
+            >
+              <Layers className="size-3.5 shrink-0" />
+              <span className="hidden sm:inline">Batch Cooking</span>
+              {batchItems.length > 0 && (
+                <Badge variant="secondary" className="h-4 px-1 text-[10px]">
+                  {batchItems.length}
+                </Badge>
+              )}
+            </button>
 
-          {/* Audio Chime Toggle */}
-          <Button
-            variant="outline"
-            size="icon"
-            className="size-8 rounded-lg shrink-0"
-            onClick={() => setSoundEnabled((v) => !v)}
-            title={soundEnabled ? 'Kitchen chime on' : 'Kitchen chime muted'}
-          >
-            {soundEnabled ? (
-              <Volume2 className="size-3.5 text-primary" />
-            ) : (
-              <VolumeX className="size-3.5 text-muted-foreground" />
-            )}
-          </Button>
+            {/* Audio Chime Toggle */}
+            <Button
+              type="button"
+              variant="outline"
+              size="icon"
+              className="size-8 rounded-lg shrink-0 cursor-pointer"
+              onClick={() => setSoundEnabled((v) => !v)}
+              title={soundEnabled ? 'Kitchen chime on' : 'Kitchen chime muted'}
+              aria-label={soundEnabled ? 'Mute kitchen chime' : 'Enable kitchen chime'}
+            >
+              {soundEnabled ? (
+                <Volume2 className="size-3.5 text-primary" />
+              ) : (
+                <VolumeX className="size-3.5 text-muted-foreground" />
+              )}
+            </Button>
 
-          {/* Refresh button */}
-          <Button
-            variant="outline"
-            size="icon"
-            className="size-8 rounded-lg shrink-0"
-            onClick={() => fetchTickets(false)}
-            title="Manual sync"
-          >
-            <RefreshCw className={cn('size-3.5', loading && 'animate-spin text-primary')} />
-          </Button>
+            {/* Refresh button */}
+            <Button
+              type="button"
+              variant="outline"
+              size="icon"
+              className="size-8 rounded-lg shrink-0 cursor-pointer"
+              onClick={handleManualRefresh}
+              disabled={isRefreshing}
+              title="Manual sync"
+              aria-label="Refresh kitchen orders"
+            >
+              <RefreshCw className={cn('size-3.5', (loading || isRefreshing) && 'animate-spin text-primary')} />
+            </Button>
 
-          {/* Live Sync Status */}
-          <div className="flex items-center gap-1.5 text-xs text-success font-medium pl-1">
-            <span className="size-2 rounded-full bg-success animate-pulse" />
-            <span className="hidden sm:inline">Live Kitchen</span>
+            {/* Live Sync Status */}
+            <div
+              className="flex items-center gap-1.5 text-xs text-success font-medium pl-0.5 shrink-0"
+              title={`Last synced at ${lastSync.toLocaleTimeString()}`}
+            >
+              <span className="size-2 rounded-full bg-success animate-pulse" />
+              <span className="hidden sm:inline">Live Kitchen</span>
+            </div>
           </div>
         </div>
       </div>
 
       {/* ── Main Content Area ──────────────────────────────────── */}
       {tickets.length === 0 && !loading && (
-        <div className="flex items-center justify-between px-6 py-2 bg-muted/20 border-b border-border text-xs shrink-0">
-          <div className="flex items-center gap-2 text-muted-foreground">
-            <span className="flex size-2 rounded-full bg-success animate-pulse" />
-            <span className="font-semibold text-foreground">Live Kitchen Queue Ready</span>
-            <span className="text-muted-foreground/60">·</span>
-            <span>Waiting for live customer orders (QR scan or POS). Orders will appear here automatically.</span>
+        <div className="flex flex-wrap items-center justify-between gap-2 px-3 sm:px-6 py-2 bg-muted/20 border-b border-border text-xs shrink-0">
+          <div className="flex items-center gap-2 text-muted-foreground min-w-0">
+            <span className="flex size-2 rounded-full bg-success animate-pulse shrink-0" />
+            <span className="font-semibold text-foreground shrink-0">Live Kitchen Queue Ready</span>
+            <span className="text-muted-foreground/60 hidden sm:inline">·</span>
+            <span className="hidden sm:inline truncate">Waiting for live customer orders (QR scan or POS). Orders will appear here automatically.</span>
           </div>
-          <span className="text-[11px] text-muted-foreground font-mono">0 active orders</span>
+          <span className="text-[11px] text-muted-foreground font-mono shrink-0">0 active orders</span>
         </div>
       )}
 
       {viewMode === 'vertical' ? (
-        <div className="flex-1 overflow-y-auto min-h-0 divide-y divide-border/60 bg-muted/5">
+        <div ref={scrollContainerRef} className="flex-1 overflow-y-auto min-h-0 divide-y divide-border/60 bg-muted/5">
           {/* ─────────────────────────────────────────────────────────────
               TIER 1 (TOP): BEING PREPARED (NOW COOKING DISHES)
              ───────────────────────────────────────────────────────────── */}
+          {showBeingPreparedSection && (
           <section className="p-4 sm:p-6 bg-chart-4/[0.02]">
             <div className="max-w-[1800px] mx-auto flex flex-col gap-4">
               {/* Header */}
@@ -1864,10 +2029,12 @@ export function KitchenDisplay() {
               )}
             </div>
           </section>
+          )}
 
           {/* ─────────────────────────────────────────────────────────────
               TIER 2 (JUST BELOW): UPCOMING ORDERS & QUEUE
              ───────────────────────────────────────────────────────────── */}
+          {showUpcomingSection && (
           <section className="p-4 sm:p-6 bg-background">
             <div className="max-w-[1800px] mx-auto flex flex-col gap-4">
               {/* Header with Sub-Filter Pills */}
@@ -1898,7 +2065,13 @@ export function KitchenDisplay() {
                   {/* Status Pills */}
                   <div className="flex items-center rounded-lg border border-border bg-muted/30 p-0.5">
                     <button
-                      onClick={() => setUpcomingFilter('all')}
+                      type="button"
+                      onClick={() => {
+                        setUpcomingFilter('all')
+                        if (statusFilter === 'pending' || statusFilter === 'accepted') {
+                          setStatusFilter('all')
+                        }
+                      }}
                       className={cn(
                         'rounded-md px-2.5 py-1 text-xs font-semibold transition-all cursor-pointer',
                         upcomingFilter === 'all'
@@ -1910,7 +2083,13 @@ export function KitchenDisplay() {
                     </button>
                     {!isChef && (
                       <button
-                        onClick={() => setUpcomingFilter('pending')}
+                        type="button"
+                        onClick={() => {
+                          setUpcomingFilter('pending')
+                          if (statusFilter === 'accepted') {
+                            setStatusFilter('pending')
+                          }
+                        }}
                         className={cn(
                           'flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold transition-all cursor-pointer',
                           upcomingFilter === 'pending'
@@ -1919,11 +2098,17 @@ export function KitchenDisplay() {
                         )}
                       >
                         <span className="size-1.5 rounded-full bg-amber-500" />
-                        Incoming ({upcomingTickets.filter((t) => t.status === 'pending').length})
+                        Incoming ({upcomingPendingCount})
                       </button>
                     )}
                     <button
-                      onClick={() => setUpcomingFilter('accepted')}
+                      type="button"
+                      onClick={() => {
+                        setUpcomingFilter('accepted')
+                        if (statusFilter === 'pending') {
+                          setStatusFilter('accepted')
+                        }
+                      }}
                       className={cn(
                         'flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold transition-all cursor-pointer',
                         upcomingFilter === 'accepted'
@@ -1932,7 +2117,7 @@ export function KitchenDisplay() {
                       )}
                     >
                       <span className="size-1.5 rounded-full bg-primary" />
-                      Accepted ({upcomingTickets.filter((t) => t.status === 'accepted').length})
+                      Accepted ({upcomingAcceptedCount})
                     </button>
                   </div>
 
@@ -1987,20 +2172,21 @@ export function KitchenDisplay() {
               )}
             </div>
           </section>
+          )}
 
           {/* ─────────────────────────────────────────────────────────────
               TIER 3 (READY FOR PICKUP ON PASS): EXPANDABLE TRAY
              ───────────────────────────────────────────────────────────── */}
-          {readyTickets.length > 0 && (
+          {showReadySectionBlock && (
             <section className="p-4 sm:p-6 bg-emerald-500/[0.03] border-t border-emerald-500/20">
               <div className="max-w-[1800px] mx-auto flex flex-col gap-4">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-3">
-                    <div className="size-10 rounded-2xl bg-emerald-500/15 text-emerald-600 flex items-center justify-center border border-emerald-500/30">
+                    <div className="size-10 rounded-2xl bg-emerald-500/15 text-emerald-600 flex items-center justify-center border border-emerald-500/30 shrink-0">
                       <CheckCircle2 className="size-5" />
                     </div>
                     <div>
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-2 flex-wrap">
                         <h3 className="text-base font-extrabold text-foreground">
                           Ready for Table Pickup (On the Pass)
                         </h3>
@@ -2015,9 +2201,10 @@ export function KitchenDisplay() {
                   </div>
 
                   <Button
+                    type="button"
                     variant="ghost"
                     size="sm"
-                    className="text-xs text-muted-foreground hover:text-foreground cursor-pointer"
+                    className="text-xs text-muted-foreground hover:text-foreground cursor-pointer shrink-0"
                     onClick={() => setShowReadySection((v) => !v)}
                   >
                     {showReadySection ? (
@@ -2033,20 +2220,32 @@ export function KitchenDisplay() {
                 </div>
 
                 {showReadySection && (
-                  <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-4.5 sm:gap-5">
-                    {readyTickets.map((ticket) => (
-                      <KitchenOrderCard
-                        key={ticket.id}
-                        ticket={ticket}
-                        onAdvance={handleAdvance}
-                        onToggleItem={handleToggleItem}
-                        onReprioritize={handleReprioritize}
-                        cuisineBatches={cuisineBatches}
-                        onQuickAddBatch={handleQuickAddBatch}
-                        userRole={userRole}
-                      />
-                    ))}
-                  </div>
+                  readyTickets.length === 0 ? (
+                    <div className="flex flex-col items-center justify-center py-10 px-4 text-center rounded-2xl border-2 border-dashed border-emerald-500/30 bg-card/40 my-1">
+                      <div className="size-12 rounded-2xl bg-emerald-500/10 text-emerald-600 flex items-center justify-center mb-2.5">
+                        <CheckCircle2 className="size-6" />
+                      </div>
+                      <h4 className="text-sm font-bold text-foreground">No Orders Ready for Pickup</h4>
+                      <p className="text-xs text-muted-foreground mt-1 max-w-md">
+                        Orders marked as ready from the stove will appear here for waitstaff pickup.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-4.5 sm:gap-5">
+                      {readyTickets.map((ticket) => (
+                        <KitchenOrderCard
+                          key={ticket.id}
+                          ticket={ticket}
+                          onAdvance={handleAdvance}
+                          onToggleItem={handleToggleItem}
+                          onReprioritize={handleReprioritize}
+                          cuisineBatches={cuisineBatches}
+                          onQuickAddBatch={handleQuickAddBatch}
+                          userRole={userRole}
+                        />
+                      ))}
+                    </div>
+                  )
                 )}
               </div>
             </section>
@@ -2132,7 +2331,7 @@ export function KitchenDisplay() {
 
       {/* ── Order Prepared Notification Floating Alert ── */}
       {orderPreparedAlert && (
-        <div className="fixed top-16 right-6 z-50 max-w-md w-full animate-in slide-in-from-top-4 fade-in duration-300">
+        <div className="fixed top-16 inset-x-3 sm:inset-x-auto sm:right-6 z-50 sm:max-w-md sm:w-full animate-in slide-in-from-top-4 fade-in duration-300">
           <div className="relative rounded-2xl bg-card border-2 border-success/40 shadow-2xl p-4 bg-gradient-to-r from-success/10 via-card to-card">
             <button
               onClick={() => setOrderPreparedAlert(null)}
